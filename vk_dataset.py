@@ -104,6 +104,9 @@ def enqueue(c,source,records,watch=False,baseline=False):
                 queued+=1
     if posts:
         s.remember(c,'vk:browser-state:'+source,dict(checked=captured_at,posts=len(posts),jobs=queued,
+                                                 dated=sum(bool(p['date']) for p in posts.values()),
+                                                 with_photos=sum(bool(p['images']) for p in posts.values()),
+                                                 photos=sum(len(p['images']) for p in posts.values()),
                                                  coverage='Видимые записи браузера'))
         watchpilot.record_live(c,source,shop,list(posts.values()),max(p['id'] for p in posts.values()),
                               sample=not watch or not previous)

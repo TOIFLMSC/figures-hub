@@ -86,7 +86,9 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
       const result=await collect(tab,state.run,current.source,guard)
       if(!result.posts)throw Error('Стена не распознана. Проверьте вход и разметку VK.')
       Object.assign(entry,{state:'success',error:'',last_success:clock(),posts:result.posts,
-        jobs:result.jobs||0,skipped:(result.skipped||0)+(result.rejected||0),due:clock()+state.interval*MINUTE})
+        jobs:result.jobs||0,skipped:(result.skipped||0)+(result.rejected||0),
+        dated:result.dated??null,with_photos:result.with_photos??null,photos:result.photos??null,details:result.details||'',
+        due:clock()+state.interval*MINUTE})
       await save(state)
     }catch(error){
       fail(entry,error)

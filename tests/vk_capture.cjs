@@ -24,6 +24,60 @@ const {chromium}=require('playwright'), assert=require('node:assert/strict')
   await p.evaluate(()=>{document.querySelector('#post-99_122 button').onclick=e=>{e.target.remove();document.querySelector('#post-99_122 .wall_post_text').innerText='Expanded post'}})
   assert.equal(await p.evaluate(()=>figuresHubExpand('https://vk.ru/example_store')),1)
   assert.equal((await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))).records.length,2)
+  await p.evaluate(()=>{
+    document.body.innerHTML='<div role="feed" data-testid="feed_wall"><article class="vkitFeedItem"><div data-post-id="-99_222"><div class="vkitPostText__text">Mira · long post</div><button class="PostTextMore">Показать полностью…</button><article><div data-post-id="-333_77"><div class="vkitPostText__text">Nested repost</div></div></article></div></article></div>'
+    document.querySelector('button').onclick=e=>{e.target.remove();document.querySelector('.vkitPostText__text').innerText='Expanded modern text'}
+  })
+  assert.equal(await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store').records.length),0)
+  assert.match(await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store').diagnostic),/ID 1; без текста 0; свёрнуто 1/)
+  assert.equal(await p.evaluate(()=>figuresHubExpand('https://vk.ru/example_store')),1)
+  const modern=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))
+  assert.equal(modern.records.length,1,JSON.stringify(modern))
+  assert.equal(modern.records[0].url,'https://vk.ru/wall-99_222')
+  assert.equal(modern.records[0].text,'Expanded modern text')
+  assert.deepEqual(modern.candidateIds,['https://vk.ru/wall-99_222'])
+  await p.evaluate(()=>{
+    document.body.innerHTML='<article><a class="post_link" href="/wall-99_200">сегодня в 10:00</a><div class="wall_post_text">Outer</div><article id="post-333_77"><div class="wall_post_text">Nested</div></article></article>'
+  })
+  const outer=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))
+  assert.equal(outer.records.length,1)
+  assert.equal(outer.records[0].url,'https://vk.ru/wall-99_200')
+  assert.equal(outer.records[0].text,'Outer')
+  await p.evaluate(()=>{
+    document.body.innerHTML='<article id="post-99_210"><div class="wall_post_text">Outer<article><div class="wall_post_text">Nested</div></article></div></article>'
+  })
+  assert.equal(await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store').records.length),0)
+  await p.evaluate(()=>{
+    document.body.innerHTML='<article id="post-99_211"><div class="wall_post_text">Outer <a href="https://example.org"><span role="button">Показать полностью…</span></a></div></article>'
+    document.querySelector('a').onclick=e=>{e.preventDefault();window.unexpectedClick=true}
+  })
+  assert.equal(await p.evaluate(()=>figuresHubExpand('https://vk.ru/example_store')),0)
+  assert.equal(await p.evaluate(()=>window.unexpectedClick),undefined)
+  await p.evaluate(()=>{
+    document.body.innerHTML='<article><div class="vkuiHeader"><div class="SpaPostContextMenu__root"><button data-post-id="-99_400">More</button></div></div><div class="vkuiTypography">Открыт предзаказ на фигурку Mira, Example Studio. Полная стоимость 10000 рублей.</div></article>'
+  })
+  const unknown=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))
+  assert.equal(unknown.records.length,1,JSON.stringify(unknown))
+  assert.equal(unknown.records[0].url,'https://vk.ru/wall-99_400')
+  assert.match(unknown.records[0].text,/Полная стоимость/)
+  await p.evaluate(()=>{
+    const a=document.createElement('a')
+    a.href='/wall-99_400'
+    a.innerText='21 дек в 13:30'
+    document.querySelector('article').prepend(a)
+  })
+  const dated=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))
+  assert.equal(dated.records[0].date,await p.evaluate(()=>new Date(2026,11,21,13,30).toISOString()))
+  await p.evaluate(()=>{
+    document.body.innerHTML='<article id="post-99_401"><div class="vkuiTypography">Открыт предзаказ на фигурку Mira, Example Studio. Полная стоимость 10000 рублей.</div><div class="PostComments"><div class="wall_post_text">A comment</div><time datetime="2020-01-01T12:00:00Z"></time><button class="PostTextMore">Показать полностью…</button></div></article>'
+  })
+  const comment=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))
+  assert.equal(comment.records.length,1)
+  assert.match(comment.records[0].text,/Полная стоимость/)
+  assert.equal(comment.records[0].date,'')
+  assert.equal(await p.evaluate(()=>figuresHubExpand('https://vk.ru/example_store')),0)
+  await p.evaluate(()=>{document.body.innerHTML='<article><div data-post-id="-99_200"><a class="post_link" href="/wall-333_77">сегодня в 10:00</a><div class="wall_post_text">Wrong identity</div></div></article>'})
+  assert.equal(await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store').records.length),0)
   await p.evaluate(()=>{const h=document.createElement('header');h.innerText='Закрытая группа';document.body.prepend(h)})
   assert.match(await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store').error),/Закрытое/)
   console.log('Synthetic rendered-wall capture: 1 verified post / 2 photos / partial+forwarded omitted / wrong source refused')

@@ -260,14 +260,17 @@ class StageTests(TestCase):
         headers={'Authorization':'Bearer '+self.client.post('/api/vk/pair',json={}).json()['token']}
         endpoint='/api/vk/extension/import'
         post=dict(url='https://vk.ru/wall-99_1',ownerId=-99,ownerScreenName='example_store',
-                  text='Статуя Mira',origin='browser-visible',date=now())
+                  text='Статуя Mira',origin='browser-visible',date=now(),
+                  photoUrls=['https://sun9.userapi.com/example.jpg'])
         payload=dict(source=source,records=[post],automatic_run='run-one')
         self.assertFalse(self.client.get('/api/vk/extension/sources',headers=headers).json()['monitorAllowed'])
         self.assertEqual(self.client.post(endpoint,json=payload,headers=headers).status_code,409)
         with s.db(self.path) as c:
             s.remember(c,'schedule',dict(active=True,monitor=True))
         self.assertTrue(self.client.get('/api/vk/extension/sources',headers=headers).json()['monitorAllowed'])
-        self.assertEqual(self.client.post(endpoint,json=payload,headers=headers).json()['jobs'],1)
+        captured=self.client.post(endpoint,json=payload,headers=headers).json()
+        self.assertEqual(captured['jobs'],1)
+        self.assertEqual((captured['dated'],captured['with_photos'],captured['photos']),(1,1,1))
         with s.db(self.path) as c:
             baseline=s.meta(c,'vk:browser-cursor:'+source)
             past=(datetime.fromisoformat(now())-timedelta(days=1)).isoformat()

@@ -99,6 +99,10 @@ class VKMonitorSource(BaseModel):
     posts:int=Field(default=0,ge=0,le=200)
     jobs:int=Field(default=0,ge=0,le=10000)
     skipped:int=Field(default=0,ge=0,le=10000)
+    dated:int|None=Field(default=None,ge=0,le=200)
+    with_photos:int|None=Field(default=None,ge=0,le=200)
+    photos:int|None=Field(default=None,ge=0,le=4000)
+    details:str=Field(default='',max_length=400)
     error:str=Field(default='',max_length=300)
 
 
@@ -214,7 +218,8 @@ def create_app(folder=DATA,background=True):
                 result=vk_dataset.enqueue(c,data.source,data.records,watch=data.watch or automatic,baseline=baseline)
                 if automatic and result['posts']:
                     s.remember(c,key,data.automatic_run)
-                return result
+                metrics=s.meta(c,'vk:browser-state:'+data.source,{}) if result['posts'] else {}
+                return dict(result,dated=metrics.get('dated',0),with_photos=metrics.get('with_photos',0),photos=metrics.get('photos',0))
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1","localhost","testserver"])

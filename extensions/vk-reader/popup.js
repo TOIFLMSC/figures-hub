@@ -44,6 +44,8 @@ function render(data){
         const states={waiting:'В очереди',loading:'Читаем страницу',success:'Проверено',error:'Повторим',permission:'Нужно разрешение',removed:'Источник отключён',paused:'На паузе'}
         notes.textContent=states[entry.state]||'В очереди'
         if(entry.last_success)notes.textContent+=' · '+formatTime(entry.last_success)+' · записей '+(entry.posts||0)
+        if(entry.photos!=null)notes.textContent+=' · фото '+entry.photos+' · с датой '+entry.dated
+        if(entry.skipped)notes.textContent+=' · пропущено '+entry.skipped
         if(entry.error){notes.textContent+=' · '+entry.error;notes.className='error'}
         if(entry.due&&!['paused','removed'].includes(entry.state))notes.textContent+=' · снова '+formatTime(entry.due)
       }else notes.textContent=source

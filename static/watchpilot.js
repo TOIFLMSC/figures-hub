@@ -19,6 +19,8 @@ function browserMonitor(c){
       esc(fresh?(states[v.state]||v.state):'Данные последнего сеанса')+'</small>'+
       (v.last_attempt?'<small>Попытка · '+stamp(v.last_attempt)+'</small>':'')+
       (v.last_success?'Последнее чтение '+stamp(v.last_success)+' · Записей '+v.posts+' · Заданий '+v.jobs+' · Пропущено '+v.skipped:'Чтение ещё не подтверждено')+
+      (v.photos!=null?'<small>С фотографиями '+v.with_photos+' · Фото '+v.photos+' · С датой '+v.dated+'</small>':'')+
+      (v.details?'<small>'+esc(v.details)+'</small>':'')+
       (v.error?'<p class="jr-fail">'+esc(v.error)+'</p>':'')+
       (fresh&&m.enabled&&v.due&&!['paused','removed'].includes(v.state)?'<small>Следующая проверка · '+stamp(v.due)+'</small>':'')+'</div>').join('')+'</details>'
 }

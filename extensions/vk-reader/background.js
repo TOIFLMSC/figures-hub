@@ -30,6 +30,7 @@ async function capture(tab,watch=false,baseline=false,automatic_run='',guard=asy
   const {source,token,monitorAllowed}=await sourceFor(tab)
   if(watch&&!monitorAllowed)throw Error('Сбор приостановлен в журнале Figures Hub.')
   let result
+  const records=new Map(),candidates=new Set()
   for(let attempt=0;attempt<(automatic_run?3:1);attempt++){
     if(automatic_run)await new Promise(resolve=>setTimeout(resolve,1500))
     if(!await guard())throw Error('Проверка отменена.')
@@ -49,15 +50,24 @@ async function capture(tab,watch=false,baseline=false,automatic_run='',guard=asy
     ;[{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
       func:value=>globalThis.figuresHubCollect(value),args:[source]})
     if(result?.error)throw Error(result.error)
-    if(result?.records?.length)break
+    for(const url of result?.candidateIds||[])candidates.add(url)
+    for(const post of result?.records||[])if(records.size<100||records.has(post.url))records.set(post.url,post)
+    if(records.size&&[...candidates].every(url=>records.has(url)))break
+    if(automatic_run&&attempt<2&&await guard())await chrome.scripting.executeScript({target:{tabId:tab.id},
+      func:value=>globalThis.figuresHubAdvance(value),args:[source]})
   }
-  if(!result?.records?.length)throw Error('Нет распознанных полностью раскрытых постов. Раскройте текст или прокрутите стену.')
+  if(!records.size)throw Error('Нет распознанных постов. '+(result?.diagnostic||'Раскройте текст или прокрутите стену.'))
   const latest=await chrome.tabs.get(tab.id)
   if((await sourceFor(latest)).source!==source||automatic_run&&(latest.active||new URL(latest.url).search||new URL(latest.url).hash))
     throw Error('Вкладка изменилась во время сбора.')
   if(!await guard())throw Error('Проверка отменена.')
-  const imported=await request('import',token,{source,records:result.records,watch,baseline,automatic_run})
-  return {...imported,skipped:result.skipped}
+  const imported=await request('import',token,{source,records:[...records.values()],watch,baseline,automatic_run})
+  const skipped=[...candidates].filter(url=>!records.has(url)).length
+  const details=[]
+  if(skipped)details.push(result?.diagnostic||'Часть карточек ещё не загрузилась.')
+  if(imported.dated!=null&&imported.dated<imported.posts)
+    details.push('Даты не распознаны у '+(imported.posts-imported.dated)+(result?.dateHints?.length?' · '+result.dateHints.join(' / '):''))
+  return {...imported,skipped,details:details.join(' · ').slice(0,400)}
 }
 const auto=createAutoMonitor({
   chrome,listSources:async()=>request('sources',await connected()),
