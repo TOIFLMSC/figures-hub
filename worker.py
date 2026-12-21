@@ -1,0 +1,310 @@
+"""Serial research worker with separate, idempotent notification delivery."""
+import json
+import os
+import time
+from datetime import datetime
+from threading import Event, Thread
+
+import codex_bridge as ai
+import telegram_bridge as tg
+import storage as s
+import budget
+import stores
+from domain import now, MOSCOW, since, match_score, accepts, score
+from sample import fixtures
+
+
+def config(demo):
+    return dict(demo=demo,codex=not demo and ai.enabled(),telegram=not demo and tg.reader_enabled(),
+                bot=not demo and tg.bot_enabled())
+
+
+def sources(shops):
+    return [source for shop in shops for source in shop['sources'] if source['role'] not in ('Правила','Отзывы')]
+
+
+def tg_only(entries):
+    return list(dict.fromkeys(x["url"] for x in entries if x["url"].startswith('https://t.me/')))
+
+
+def run_job(path,demo=False,feed=None):
+    with s.db(path) as c:
+        pending=feed[0] if feed else next((j for j in reversed(s.rows(c,'jobs')) if j['state']=='В очереди'),None)
+        if not pending:
+            return False
+        job=pending
+        kind=job['kind']
+        try:
+            q=s.get(c,kind,job['target'])
+        except LookupError:
+            q=None
+        if not q or q['revision']!=job['revision'] or q.get('paused'):
+            s.save(c,'jobs',dict(job,state='Отменено'))
+            return True
+        shops=s.rows(c,'shops')
+        s.save(c,'jobs',dict(job,state='В работе'))
+    gaps=[]
+    updates={}
+    items=[]
+    cfg=config(demo)
+    mode=job['mode']
+    thread=q.get('thread_id')
+
+    def ask(task,body):
+        nonlocal thread
+        if not cfg['codex']:
+            return {}
+        with s.db(path) as c:
+            current=s.get(c,kind,q['id'])
+            if current['revision']!=q['revision'] or current.get('paused'):
+                raise LookupError()
+        try:
+            reply=budget.invoke(path,job,task,body,thread)
+        except RuntimeError as e:
+            job["failed"]=True
+            gaps.append(str(e))
+            return {}
+        thread=reply.get("thread_id")
+        updates["thread_id"]=thread
+        gaps.extend(reply.get("gaps",[]))
+        return reply
+
+    try:
+        if kind=="shops":
+            samples=[]
+            for url in tg_only(q['sources']):
+                if cfg['telegram']:
+                    try:
+                        samples.extend(tg.sample(url))
+                    except tg.TelegramError as exc:
+                        gaps.append(url+" · "+str(exc))
+                elif not demo:
+                    gaps.append("Нет доступа через сессию Telegram, доступны только открытые материалы.")
+                    break
+            result=ask("shop",dict(name=q["name"],sources=q["sources"],samples=samples))
+            if demo:
+                gaps.append("Учебный режим. Внешние источники отключены.")
+            elif not cfg['codex']:
+                gaps.append("Подключите Codex для изучения условий.")
+            if result:
+                updates.update(summary=result['summary'],rules=result['rules'])
+            updates["gaps"]=gaps
+        else:
+            aliases=q.get("aliases",[])[:]
+            cutoff=since(q["months"])
+            filters={k:q[k] for k in ('scales','height','budget','available')}
+            body=dict(query=q['query'],kind=q['kind'],filters=filters)
+            if demo:
+                if q['months']!=0:
+                    items=list(fixtures())
+            elif not cfg['codex']:
+                gaps.append("Внешний поиск отключён. Показаны только локальные совпадения.")
+            else:
+                if not q.get("canonical") and mode!='feed':
+                    extra=ask("expand",body)
+                    if extra:
+                        aliases=list(dict.fromkeys([*aliases,extra["canonical"],*extra["aliases"]]))[:30]
+                        updates.update(aliases=aliases,canonical=extra["canonical"],franchise=extra["franchise"])
+                        q['aliases']=aliases
+                links=sources(shops)
+                franchise=updates.get("franchise",q.get("franchise",""))
+                terms=[q["query"],*aliases]
+                if q["kind"]=="Персонаж":
+                    terms.extend(v.strip() for v in franchise.split("/") if v.strip())
+                body.update(aliases=aliases,since=cutoff,sources=links,
+                    shops=[{k:shop.get(k) for k in ("name","summary","rules")} for shop in shops],
+                    mode=mode+" · Только подходящие модели. Ищи также по тайтлу "+franchise+
+                    ". Учитывай все ранее найденные издания, не добавляй других героев. Для публикаций без даты не заявляй доступность без свежей проверки.")
+                posts=[]
+                if mode=="feed":
+                    posts=feed[1]
+                else:
+                    if cfg['telegram'] and q['months']!=0:
+                        for url in tg_only(links):
+                            try:
+                                matches=tg.search(url,terms,cutoff,limit=50)
+                                posts.extend(matches)
+                                if len(matches)==50:
+                                    gaps.append(url+' · Достигнут лимит 50 кандидатов за проход.')
+                            except tg.TelegramError as exc:
+                                gaps.append(url+' · '+str(exc))
+                    elif tg_only(links) and not cfg['telegram']:
+                        gaps.append("Сессия Telegram не подключена.")
+                    if q['months']==0:
+                        body['mode']+=" Только справочные издания и действующие карточки, без поиска старых постов."
+                    items.extend(ask("discover",body).get("items",[]))
+                for idx in range(0,len(posts),16):
+                    items.extend(ask("extract",dict(body,posts=posts[idx:idx+16])).get("items",[]))
+        with s.db(path) as c:
+            latest=s.get(c,kind,q["id"])
+            if latest["revision"]!=q["revision"] or latest.get("paused"):
+                raise LookupError()
+            if kind=="shops" and "summary" in updates:
+                stores.snapshot(c,latest)
+            latest.update(updates)
+            hits=[]
+            if kind!='shops':
+                if 'aliases' in updates and kind=='interests':
+                    s.refresh_links(c,latest)
+                hits,bad=s.transfer(c,kind,latest,items,semantic=not demo,live=mode in ('daily','refresh','feed'))
+                if bad:
+                    gaps.append(f"Отклонено строк с некорректными полями — {bad}.")
+                if kind=='searches':
+                    existing={d['lot']:d for d in latest['results']}
+                    if 'aliases' in updates:
+                        for row in c.execute('SELECT value FROM listings'):
+                            d=json.loads(row[0])
+                            rank=score(latest,d)
+                            if rank and accepts(latest,d) and s.within(latest,d):
+                                existing[d['lot']]=dict(d,rank=rank)
+                    existing.update({d['lot']:d for d in hits})
+                    latest['results']=list(existing.values())
+                elif mode!='feed' and cfg['codex'] and not job.get('failed'):
+                    latest["last_day"]=now()[:10]
+            latest.update(checked=now(),gaps=list(dict.fromkeys(gaps)))
+            s.save(c,kind,latest)
+            s.save(c,'jobs',dict(job,state='Частично' if gaps else 'Готово',gaps=latest['gaps'],count=len(hits),ended=now()))
+    except Exception as exc:
+        with s.db(path) as c:
+            s.save(c,'jobs',dict(job,state="Отменено" if isinstance(exc,LookupError) else 'Ошибка',
+                   gaps=[str(exc) if isinstance(exc,tg.TelegramError) else 'Проверьте источники и параметры задания.']))
+    return True
+
+
+def daily(path):
+    if not ai.enabled():
+        return
+    with s.db(path) as c:
+        active={j['target'] for j in s.rows(c,'jobs') if j['state'] in ('В очереди','В работе')}
+        for q in s.rows(c,'interests'):
+            if q.get('paused') or q['id'] in active:
+                continue
+            if datetime.now(MOSCOW).hour>=10 and q.get("last_day")!=now()[:10]:
+                s.enqueue(c,'interests',q['id'],'daily')
+                s.save(c,'interests',dict(q,last_day=now()[:10]))
+
+
+def deliver(path):
+    with s.db(path) as c:
+        notice=c.execute("SELECT * FROM notices WHERE status='Ожидает' ORDER BY id LIMIT 1").fetchone()
+        if not notice:
+            return
+        status='Отправка' if tg.bot_enabled() and os.getenv("FIGURES_HUB_ALERTS")=="1" else 'В журнале'
+        try:
+            q=s.get(c,'interests',notice['interest'])
+            if q.get('paused') or not q['notify']:
+                status='Отменено'
+            current=c.execute("""SELECT l.value FROM listings l JOIN matches m ON m.lot=l.lot
+                                  WHERE m.interest=? AND m.lot=?""",(q['id'],notice['lot'])).fetchone()
+            if not current:
+                status='Устарело'
+            else:
+                item=json.loads(current[0])
+                if (item['status']=='archive' or not accepts(q,item) or
+                    s.signature(item)!=s.signature(json.loads(notice['value']))):
+                    status='Устарело'
+        except LookupError:
+            status='Отменено'
+        c.execute("UPDATE notices SET status=? WHERE id=?",(status,notice['id']))
+    if status!='Отправка':
+        return
+    d=json.loads(notice['value'])
+    price=f"≈ {d['total']:,.2f} ₽" if d['total'] else "уточнить доставку и цену"
+    base=f"{d['price']} {d['currency']}" if d['price'] else "по запросу"
+    condition={"new":"новая","open":"распакована","used":"б/у","unknown":"состояние неизвестно"}
+    label={"stock":"В наличии","preorder":"Предзаказ","order":"Под заказ","archive":"Архив"}
+    text=(f"{d['name']} · {d['franchise']}\n{d['maker']} · {d['scale']} · {d['height_cm'] or '—'} см\n"
+          f"{d['vendor']} · {label[d['status']]} · {condition[d['condition']]} {d['defects']}\n"
+          f"У продавца — {base} · До Москвы — {price}\nЗаказать у продавца — {d['url']}")
+    try:
+        media=None
+        if not d['nsfw'] and len(text)<=1024:
+            media=d['image'] or None
+            if d['url'].startswith('https://t.me/') and tg.reader_enabled():
+                media=None
+                source,_,pid=d['url'].rpartition('/')
+                with s.db(path) as c:
+                    allowed=tg_only(sources(s.rows(c,'shops')))
+                if pid.isdecimal() and (source in allowed or d['url'] in allowed):
+                    try:
+                        media=tg.photo(source,int(pid))
+                    except tg.TelegramError:
+                        pass
+        tg.send(text,media)
+        status='Отправлено'
+    except tg.TelegramError as exc:
+        status='Исход неизвестен' if exc.uncertain else 'Ошибка отправки'
+    with s.db(path) as c:
+        c.execute("UPDATE notices SET status=? WHERE id=?",(status,notice['id']))
+
+
+class Worker:
+    def __init__(self,path,demo):
+        self.path,self.demo=path,demo
+        self.stop=Event()
+        self.thread=Thread(target=self.loop,daemon=True)
+
+    def loop(self):
+        next_check=0
+        while not self.stop.is_set():
+            if not self.demo and time.monotonic()>=next_check:
+                daily(self.path)
+                try:
+                    receive(self.path)
+                except (tg.TelegramError, RuntimeError) as error:
+                    with s.db(self.path) as c:
+                        s.remember(c,"tg_error",str(error))
+                next_check=time.monotonic()+60
+            if not self.demo:
+                deliver(self.path)
+            if not run_job(self.path,self.demo):
+                self.stop.wait(0.8)
+
+
+def receive(path):
+    """Poll once per source, keep candidates in memory only. Replays deduplicate by lot."""
+    if not (tg.reader_enabled() and ai.enabled()):
+        return
+    with s.db(path) as c:
+        if s.meta(c,'calls:'+now()[:10],0)>=int(os.getenv("TIRAZH_CALLS_PER_DAY","12")):
+            s.remember(c,"tg_error","Проверка каналов отложена до обновления лимита Codex.")
+            return
+        interests=[q for q in s.rows(c,'interests') if not q.get("paused")]
+        links=tg_only(sources(s.rows(c,"shops")))
+    if not interests:
+        return
+    for url in links:
+        if url.count("/")>3:
+            continue
+        with s.db(path) as c:
+            if s.meta(c,"retry:"+url,0)>time.time():
+                continue
+            cursor=s.meta(c,"cursor:"+url)
+        posts,new_cursor=tg.poll(url,cursor)
+        done=True
+        for q in interests:
+            broad=q['kind'] in ('Стиль','Категория','NSFW','Тема') or q['query'].lower()=='nsfw'
+            terms=[q['query'],*q['aliases']]
+            if q['kind']=='Персонаж':
+                terms.extend(q.get('franchise','').split('/'))
+            candidates=[p for p in posts if p["text"] and (broad or match_score(terms,p["text"]))]
+            if not candidates:
+                continue
+            with s.db(path) as c:
+                job=dict(kind="interests",target=q['id'],label=q['query'],revision=q['revision'],
+                         mode="feed",state="В очереди",created=now(),gaps=[])
+                job['id']=s.save(c,'jobs',job)
+            run_job(path,feed=(job,candidates))
+            with s.db(path) as c:
+                record=s.get(c,'jobs',job['id'])
+                if record['state']=='Ошибка' or record.get('failed'):
+                    done=False
+        if done:
+            with s.db(path) as c:
+                s.remember(c,"cursor:"+url,new_cursor)
+                s.remember(c,"tg_error","")
+        else:
+            with s.db(path) as c:
+                s.remember(c,"retry:"+url,time.time()+900)
+
+
