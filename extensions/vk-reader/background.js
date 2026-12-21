@@ -1,8 +1,9 @@
 'use strict'
+importScripts('auto.js')
 const BASE='http://127.0.0.1:8787/api/vk/extension/'
 const INTERVAL=15*60*1000
 async function request(path,token,body){
-  const r=await fetch(BASE+path,{method:body?'POST':'GET',
+  const r=await fetch(BASE+path,{method:body?'POST':'GET',signal:AbortSignal.timeout(12000),
     headers:{Authorization:'Bearer '+token,...(body?{'Content-Type':'application/json'}:{})},
     ...(body?{body:JSON.stringify(body)}:{})})
   const data=await r.json()
@@ -16,31 +17,67 @@ async function connected(){
 }
 async function sourceFor(tab){
   const token=await connected()
-  const {sources}=await request('sources',token)
+  const {sources,monitorAllowed}=await request('sources',token)
   if(!tab?.url)throw Error('Откройте вкладку магазина.')
   const url=new URL(tab.url)
-  if(!['vk.ru','vk.com'].includes(url.hostname)||url.protocol!=='https:')throw Error('Откройте страницу ВКонтакте.')
+  if(!['https://vk.ru','https://vk.com'].includes(url.origin))throw Error('Откройте страницу ВКонтакте.')
   const path=url.pathname.replace(/\/$/,'').toLowerCase()
   const source=sources.find(s=>new URL(s).pathname.replace(/\/$/,'').toLowerCase()===path)
   if(!source)throw Error('Сообщество не добавлено в магазинах Figures Hub.')
-  return {source,token,origin:url.origin}
+  return {source,token,origin:url.origin,monitorAllowed}
 }
-async function capture(tab,watch=false,baseline=false){
-  const {source,token}=await sourceFor(tab)
-  await chrome.scripting.executeScript({target:{tabId:tab.id},files:['capture.js']})
-  const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
-    func:value=>globalThis.figuresHubCollect(value),args:[source]})
-  if(result?.error)throw Error(result.error)
+async function capture(tab,watch=false,baseline=false,automatic_run='',guard=async()=>true){
+  const {source,token,monitorAllowed}=await sourceFor(tab)
+  if(watch&&!monitorAllowed)throw Error('Сбор приостановлен в журнале Figures Hub.')
+  let result
+  for(let attempt=0;attempt<(automatic_run?3:1);attempt++){
+    if(automatic_run)await new Promise(resolve=>setTimeout(resolve,1500))
+    if(!await guard())throw Error('Проверка отменена.')
+    const latest=await chrome.tabs.get(tab.id)
+    if(automatic_run&&(latest.active||new URL(latest.url).search||new URL(latest.url).hash))
+      throw Error('Вкладка изменилась во время сбора.')
+    const candidate=await sourceFor(latest)
+    if(candidate.source!==source)throw Error('Адрес сообщества изменился.')
+    if(watch&&!candidate.monitorAllowed)throw Error('Сбор приостановлен в журнале Figures Hub.')
+    await chrome.scripting.executeScript({target:{tabId:tab.id},files:['capture.js']})
+    if(automatic_run){
+      const [{result:expanded}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
+        func:value=>globalThis.figuresHubExpand(value),args:[source]})
+      if(expanded)await new Promise(resolve=>setTimeout(resolve,1000))
+      if(!await guard())throw Error('Проверка отменена.')
+    }
+    ;[{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
+      func:value=>globalThis.figuresHubCollect(value),args:[source]})
+    if(result?.error)throw Error(result.error)
+    if(result?.records?.length)break
+  }
   if(!result?.records?.length)throw Error('Нет распознанных полностью раскрытых постов. Раскройте текст или прокрутите стену.')
-  const imported=await request('import',token,{source,records:result.records,watch,baseline})
+  const latest=await chrome.tabs.get(tab.id)
+  if((await sourceFor(latest)).source!==source||automatic_run&&(latest.active||new URL(latest.url).search||new URL(latest.url).hash))
+    throw Error('Вкладка изменилась во время сбора.')
+  if(!await guard())throw Error('Проверка отменена.')
+  const imported=await request('import',token,{source,records:result.records,watch,baseline,automatic_run})
   return {...imported,skipped:result.skipped}
 }
+const auto=createAutoMonitor({
+  chrome,listSources:async()=>request('sources',await connected()),
+  collect:async(tab,run,source,guard)=>{
+    if((await sourceFor(tab)).source!==source)throw Error('Адрес сообщества изменился.')
+    return capture(tab,true,false,run,guard)
+  },
+  report:async data=>request('report',await connected(),data)
+})
+function wakeAuto(){auto.resume().then(()=>auto.tick()).catch(()=>{})}
+chrome.runtime.onStartup.addListener(wakeAuto)
+chrome.runtime.onInstalled.addListener(wakeAuto)
+chrome.storage.local.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'}).catch(()=>{})
+auto.resume().catch(()=>{})
 async function watches(){
   return (await chrome.storage.session.get('watches')).watches||{}
 }
 async function saveWatches(map){
   await chrome.storage.session.set({watches:map})
-  await chrome.action.setBadgeText({text:Object.keys(map).length?String(Object.keys(map).length):''})
+  if(!(await auto.status()).enabled)await chrome.action.setBadgeText({text:Object.keys(map).length?String(Object.keys(map).length):''})
 }
 async function stop(id){
   const map=await watches()
@@ -65,20 +102,42 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     if(message.type==='pair'){
       const token=String(message.token||'').trim()
       const data=await request('sources',token)
+      await auto.stop()
       await chrome.storage.local.set({pairing:token})
       await saveWatches({})
       return {sources:data.sources}
     }
     if(message.type==='capture')return capture(tab,false)
-    if(message.type==='start')return start(tab)
+    if(message.type==='start'){
+      if((await auto.status()).enabled)throw Error('Автосбор уже включён для магазинов.')
+      return start(tab)
+    }
     if(message.type==='stop'){await stop(tab.id);return {}}
-    if(message.type==='status')return {paired:!!(await chrome.storage.local.get('pairing')).pairing,
-      watches:await watches()}
+    if(message.type==='autoStart'){
+      await saveWatches({})
+      await chrome.alarms.clear('monitor')
+      const state=await auto.start(message.sources,message.interval)
+      auto.tick().catch(()=>{})
+      return state
+    }
+    if(message.type==='autoStop')return auto.stop()
+    if(message.type==='autoCheck'){
+      const state=await auto.force()
+      auto.tick().catch(()=>{})
+      return state
+    }
+    if(message.type==='status'){
+      const paired=!!(await chrome.storage.local.get('pairing')).pairing
+      let sources=[],error=''
+      if(paired)try{sources=(await request('sources',await connected())).sources}catch(e){error=e.message}
+      return {paired,watches:await watches(),auto:await auto.status(),sources,error}
+    }
     throw Error('Неизвестная команда.')
   })().then(data=>reply({ok:true,data}),error=>reply({ok:false,error:String(error.message||error)}))
   return true
 })
 chrome.alarms.onAlarm.addListener(async alarm=>{
+  if(alarm.name==='vk-auto'){await auto.tick();return}
   if(alarm.name!=='monitor')return
   const map=await watches()
   for(const [id,entry] of Object.entries(map)){
@@ -88,6 +147,9 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
       const candidate=await sourceFor(tab)
       if(candidate.source!==entry.source||candidate.origin!==entry.origin||new URL(tab.url).search||new URL(tab.url).hash)
         throw Error('Вкладка изменилась.')
+      if(!candidate.monitorAllowed){
+        entry.due=Date.now()+60000;await saveWatches(map);continue
+      }
       entry.pending=true;entry.due=Date.now()+INTERVAL
       await saveWatches(map)
       await chrome.tabs.reload(tab.id)
@@ -97,6 +159,7 @@ chrome.alarms.onAlarm.addListener(async alarm=>{
   }
 })
 chrome.tabs.onUpdated.addListener(async (id,change,tab)=>{
+  if(change.status==='complete'||change.url)auto.onTab(id).catch(()=>{})
   const map=await watches(),entry=map[id]
   if(!entry)return
   if(change.url){
@@ -126,4 +189,5 @@ chrome.tabs.onUpdated.addListener(async (id,change,tab)=>{
     },1500)
   }
 })
-chrome.tabs.onRemoved.addListener(id=>stop(id))
+chrome.tabs.onRemoved.addListener(id=>{auto.removed(id).catch(()=>{});stop(id).catch(()=>{})})
+chrome.tabs.onActivated.addListener(info=>auto.activated(info.tabId).catch(()=>{}))

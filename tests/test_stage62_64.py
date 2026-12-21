@@ -229,6 +229,8 @@ class StageTests(TestCase):
         self.assertEqual(self.client.get('/api/vk/extension/sources',headers=headers).json()['sources'],[source])
         self.assertEqual(self.client.get('/api/vk/extension/sources').status_code,403)
         self.assertEqual(self.client.get('/api/vk/extension/sources',headers=dict(headers,Origin='https://example.org')).status_code,403)
+        with s.db(self.path) as c:
+            s.remember(c,'schedule',dict(active=True,monitor=True))
         post=dict(url='https://vk.ru/wall-99_10',ownerId=-99,ownerScreenName='example_store',
                   text='Статуя Mira\nПредзаказ\nПерсонаж: Mira\nИсточник: Test\nПроизводитель: Example Studio\nПолная стоимость: 10 000 руб',
                   origin='browser-visible',date='')
@@ -251,3 +253,36 @@ class StageTests(TestCase):
             vk_dataset.normalize(dict(post,ownerScreenName='club123'),'https://vk.ru/club123')
         self.client.post('/api/vk/pair',json={})
         self.assertEqual(self.client.get('/api/vk/extension/sources',headers=headers).status_code,403)
+
+    def test_automatic_vk_generation_pause_and_monitor_report(self):
+        from datetime import datetime,timedelta
+        source='https://vk.ru/example_store'
+        headers={'Authorization':'Bearer '+self.client.post('/api/vk/pair',json={}).json()['token']}
+        endpoint='/api/vk/extension/import'
+        post=dict(url='https://vk.ru/wall-99_1',ownerId=-99,ownerScreenName='example_store',
+                  text='Статуя Mira',origin='browser-visible',date=now())
+        payload=dict(source=source,records=[post],automatic_run='run-one')
+        self.assertFalse(self.client.get('/api/vk/extension/sources',headers=headers).json()['monitorAllowed'])
+        self.assertEqual(self.client.post(endpoint,json=payload,headers=headers).status_code,409)
+        with s.db(self.path) as c:
+            s.remember(c,'schedule',dict(active=True,monitor=True))
+        self.assertTrue(self.client.get('/api/vk/extension/sources',headers=headers).json()['monitorAllowed'])
+        self.assertEqual(self.client.post(endpoint,json=payload,headers=headers).json()['jobs'],1)
+        with s.db(self.path) as c:
+            baseline=s.meta(c,'vk:browser-cursor:'+source)
+            past=(datetime.fromisoformat(now())-timedelta(days=1)).isoformat()
+            s.remember(c,'vk:browser-cursor:'+source,dict(baseline,started=past,checked=past))
+        fresh=dict(post,url='https://vk.ru/wall-99_2',date=now())
+        self.assertEqual(self.client.post(endpoint,json=dict(payload,records=[fresh]),headers=headers).json()['jobs'],1)
+        self.assertEqual(self.client.post(endpoint,json=dict(payload,records=[fresh]),headers=headers).json()['jobs'],0)
+        newer=dict(post,url='https://vk.ru/wall-99_3')
+        self.assertEqual(self.client.post(endpoint,json=dict(payload,records=[newer],automatic_run='run-two'),headers=headers).json()['jobs'],1)
+        with s.db(self.path) as c:
+            self.assertEqual([p['url'] for j in s.rows(c,'jobs') if not j['historical'] for p in j['posts']],[fresh['url']])
+        report=dict(enabled=True,interval=15,sources=[dict(source=source,state='success',posts=3,jobs=2),
+                    dict(source='https://vk.ru/other_shop',state='loading')])
+        self.assertEqual(self.client.post('/api/vk/extension/report',json=report).status_code,403)
+        self.assertEqual(self.client.post('/api/vk/extension/report',json=report,headers=headers).status_code,200)
+        state=self.client.get('/api/state').json()['config']['vkBrowserMonitor']
+        self.assertEqual([v['source'] for v in state['sources']],[source])
+        self.assertTrue(state['heartbeat'])

@@ -14,7 +14,35 @@
     }catch{return null}
   }
   const cardSelector='[data-post-id], [id^="post-"], article, [role="article"], [data-testid="post"]'
+  const textSelector='.wall_post_text,[data-testid="post-text"],[data-testid="post_text"],[class*="PostText"],[class*="postText"]'
   const own=(root,selector)=>[...root.querySelectorAll(selector)].filter(v=>v.closest(cardSelector)===root)
+  function wallMatches(source){
+    const page=new URL(location.href),selected=new URL(source)
+    return ['https://vk.ru','https://vk.com'].includes(page.origin)&&
+      page.pathname.replace(/\/$/,'').toLowerCase()===selected.pathname.replace(/\/$/,'').toLowerCase()
+  }
+  function closedWall(){
+    const header=[...document.querySelectorAll('header, [data-testid*="group-header"], [data-testid*="community-header"], .page_top')].filter(visible)
+    return header.some(v=>/(?:закрытая|частная)\s+группа|(?:закрытое|частное)\s+сообщество|private community|closed group/i.test(v.innerText))
+  }
+  function expand(source){
+    if(!wallMatches(source)||closedWall()||location.search||location.hash)return 0
+    let count=0
+    for(const root of document.querySelectorAll(cardSelector)){
+      if(!visible(root)||root.parentElement?.closest(cardSelector))continue
+      const textNode=own(root,textSelector)[0]
+      if(!textNode)continue
+      for(const control of own(root,'button,[role="button"],a')){
+        if(!textNode.contains(control)&&control.previousElementSibling!==textNode&&control.parentElement!==textNode.parentElement)continue
+        if(!visible(control)||!/^(показать полностью|читать далее|читать полностью|show more)$/i.test(control.innerText.trim()))continue
+        if(control.tagName==='A'&&!['','#','javascript:void(0)','javascript:void(0);'].includes(control.getAttribute('href')||''))continue
+        control.click()
+        if(++count>=20)return count
+        break
+      }
+    }
+    return count
+  }
   function dateOf(root){
     const time=own(root,'time[datetime], [data-time], [data-timestamp]')[0]
     if(time){
@@ -31,11 +59,12 @@
     return +d<=Date.now()?d.toISOString():''
   }
   function collect(source){
-    const page=new URL(location.href)
     const selected=new URL(source)
     const slug=selected.pathname.replace(/\/$/,'').toLowerCase()
-    if(!['vk.ru','vk.com'].includes(page.hostname)||page.pathname.replace(/\/$/,'').toLowerCase()!==slug)
+    if(!wallMatches(source))
       return {error:'Откройте выбранное сообщество VK.'}
+    if(closedWall())
+      return {error:'Закрытое сообщество пропущено.'}
     const candidates=new Map()
     for(const root of document.querySelectorAll(cardSelector)){
       if(!visible(root))continue
@@ -55,7 +84,7 @@
     let skipped=0
     for(const {root,id} of candidates.values()){
       if(!visible(root)||root.querySelector('a[href*="ads.vk"], [data-testid="ad-label"]'))continue
-      const textNode=own(root,'.wall_post_text,[data-testid="post-text"],[data-testid="post_text"],[class*="PostText"],[class*="postText"]')[0]
+      const textNode=own(root,textSelector)[0]
       if(!textNode||!visible(textNode)){skipped++;continue}
       if(own(root,'button,a').some(v=>visible(v)&&/показать полностью|читать далее|show more/i.test(v.innerText))){
         skipped++;continue
@@ -85,4 +114,5 @@
     return {records,skipped,source,visible:candidates.size}
   }
   globalThis.figuresHubCollect=collect
+  globalThis.figuresHubExpand=expand
 })()

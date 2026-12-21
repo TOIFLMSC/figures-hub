@@ -19,4 +19,5 @@ jobs:
       - run: python -m pip check
       - run: python -m unittest discover -s tests
       - run: for f in static/*.js tests/*.cjs extensions/vk-reader/*.js; do node --check "$f"; done
+      - run: node tests/vk_auto.cjs
 

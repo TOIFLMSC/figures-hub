@@ -8,6 +8,21 @@ function journalStatus(p,c){
   return waiting?'Осталось проверить · '+waiting:'Включён'
 }
 
+function browserMonitor(c){
+  const m=c.vkBrowserMonitor
+  if(!m?.heartbeat)return ''
+  const fresh=Date.now()-Date.parse(m.heartbeat)<180000
+  const states={waiting:'В очереди',loading:'Чтение страницы',success:'Проверено',error:'Ошибка · будет повтор',permission:'Нужно разрешение',removed:'Источник отключён',paused:'На паузе'}
+  const label=!m.enabled?'Выключен':!fresh?'Нет связи с браузером':m.error?m.error:'Каждые '+m.interval+' мин'
+  return '<details><summary>Автосбор VK · '+esc(label)+'</summary><p>Связь с браузером · '+stamp(m.heartbeat)+'</p>'+
+    m.sources.map(v=>'<div class="check-row"><strong>'+esc(v.source.split('/').pop())+'</strong><small>'+
+      esc(fresh?(states[v.state]||v.state):'Данные последнего сеанса')+'</small>'+
+      (v.last_attempt?'<small>Попытка · '+stamp(v.last_attempt)+'</small>':'')+
+      (v.last_success?'Последнее чтение '+stamp(v.last_success)+' · Записей '+v.posts+' · Заданий '+v.jobs+' · Пропущено '+v.skipped:'Чтение ещё не подтверждено')+
+      (v.error?'<p class="jr-fail">'+esc(v.error)+'</p>':'')+
+      (fresh&&m.enabled&&v.due&&!['paused','removed'].includes(v.state)?'<small>Следующая проверка · '+stamp(v.due)+'</small>':'')+'</div>').join('')+'</details>'
+}
+
 function monitorPanel(p,c){
   if(!p||demo)return ''
   const ready=c.telegram&&p.interests&&p.channels.length
@@ -22,6 +37,7 @@ function monitorPanel(p,c){
     '<strong class="'+(status==='Включён'?'jr-ok':'')+'">'+status+'</strong></div>'+
     '<p>Интересов '+p.interests+' · Источников '+p.channels.length+' · Telegram каждые '+(live?c.schedule.interval:p.interval)/60+' мин</p>'+
     (live?'<p>VK '+(c.vk?'API каждые '+c.schedule.vk_interval/60+' мин':c.vkBrowserChecks?.length?'через браузер · последняя передача '+stamp(c.vkBrowserChecks.map(v=>v.checked).sort().pop()):c.vkBrowser?'ожидает первое чтение расширением':'ожидает подключения')+'</p>':'')+
+    browserMonitor(c)+
     '<small>'+(latest?'Последняя проверка · '+stamp(latest):'Проверок ещё не было')+'</small>'+
     '<p>'+(live?'Новые совпадения разбираются и добавляются в библиотеку. Отправка зависит от настроек интересов.':'Тестовый режим. Совпадения остаются в журнале.')+'</p>'+
     (!ready?'<p>Нужны <a class="link" href="#shops">Telegram и канал магазина</a>, а также <a class="link" href="#interests">активный интерес</a>.</p>':'')+

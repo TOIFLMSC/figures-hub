@@ -2,21 +2,46 @@
 <html lang="ru">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-body{margin:0;padding:18px;width:330px;font:14px/1.45 "Segoe UI",sans-serif;color:#252320;background:#faf9f6}
+body{margin:0;padding:18px;width:360px;font:14px/1.45 "Segoe UI",sans-serif;color:#252320;background:#faf9f6}
 h1{font:normal 25px Georgia,serif;margin:0 0 12px}p{margin:10px 0}label{display:block;color:#67645f}
-input,button{font:inherit;box-sizing:border-box;min-height:40px;border:1px solid #dbd8d1;border-radius:7px;padding:8px 10px;width:100%;margin:7px 0;background:#fff;color:inherit}
+input:not([type=checkbox]),button,select{font:inherit;box-sizing:border-box;min-height:40px;border:1px solid #dbd8d1;border-radius:7px;padding:8px 10px;width:100%;margin:7px 0;background:#fff;color:inherit}
 button{cursor:pointer;text-align:left}button.primary{background:#b82e22;color:white;border-color:#b82e22}
 button:focus-visible,input:focus-visible{outline:2px solid #2265b1;outline-offset:2px}
 small{color:#67645f}#status{min-height:40px;white-space:pre-wrap}
+section{border-top:1px solid #dbd8d1;padding-top:12px;margin-top:12px}
+h2{font-size:16px;margin:0 0 6px}
+.source{padding:8px 0;border-bottom:1px solid #e8e5df;overflow-wrap:anywhere}
+.source label{display:flex;gap:8px;align-items:center;color:#252320}
+.source small{display:block;margin-left:22px}
+.state{color:#26724e;font-weight:600}
+.error{color:#a52b23}
+button:disabled{opacity:.5;cursor:default}
+[hidden]{display:none!important}
 </style></head>
 <body>
 <h1>Figures Hub · VK</h1>
+<div id="pairPanel">
 <label>Код из «Магазины → Связать расширение»<input type="password" id="key" autocomplete="off"></label>
 <button id="pair">Подключить</button>
-<button id="capture" class="primary">Собрать открытые посты</button>
+</div>
+<section id="autoPanel" hidden>
+<h2>Автосбор магазинов</h2>
+<p id="autoState" class="state" role="status"></p>
+<div id="sources"></div>
+<label id="intervalLabel">Проверять каждое сообщество<select id="interval"><option value="15">Каждые 15 минут</option><option value="30">Каждые 30 минут</option><option value="60">Каждый час</option></select></label>
+<button id="autoStart" class="primary">Включить автосбор</button>
+<button id="autoCheck" hidden>Проверить сейчас</button>
+<button id="grant" hidden>Разрешить чтение VK</button>
+<button id="autoStop" hidden>Остановить автосбор</button>
+<p><small>По расписанию расширение открывает отдельные фоновые вкладки и сохраняет видимые записи. Настройки восстанавливаются после перезапуска браузера. Компьютер и браузер должны работать.</small></p>
+</section>
+<section id="manualPanel" hidden>
+<h2>Ручной сбор текущей вкладки</h2>
+<button id="capture">Собрать открытые посты</button>
 <button id="start">Отслеживать эту вкладку</button>
 <button id="stop">Остановить эту вкладку</button>
-<p><small>При отслеживании выбранная вкладка обновляется каждые 15 минут. Будут прочитаны только загруженные карточки сообщества. Для истории прокрутите стену и собирайте вручную.</small></p>
+<button id="reconnect">Подключить заново</button>
+</section>
 <p id="status" role="status"></p>
 <script src="popup.js"></script>
 </body></html>

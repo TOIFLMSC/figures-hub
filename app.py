@@ -87,6 +87,37 @@ class VKImport(BaseModel):
     records:list[dict]=Field(min_length=1,max_length=200)
     watch:bool=False
     baseline:bool=False
+    automatic_run:str=Field(default='',max_length=64,pattern=r'^[a-zA-Z0-9-]*$')
+
+
+class VKMonitorSource(BaseModel):
+    source:str=Field(max_length=250)
+    state:Literal['waiting','loading','success','error','permission','removed','paused']
+    due:int=Field(default=0,ge=0,le=10**13)
+    last_attempt:int=Field(default=0,ge=0,le=10**13)
+    last_success:int=Field(default=0,ge=0,le=10**13)
+    posts:int=Field(default=0,ge=0,le=200)
+    jobs:int=Field(default=0,ge=0,le=10000)
+    skipped:int=Field(default=0,ge=0,le=10000)
+    error:str=Field(default='',max_length=300)
+
+
+class VKMonitorReport(BaseModel):
+    enabled:bool
+    interval:Literal[15,30,60]
+    sources:list[VKMonitorSource]=Field(max_length=40)
+    error:str=Field(default='',max_length=300)
+
+
+def vk_wall_sources(c):
+    return list(dict.fromkeys(v['url'] for shop in s.rows(c,'shops') for v in shop['sources']
+                  if v['role'] not in ('Правила','Отзывы') and v['url'].startswith('https://vk.ru/')
+                  and not v['url'].split('/')[-1].startswith(('topic','wall','album','market','product'))))
+
+
+def vk_monitor_allowed(c):
+    prefs=schedule.read(c)
+    return prefs['active'] and prefs['monitor']
 
 
 def create_app(folder=DATA,background=True):
@@ -145,6 +176,7 @@ def create_app(folder=DATA,background=True):
         token=secrets.token_urlsafe(32)
         with s.db(paths[False]) as c:
             s.remember(c,'vk:extension-key',hashlib.sha256(token.encode()).hexdigest())
+            s.remember(c,'vk:browser-monitor',{})
         return {'token':token}
 
     def authorize_extension(request,c):
@@ -157,16 +189,32 @@ def create_app(folder=DATA,background=True):
     def extension_sources(request:Request):
         with s.db(paths[False]) as c:
             authorize_extension(request,c)
-            return {'sources':[v['url'] for shop in s.rows(c,'shops') for v in shop['sources']
-                  if v['role'] not in ('Правила','Отзывы') and v['url'].startswith('https://vk.ru/')
-                  and not v['url'].split('/')[-1].startswith(('topic','wall','album','market','product'))]}
+            return {'sources':vk_wall_sources(c),'monitorAllowed':vk_monitor_allowed(c)}
+
+    @app.post('/api/vk/extension/report')
+    def extension_report(request:Request,data:VKMonitorReport):
+        with s.db(paths[False]) as c:
+            authorize_extension(request,c)
+            allowed=set(vk_wall_sources(c))
+            report=data.model_dump()
+            report['sources']=[v for v in report['sources'] if v['source'] in allowed]
+            s.remember(c,'vk:browser-monitor',dict(report,heartbeat=now()))
+        return {'ok':True}
 
     @app.post('/api/vk/extension/import')
     def extension_import(request:Request,data:VKImport):
         with s.db(paths[False]) as c:
             authorize_extension(request,c)
+            if (data.watch or data.automatic_run) and (not vk_monitor_allowed(c) or data.source not in vk_wall_sources(c)):
+                raise HTTPException(409,'Автоматический сбор приостановлен или источник отключён.')
             try:
-                return vk_dataset.enqueue(c,data.source,data.records,watch=data.watch,baseline=data.baseline)
+                key='vk:automatic-run:'+data.source
+                automatic=bool(data.automatic_run)
+                baseline=data.baseline or (automatic and s.meta(c,key)!=data.automatic_run)
+                result=vk_dataset.enqueue(c,data.source,data.records,watch=data.watch or automatic,baseline=baseline)
+                if automatic and result['posts']:
+                    s.remember(c,key,data.automatic_run)
+                return result
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1","localhost","testserver"])
@@ -269,6 +317,7 @@ def create_app(folder=DATA,background=True):
                     config=dict(config(demo),used=budget.report(c)['dailyCharged'],
                       vk=not demo and vk_bridge.enabled(),vkChecks=s.meta(c,'vk:checks',[]) if not demo else [],
                       vkBrowser=not demo and bool(s.meta(c,'vk:extension-key')),
+                      vkBrowserMonitor=s.meta(c,'vk:browser-monitor',{}) if not demo else {},
                       vkBrowserChecks=[dict(source=r[0].removeprefix('vk:browser-state:'),**json.loads(r[1])) for r in
                           c.execute("SELECT key,value FROM metadata WHERE key GLOB 'vk:browser-state:*'")] if not demo else [],
                       exchange=fx if not demo else {},

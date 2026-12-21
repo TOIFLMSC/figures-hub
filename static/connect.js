@@ -10,7 +10,8 @@ function mountConnections(){
     button(c.bot?'Настройки бота':'Подключить бота','bot','btn')+'</div>'+
     '<div><span><b>VK API</b><br>'+(c.vk?'Ключ сохранён':'Нужен ключ приложения')+'</span>'+
     button(c.vk?'Настройки VK':'Подключить VK','vkConnect','btn')+button('Импорт JSON','vkImport','link')+'</div>'+
-    '<div><span><b>VK через браузер</b><br>'+(c.vkBrowser?'Код подключения создан':'Подключите расширение')+'</span>'+
+    '<div><span><b>VK через браузер</b><br>'+(c.vkBrowserMonitor?.enabled?
+      (Date.now()-Date.parse(c.vkBrowserMonitor.heartbeat)<180000?'Автосбор · '+c.vkBrowserMonitor.sources.length+' сообществ':'Автосбор · браузер не на связи'):c.vkBrowser?'Код подключения создан · включите автосбор в расширении':'Подключите расширение')+'</span>'+
     button('Связать расширение','vkPair','btn')+'</div>'+
     '<div><span><b>Веб-поиск</b><br>'+(c.codex?'Codex включён':'Codex выключен')+'</span><a class="link" href="#jobs">Журнал →</a></div>'
   if($('#login'))$('#login').onclick=loginDialog
@@ -56,6 +57,7 @@ function mountConnections(){
   }
   $('#vkPair').onclick=()=>{
     popup('<h2 id="title">Связать расширение VK</h2><p>В Chrome или Edge откройте список расширений, включите режим разработчика и загрузите папку <code>extensions/vk-reader</code> из Figures Hub. Создайте локальный код и вставьте его в расширение. Новый код отменит прежний.</p>'+
+      '<p>После подключения откройте расширение, отметьте сообщества и нажмите «Включить автосбор». Текущий код сохраняется при обновлении расширения.</p>'+
       '<button class="btn primary" id="makePair">Создать код</button><div id="pairCode" class="stack"></div>')
     $('#makePair').onclick=async ()=>{
       const btn=$('#makePair');btn.disabled=true
