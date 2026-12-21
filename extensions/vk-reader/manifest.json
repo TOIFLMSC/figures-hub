@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Figures Hub VK Reader",
+  "version": "1.0.0",
+  "description": "Сохраняет открытые публикации выбранных магазинов в локальный Figures Hub.",
+  "permissions": ["activeTab", "scripting", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1:8787/*"],
+  "optional_host_permissions": ["https://vk.ru/*", "https://vk.com/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_popup": "popup.html"}
+}

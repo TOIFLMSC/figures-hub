@@ -40,7 +40,12 @@ def configured_posts(path,q,links,terms,mode,gaps):
     if not vk_only(links):
         return posts
     if not vk_bridge.enabled():
-        gaps.append('VK · ключ API не подключён, доступ к стенам не подтверждён.')
+        with s.db(path) as c:
+            for source in vk_only(links):
+                checked=s.meta(c,'vk:browser-state:'+source)
+                gaps.append(source+' · '+('Последняя выборка браузера '+checked['checked']+
+                    '; для новой выборки откройте стену в расширении.' if checked else
+                    'Ожидает первого чтения через браузер или VK API.'))
         return posts
     if mode not in ('initial','refresh','daily','more'):
         return posts
@@ -115,7 +120,7 @@ def run_job(path,demo=False,feed=None):
         prune_feed(c)
         prefs=schedule.read(c)
         pending=feed[0] if feed else next((j for j in reversed(s.rows(c,'jobs')) if j['state']=='В очереди'
-                    and j.get('retry',0)<=time.time() and (j['mode']!='feed' or prefs['active'] and prefs['monitor'])
+            and j.get('retry',0)<=time.time() and (j['mode']!='feed' or j.get('historical') or prefs['active'] and prefs['monitor'])
                     and (j['mode']!='feed' or not j.get('needs_model')
                          or (ai.enabled() and budget.remaining(c)>0))),None)
         if not pending:
@@ -283,6 +288,9 @@ def run_job(path,demo=False,feed=None):
                         item['source_fingerprint']=s.digest(post['text'])
                     if post and post.get('source'):
                         item['source_url']=post['source']
+                        if post.get('origin')=='browser-visible':
+                            item['source_observed']=post['observed']
+                            item['source_photo_count']=len(post['images'])
                         if post.get('images') and post['url'] not in attachments:
                             try:
                                 attachments[post['url']]=[albums.cache(path.parent,blob) for blob in vk_bridge.album(post)]
@@ -309,7 +317,7 @@ def run_job(path,demo=False,feed=None):
                 items=[stores.prepare(reuse_catalog_identity(c,d),current_shops) for d in items]
                 if 'aliases' in updates and kind=='interests':
                     s.refresh_links(c,latest)
-                hits,bad=s.transfer(c,kind,latest,items,semantic=not demo,live=mode in ('daily','feed'),
+                hits,bad=s.transfer(c,kind,latest,items,semantic=not demo,live=mode in ('daily','feed') and not job.get('historical'),
                                     update_tracked=mode=='refresh')
                 if kind=='interests':
                     for d in hits:
@@ -490,6 +498,16 @@ def deliver(path):
                     c.execute("UPDATE notices SET status='Устарело' WHERE id=?",(notice['id'],))
                 return
             media=vk_bridge.album(current[0]) or None
+        elif d['url'].startswith('https://vk.ru/wall') and d.get('source_observed'):
+            if (datetime.now(MOSCOW)-datetime.fromisoformat(d['source_observed'])).total_seconds()>86400:
+                with s.db(path) as c:
+                    c.execute("UPDATE notices SET status='Устарело' WHERE id=?",(notice['id'],))
+                return
+            media=albums.for_delivery(path,d['lot'])
+            if not media or len(media)<d.get('source_photo_count',0):
+                with s.db(path) as c:
+                    c.execute("UPDATE notices SET status='Ошибка получения фото' WHERE id=?",(notice['id'],))
+                return
         else:
             media=albums.for_delivery(path,d['lot']) or media
         # Reading a whole album can take seconds. Recheck the subscription and

@@ -223,7 +223,8 @@
       '<div class="two">'+calendar('valid_from','Действует с')+calendar('valid_until','По включительно')+'</div>'+
       '<small>Оставьте даты пустыми для бессрочного тарифа. Если задан период, нужна дата публикации.</small>'+
       '<fieldset><legend>Комиссия</legend><div class="two">'+number('fee_percent','Процент от цены, %',0,1000)+
-      number('fee_fixed','Фиксированная часть, ₽')+'</div></fieldset>'+
+      number('fee_fixed','Фиксированная часть, ₽')+'</div>'+
+      '<label class="choice"><input name="fee_included" type="checkbox" '+(t.fee_included?'checked':'')+'>Комиссия уже включена в цену</label></fieldset>'+
       '<fieldset><legend>Доставка до Москвы</legend><label>Участки перевозки<select name="shipping_mode">'+
       pick({combined:'Одна сумма до получателя',split:'До склада и отдельно по Москве'},t.shipping_mode||'combined')+
       '</select></label><div class="two">'+number('shipping_fixed','Базовая сумма, ₽')+
@@ -327,6 +328,7 @@
           draft.scale_minimums[m[1]]=Number(m[2].replace(',','.'))
         }
         draft.reference_only=field('reference_only').checked
+        draft.fee_included=field('fee_included').checked
         if(draft.shipping_mode!=='split')draft.local_shipping=null
         if(draft.per_kg_max!=null && (draft.per_kg==null || draft.per_kg>draft.per_kg_max)){
           return showError('Укажите ставку и верхнюю границу в порядке возрастания.')

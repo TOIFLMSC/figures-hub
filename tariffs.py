@@ -29,6 +29,7 @@ class Tariff(BaseModel):
     shipping_mode: Literal['combined','split'] = 'combined'
     local_shipping: float | None = Field(None, ge=0, le=10**9)
     reference_only: bool = False
+    fee_included: bool = False
     surcharge: float | None = Field(None, ge=0, le=10**9)
     volume_divisor: float | None = Field(None, ge=1, le=10**9)
     # Whether the carrier charges physical weight, volumetric weight, or the greater.
@@ -260,7 +261,11 @@ def _calculate(item, rule, details):
 def apply_tariffs(item: dict, shops: list[dict]) -> dict:
     """Only fixed, unambiguous charges may participate in sorting or alerts."""
     rule,state=_rule(item,shops)
-    return _calculate(item,rule,{}) if state=='matched' else dict(item)
+    data=dict(item)
+    if rule and rule.fee_included and data.get('fee') is None:
+        data['fee']=0
+        data['evidence']='\n'.join(filter(None,(data.get('evidence'),'Комиссия включена в цену по условиям '+rule.evidence)))
+    return _calculate(data,rule,{}) if state=='matched' else data
 
 
 def describe(item, shops, parcel=None):
@@ -269,6 +274,8 @@ def describe(item, shops, parcel=None):
     data=dict(item,**(item.get('raw_costs') or {}))
     details=dict(state=state,rule=rule.model_dump() if rule else None,
                  missing=[],total=None,linehaul=None,local=None)
+    if rule and rule.fee_included and data.get('fee') is None:
+        data['fee']=0
     if rule and item.get('shipping') is None:
         floor=rule.scale_minimums.get(item.get('scale'))
         if floor is not None:

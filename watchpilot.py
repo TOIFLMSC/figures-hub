@@ -52,19 +52,19 @@ def report(c):
                 events=data.get('events', []), delivery=s.meta(c, SENT+':album') or s.meta(c, SENT), interval=INTERVAL)
 
 
-def record_live(c,url,shop,posts,cursor):
+def record_live(c,url,shop,posts,cursor,sample=False):
     """Update the existing journal from the real feed, including the durable cursor."""
     data=s.meta(c,KEY,{})
-    matches=_events(url,posts,shop,_interests(c),cursor,False) if all('id' in p and 'date' in p for p in posts) else []
+    matches=_events(url,posts,shop,_interests(c),cursor,sample) if all('id' in p and 'date' in p for p in posts) else []
     events=data.setdefault('events',[])
     for event in matches:
         key=KEY+':seen:'+event['id']
         if not s.meta(c,key):
             s.remember(c,key,True)
             events.append(event)
-    data['events']=sorted(events,key=lambda e:e['posted'],reverse=True)[:50]
+    data['events']=sorted(events,key=lambda e:e['posted'] or e['found'],reverse=True)[:50]
     data.setdefault('channels',{})[url]=dict(cursor=cursor,checked=now(),run=data.get('run'),hits=len(matches),
-                                             captions=len(posts),sample=False)
+                                             captions=len(posts),sample=sample)
     s.remember(c,KEY,data)
 
 
@@ -166,7 +166,7 @@ def _events(url, posts, shop, interests, previous, sample):
             continue
         eid = digest(url, 'album' if post.get('album') else 'post', post.get('album') or post['id'])
         events.append(dict(id=eid, source=url, url=post['url'], posted=post['date'],
-                           sample=sample and (previous is None or post['id'] <= previous),
+                           sample=post.get('historical', sample and (previous is None or post['id'] <= previous)),
                            found=now(), text=_preview(post, shop.get('name','Магазин'), names),
                            version=digest(post['text']), photo=post['id'] in post.get('photo_ids', []) or bool(post.get('images'))))
     return events

@@ -21,7 +21,7 @@ function monitorPanel(p,c){
   return '<div id="watchpilot"><div class="jr-heading"><h3>Мониторинг магазинов</h3>'+
     '<strong class="'+(status==='Включён'?'jr-ok':'')+'">'+status+'</strong></div>'+
     '<p>Интересов '+p.interests+' · Источников '+p.channels.length+' · Telegram каждые '+(live?c.schedule.interval:p.interval)/60+' мин</p>'+
-    (live?'<p>VK '+(c.vk?'каждые '+c.schedule.vk_interval/60+' мин':'ожидает подключения ключа')+'</p>':'')+
+    (live?'<p>VK '+(c.vk?'API каждые '+c.schedule.vk_interval/60+' мин':c.vkBrowserChecks?.length?'через браузер · последняя передача '+stamp(c.vkBrowserChecks.map(v=>v.checked).sort().pop()):c.vkBrowser?'ожидает первое чтение расширением':'ожидает подключения')+'</p>':'')+
     '<small>'+(latest?'Последняя проверка · '+stamp(latest):'Проверок ещё не было')+'</small>'+
     '<p>'+(live?'Новые совпадения разбираются и добавляются в библиотеку. Отправка зависит от настроек интересов.':'Тестовый режим. Совпадения остаются в журнале.')+'</p>'+
     (!ready?'<p>Нужны <a class="link" href="#shops">Telegram и канал магазина</a>, а также <a class="link" href="#interests">активный интерес</a>.</p>':'')+
@@ -61,7 +61,7 @@ function publicationRow({event,shop,title,facts,subject,price}){
     interest?.portrait?'<span title="'+esc('Интерес · '+interest.query)+'">'+interestArt(interest)+'</span>':''
   const receipt=state.watchpilot.delivery
   return '<article class="jr-event">'+photo+'<div class="jr-body">'+
-    '<small>'+esc(shop)+' · '+stamp(event.posted)+(event.sample?' · Выборка':' · Новый пост')+'</small>'+
+    '<small>'+esc(shop)+' · '+(event.posted?stamp(event.posted):'Найдено '+stamp(event.found))+(event.sample?' · Выборка':' · Новый пост')+'</small>'+
     '<div class="jr-headline"><h3>'+esc(title)+'</h3>'+
     (price?'<strong class="jr-price">'+esc(price)+'</strong>':'<small>Цена не указана</small>')+'</div>'+
     (subject?'<p class="jr-subject">'+esc(subject)+'</p>':'')+

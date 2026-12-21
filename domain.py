@@ -142,6 +142,8 @@ class Item(BaseModel):
     shop_id: int | None=None
     source_url:str=""
     source_fingerprint:str=""
+    source_observed:str=""
+    source_photo_count:int=Field(0,ge=0,le=20)
     raw_costs:dict|None=None
     weight_kg:float|None=Field(None,gt=0,le=10000)
     volume_weight_kg:float|None=Field(None,gt=0,le=10000)

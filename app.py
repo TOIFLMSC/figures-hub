@@ -2,6 +2,10 @@
 from contextlib import asynccontextmanager
 import json
 import os
+import re
+import secrets
+import hashlib
+import hmac
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
@@ -30,6 +34,7 @@ import private_config
 import vk_bridge
 import exchange
 import parcel_reference
+import vk_dataset
 from connections import bot_routes
 
 ROOT=Path(__file__).parent.resolve()
@@ -77,6 +82,13 @@ class MoveListing(BaseModel):
     target:str=''
 
 
+class VKImport(BaseModel):
+    source:str=Field(max_length=250)
+    records:list[dict]=Field(min_length=1,max_length=200)
+    watch:bool=False
+    baseline:bool=False
+
+
 def create_app(folder=DATA,background=True):
     paths={False:folder/'personal.sqlite',True:folder/'practice.sqlite'}
     login=qr_auth.build_router(folder)
@@ -115,16 +127,71 @@ def create_app(folder=DATA,background=True):
         with s.db(paths[False]) as c:
             s.remember(c,'vk:checks',result)
         return {'connected':True,'sources':result}
+
+    @app.post('/api/vk/import')
+    def import_vk(data:VKImport,demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        with s.db(paths[False]) as c:
+            try:
+                return vk_dataset.enqueue(c,data.source,data.records)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
+
+    @app.post('/api/vk/pair')
+    def pair_extension(demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        token=secrets.token_urlsafe(32)
+        with s.db(paths[False]) as c:
+            s.remember(c,'vk:extension-key',hashlib.sha256(token.encode()).hexdigest())
+        return {'token':token}
+
+    def authorize_extension(request,c):
+        token=request.headers.get('Authorization','').removeprefix('Bearer ')
+        saved=s.meta(c,'vk:extension-key','')
+        if not saved or not token or not hmac.compare_digest(saved,hashlib.sha256(token.encode()).hexdigest()):
+            raise HTTPException(403,'Подключите расширение заново.')
+
+    @app.get('/api/vk/extension/sources')
+    def extension_sources(request:Request):
+        with s.db(paths[False]) as c:
+            authorize_extension(request,c)
+            return {'sources':[v['url'] for shop in s.rows(c,'shops') for v in shop['sources']
+                  if v['role'] not in ('Правила','Отзывы') and v['url'].startswith('https://vk.ru/')
+                  and not v['url'].split('/')[-1].startswith(('topic','wall','album','market','product'))]}
+
+    @app.post('/api/vk/extension/import')
+    def extension_import(request:Request,data:VKImport):
+        with s.db(paths[False]) as c:
+            authorize_extension(request,c)
+            try:
+                return vk_dataset.enqueue(c,data.source,data.records,watch=data.watch,baseline=data.baseline)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1","localhost","testserver"])
 
     @app.middleware("http")
     async def local_only(request:Request,call_next):
-        if request.url.path.startswith('/api/'):
+        extension=request.url.path.startswith('/api/vk/extension/')
+        origin=request.headers.get('origin','')
+        allowed_origin=bool(re.fullmatch(r'chrome-extension://[a-p]{32}',origin))
+        if extension:
+            if origin and not allowed_origin:
+                return JSONResponse({'detail':'Нужен запрос расширения браузера.'},403)
+            if request.method=='POST' and int(request.headers.get('content-length','0') or '0')>8_000_000:
+                return JSONResponse({'detail':'Слишком большая выборка.'},413)
+            if request.method=='OPTIONS' and allowed_origin:
+                return JSONResponse({},headers={'Access-Control-Allow-Origin':origin,
+                    'Access-Control-Allow-Methods':'GET, POST','Access-Control-Allow-Headers':'Authorization, Content-Type'})
+        elif request.url.path.startswith('/api/'):
             if request.headers.get('sec-fetch-site')=='cross-site' or (request.method!='GET' and request.headers.get('X-Tirazh')!='1'):
                 return JSONResponse({'detail':'Запрос разрешён из приложения'},403)
             if request.headers.get('origin') not in (None, str(request.base_url).rstrip('/')):
                 return JSONResponse({'detail':'Проверьте адрес приложения'},403)
         response=await call_next(request)
+        if extension and allowed_origin:
+            response.headers['Access-Control-Allow-Origin']=origin
         response.headers['Cache-Control']='private, max-age=86400, immutable' if (
             request.url.path.startswith('/api/media/') and response.status_code==200) else 'no-store'
         response.headers['Referrer-Policy']='no-referrer'
@@ -201,6 +268,9 @@ def create_app(folder=DATA,background=True):
             return dict(watchpilot=watchpilot.report(c) if not demo else None,
                     config=dict(config(demo),used=budget.report(c)['dailyCharged'],
                       vk=not demo and vk_bridge.enabled(),vkChecks=s.meta(c,'vk:checks',[]) if not demo else [],
+                      vkBrowser=not demo and bool(s.meta(c,'vk:extension-key')),
+                      vkBrowserChecks=[dict(source=r[0].removeprefix('vk:browser-state:'),**json.loads(r[1])) for r in
+                          c.execute("SELECT key,value FROM metadata WHERE key GLOB 'vk:browser-state:*'")] if not demo else [],
                       exchange=fx if not demo else {},
                       qr=not demo and qr_auth.configured(),botTest=s.meta(c,'bot_test'),markets=markets.catalog(''),
                       alerts=not demo and os.getenv('FIGURES_HUB_ALERTS')=='1',stats=budget.report(c),

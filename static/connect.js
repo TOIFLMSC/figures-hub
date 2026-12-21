@@ -9,7 +9,9 @@ function mountConnections(){
     '<div><span><b>Уведомления</b><br>'+(c.bot?((c.botTest?.state==='Доставлено в Telegram'?'Тест доставлен':'Бот настроен')+(c.alerts?' · автоотправка':' · только журнал')):'Только журнал')+'</span>'+
     button(c.bot?'Настройки бота':'Подключить бота','bot','btn')+'</div>'+
     '<div><span><b>VK API</b><br>'+(c.vk?'Ключ сохранён':'Нужен ключ приложения')+'</span>'+
-    button(c.vk?'Настройки VK':'Подключить VK','vkConnect','btn')+'</div>'+
+    button(c.vk?'Настройки VK':'Подключить VK','vkConnect','btn')+button('Импорт JSON','vkImport','link')+'</div>'+
+    '<div><span><b>VK через браузер</b><br>'+(c.vkBrowser?'Код подключения создан':'Подключите расширение')+'</span>'+
+    button('Связать расширение','vkPair','btn')+'</div>'+
     '<div><span><b>Веб-поиск</b><br>'+(c.codex?'Codex включён':'Codex выключен')+'</span><a class="link" href="#jobs">Журнал →</a></div>'
   if($('#login'))$('#login').onclick=loginDialog
   $('#bot').onclick=botDialog
@@ -28,6 +30,44 @@ function mountConnections(){
         output.textContent=(result.connected?'Ключ сохранён. ':'Ключ не сохранён. ')+
           result.sources.map(v=>v.source+' · '+v.state).join('\n')
       }catch(err){output.textContent=err.message}
+      finally{btn.disabled=false}
+    }
+  }
+  $('#vkImport').onclick=()=>{
+    const choices=state.shops.flatMap(shop=>shop.sources.filter(s=>s.url.startsWith('https://vk.ru/')&&!['Правила','Отзывы'].includes(s.role)).map(s=>[s.url,shop.name+' · '+s.url]))
+    popup('<h2 id="title">Импорт публикаций VK</h2><p>Загрузите JSON с публичными публикациями выбранного сообщества. Подходящие посты попадут в очередь, исторические уведомления не отправляются.</p>'+
+      '<form id="vkImportForm" class="stack"><label>Сообщество<select id="vkSource">'+pick(Object.fromEntries(choices),'')+'</select></label>'+
+      '<label>Файл JSON<input type="file" id="vkFile" accept=".json,application/json" required></label>'+
+      '<button class="btn primary">Импортировать</button><p role="status"></p></form>')
+    $('#vkImportForm').onsubmit=async e=>{
+      e.preventDefault()
+      const f=e.currentTarget,output=f.querySelector('[role=status]'),button=f.querySelector('button')
+      button.disabled=true
+      try{
+        const file=$('#vkFile').files[0]
+        if(file.size>8000000)throw Error('Разделите файл на части.')
+        const records=JSON.parse(await file.text())
+        if(!Array.isArray(records)||records.length>200)throw Error('Загрузите массив до 200 записей.')
+        const result=await api('vk/import',{source:$('#vkSource').value,records})
+        output.textContent='Публикаций '+result.posts+' · Заданий '+result.jobs+' · Отклонено '+result.rejected
+      }catch(err){output.textContent=err.message}
+      finally{button.disabled=false}
+    }
+  }
+  $('#vkPair').onclick=()=>{
+    popup('<h2 id="title">Связать расширение VK</h2><p>В Chrome или Edge откройте список расширений, включите режим разработчика и загрузите папку <code>extensions/vk-reader</code> из Figures Hub. Создайте локальный код и вставьте его в расширение. Новый код отменит прежний.</p>'+
+      '<button class="btn primary" id="makePair">Создать код</button><div id="pairCode" class="stack"></div>')
+    $('#makePair').onclick=async ()=>{
+      const btn=$('#makePair');btn.disabled=true
+      try{
+        const response=await api('vk/pair',{})
+        $('#pairCode').innerHTML='<label>Код подключения<input class="text" id="extensionKey" readonly></label><button class="btn" id="copyPair">Скопировать</button>'
+        $('#extensionKey').value=response.token
+        $('#copyPair').onclick=async()=>{
+          try{await navigator.clipboard.writeText($('#extensionKey').value);tell('Код скопирован')}
+          catch{$('#extensionKey').select()}
+        }
+      }catch(e){tell(e.message)}
       finally{btn.disabled=false}
     }
   }

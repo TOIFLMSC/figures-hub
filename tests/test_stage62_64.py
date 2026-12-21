@@ -191,3 +191,63 @@ class StageTests(TestCase):
         with s.db(self.path) as c:
             self.assertEqual(s.get(c,'jobs',job)['state'],'Отменено')
             self.assertEqual(s.get(c,'jobs',job)['posts'],[])
+
+    def test_public_dataset_import_is_historical_and_scoped(self):
+        source='https://vk.ru/example_store'
+        post=dict(url='https://vk.com/wall-99_501',ownerId=-99,ownerScreenName='example_store',
+                  text='Статуя Mira\nПредзаказ\nПерсонаж: Mira\nИсточник: Test\nПроизводитель: Example Studio\nПолная стоимость: 10 000 руб',
+                  date=now())
+        payload={'source':source,'records':[post,dict(post,ownerScreenName='other')]}
+        result=self.client.post('/api/vk/import',json=payload)
+        self.assertEqual(result.json(),{'posts':1,'rejected':1,'jobs':1})
+        self.assertTrue(worker.run_job(self.path))
+        with s.db(self.path) as c:
+            self.assertEqual(len(s.library(c)),1)
+            self.assertEqual(c.execute("SELECT count(*) FROM notices WHERE status='Ожидает'").fetchone()[0],0)
+        self.assertEqual(self.client.post('/api/vk/import',json=payload).json()['jobs'],0)
+
+    def test_confirmed_included_fee_with_reference_shipping(self):
+        r=tariffs.Tariff(source='https://yumegram.ru',currency='RUB',reference_only=True,
+                         order_status='preorder',fee_included=True,evidence='Offer')
+        with s.db(self.path) as c:
+            stores.change_rules(c,s.get(c,'shops',self.shop),[r])
+            card=self.item(url='https://yumegram.ru/catalog/123/')
+            result=stores.prepare(card,s.rows(c,'shops'))
+            self.assertEqual(result['fee'],0)
+            self.assertIsNone(result.get('shipping'))
+            self.assertIsNone(result['total_range'])
+
+    def test_browser_pairing_and_conservative_baseline(self):
+        from datetime import datetime,timedelta
+        import vk_dataset
+        source='https://vk.ru/example_store'
+        endpoint='/api/vk/extension/import'
+        origin='chrome-extension://'+'a'*32
+        pair=self.client.post('/api/vk/pair',json={}).json()['token']
+        headers={'Authorization':'Bearer '+pair,'Origin':origin}
+        self.assertNotIn(pair,self.client.get('/api/state').text)
+        self.assertEqual(self.client.get('/api/vk/extension/sources',headers=headers).json()['sources'],[source])
+        self.assertEqual(self.client.get('/api/vk/extension/sources').status_code,403)
+        self.assertEqual(self.client.get('/api/vk/extension/sources',headers=dict(headers,Origin='https://example.org')).status_code,403)
+        post=dict(url='https://vk.ru/wall-99_10',ownerId=-99,ownerScreenName='example_store',
+                  text='Статуя Mira\nПредзаказ\nПерсонаж: Mira\nИсточник: Test\nПроизводитель: Example Studio\nПолная стоимость: 10 000 руб',
+                  origin='browser-visible',date='')
+        response=self.client.post(endpoint,json=dict(source=source,records=[post],watch=True,baseline=True),headers=headers)
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json()['jobs'],1)
+        previous=datetime.fromisoformat(now())-timedelta(days=1)
+        with s.db(self.path) as c:
+            s.remember(c,'vk:browser-cursor:'+source,dict(owner='-99',id=10,started=previous.isoformat(),checked=previous.isoformat()))
+        undated=dict(post,url='https://vk.ru/wall-99_11')
+        fresh=dict(post,url='https://vk.ru/wall-99_12',date=now())
+        old=dict(post,url='https://vk.ru/wall-99_13',date=(previous-timedelta(days=1)).isoformat())
+        response=self.client.post(endpoint,json=dict(source=source,records=[undated,fresh,old],watch=True),headers=headers)
+        self.assertEqual(response.status_code,200)
+        with s.db(self.path) as c:
+            jobs=s.rows(c,'jobs')
+            self.assertEqual({p['url'] for j in jobs if not j['historical'] for p in j['posts']},{fresh['url']})
+            self.assertEqual(sum(len(j['posts']) for j in jobs if j['historical']),3)
+        with self.assertRaises(ValueError):
+            vk_dataset.normalize(dict(post,ownerScreenName='club123'),'https://vk.ru/club123')
+        self.client.post('/api/vk/pair',json={})
+        self.assertEqual(self.client.get('/api/vk/extension/sources',headers=headers).status_code,403)

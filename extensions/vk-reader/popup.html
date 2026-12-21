@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{margin:0;padding:18px;width:330px;font:14px/1.45 "Segoe UI",sans-serif;color:#252320;background:#faf9f6}
+h1{font:normal 25px Georgia,serif;margin:0 0 12px}p{margin:10px 0}label{display:block;color:#67645f}
+input,button{font:inherit;box-sizing:border-box;min-height:40px;border:1px solid #dbd8d1;border-radius:7px;padding:8px 10px;width:100%;margin:7px 0;background:#fff;color:inherit}
+button{cursor:pointer;text-align:left}button.primary{background:#b82e22;color:white;border-color:#b82e22}
+button:focus-visible,input:focus-visible{outline:2px solid #2265b1;outline-offset:2px}
+small{color:#67645f}#status{min-height:40px;white-space:pre-wrap}
+</style></head>
+<body>
+<h1>Figures Hub · VK</h1>
+<label>Код из «Магазины → Связать расширение»<input type="password" id="key" autocomplete="off"></label>
+<button id="pair">Подключить</button>
+<button id="capture" class="primary">Собрать открытые посты</button>
+<button id="start">Отслеживать эту вкладку</button>
+<button id="stop">Остановить эту вкладку</button>
+<p><small>При отслеживании выбранная вкладка обновляется каждые 15 минут. Будут прочитаны только загруженные карточки сообщества. Для истории прокрутите стену и собирайте вручную.</small></p>
+<p id="status" role="status"></p>
+<script src="popup.js"></script>
+</body></html>
