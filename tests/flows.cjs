@@ -102,6 +102,29 @@ const url='http://127.0.0.1:8787/'
  await click('#cloud .primary')
  await p.waitForSelector('#panel',{state:'hidden'})
  assert(submitted)
+ // Simulated prices in an isolated page. Full totals outrank partial quotes.
+ await p.route('**/api/state*',async route=>{
+   const res=await route.fetch()
+   const json=await res.json()
+   const edition=(name,...quotes)=>({key:name,rank:1,favorite:true,offers:quotes.map(
+     ([vendor,price,currency='RUB',total=null,status='preorder'])=>
+       ({name,vendor,price,currency,total,status,condition:'unknown',tags:[]}))})
+   json.library=[
+      edition('Alpha',['First',21000],['Second',18000],['Archive',1000,'RUB',1000,'archive']),
+      edition('Beta',['Foreign',200,'USD'],['Third',13000]),
+      edition('Gamma',['Partial',12000],['Complete',19000,'RUB',23000]),
+      edition('Delta',['Unknown',null],['Foreign only',140,'USD'])]
+   await route.fulfill({response:res,json})
+ })
+ await p.goto(url+'?demo=1#favorites')
+ await p.waitForSelector('.item')
+ assert.match(await p.locator('.item').filter({hasText:'Alpha'}).innerText(),/Second/)
+ await p.selectOption('#sort','price')
+ assert.deepEqual(await p.locator('.item .name').allTextContents(),['Gamma','Beta','Alpha','Delta'])
+ const labels=await p.locator('.item').allInnerTexts()
+ for(const [index,expected] of ['Complete','Third','Second','Foreign only'].entries())
+    assert(labels[index].includes(expected))
+ assert.match(labels[2],/без расчёта доставки/)
  assert.deepEqual(errors,[])
  console.log('Flows OK')
  }finally{await browser.close()}

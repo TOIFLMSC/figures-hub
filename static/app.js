@@ -222,14 +222,18 @@ function gallery(){
   $('#availability').onchange=e=>{statusFilter=e.target.value;fill()}
   function fill(){
     observer?.disconnect()
-    const price=d=>d.total??Infinity
+    // Rank delivered totals separately from seller quotes. Never compare raw currencies.
+    const priceTier=d=>d.total!=null?0:d.price==null?3:d.currency==='RUB'?1:2
+    const byPrice=(a,b)=>priceTier(a)-priceTier(b)||
+      (a.total!=null?a.total-b.total:a.currency==='RUB'&&a.price!=null?a.price-b.price:0)
     const stock=d=>Object.keys(availability).indexOf(d.status)
-    const compare=(a,b)=>(a.status==='archive')-(b.status==='archive')||price(a)-price(b)||stock(a)-stock(b)
-    const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,price:price(g.offers[0]),days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]
+    const compare=(a,b)=>(a.status==='archive')-(b.status==='archive')||byPrice(a,b)||stock(a)-stock(b)
+    const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]
+    const byOrder=(a,b)=>order==='price'?byPrice(a.offers[0],b.offers[0]):score(a)-score(b)
     const hasPhoto=g=>g.offers.some(d=>d.image||d.cover!=null||d.art!=null)
     const matches=sources.map(g=>({...g,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===d.status)&&
       [d.name,d.character,d.maker,d.franchise,d.vendor,...d.tags].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())).sort(compare)}))
-      .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||score(a)-score(b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
+      .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
     $('.grid').innerHTML=''
     $('#count').textContent=matches.length
     $('#end').innerHTML=matches.length?'':'<div class="inset">'+(phrase||statusFilter?button('Сбросить фильтры','reset','link'):once&&!q?'Запустите первый разовый поиск.':pending.length?'Идёт проверка источников…':library&&!interest?'Добавьте интерес или откройте <a class="link" href="#search">поиск</a>.':'Подходящих карточек пока нет.')+'</div>'
