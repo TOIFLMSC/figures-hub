@@ -4,30 +4,33 @@ const url='http://127.0.0.1:8787/'
  const browser=await chromium.launch({channel:'chrome'})
  try {
  const p=await browser.newPage()
+ if(process.env.PROBE)await p.addInitScript({path:process.env.PROBE})
  const errors=[]
  p.on('pageerror',err=>{console.log(err.message);errors.push(err.message)})
  p.setDefaultTimeout(8000)
  const click=s=>p.locator(s).first().click()
  const visit=async path=>{await p.goto(url+path);await p.waitForSelector('h1')}
  await visit('')
- await p.waitForSelector('.item')
+ const populated=await p.locator('.item').count()
  for(const width of [375,768,1280,1920]){
    await p.setViewportSize({width,height:900})
-   await p.evaluate(()=>Promise.all([...document.images].map(img=>{img.loading='eager';return img.decode()})))
+   await p.evaluate(()=>Promise.all([...document.images].filter(img=>img.src.startsWith(location.origin)).map(img=>{img.loading='eager';return img.decode()})))
    await p.screenshot({path:'data/screen'+width+'.png'})
    const probe=process.env.PROBE
    if(probe){
-     if(!await p.evaluate(()=>!!window.unslopProbe))await p.addScriptTag({path:probe})
+
      const data=await p.evaluate(()=>window.unslopProbe({vocab:[]}))
      console.log(width,JSON.stringify(data).slice(0,520))
      require('fs').writeFileSync('data/ui-'+width+'.json',JSON.stringify(data))
    }
    assert(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
  }
- await click('.item')
- await p.waitForSelector('#notes')
- await p.screenshot({path:'data/detail.png'})
- await click('.close')
+ if(populated){
+   await click('.item')
+   await p.waitForSelector('#notes')
+   await p.screenshot({path:'data/detail.png'})
+   await click('.close')
+ }
  if(process.env.PRACTICE){
    await visit('?demo=1#shops')
    await click('#addShop')

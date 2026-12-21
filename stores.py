@@ -40,9 +40,9 @@ def parse_list(raw):
 
 
 def snapshot(c,q):
-    if q.get("rules") or q.get("summary"):
+    if q.get("rules") or q.get("summary") or q.get("tariffs"):
         s.save(c,'reports',dict(shop=q['id'],checked=q.get('checked',now()),summary=q.get('summary',''),
-                                 rules=q.get('rules',[]),sources=q['sources'],gaps=q.get('gaps',[])))
+                                 rules=q.get('rules',[]),tariffs=q.get('tariffs',[]),sources=q['sources'],gaps=q.get('gaps',[])))
 
 
 def upsert(c,data,enqueue=True):
@@ -52,9 +52,61 @@ def upsert(c,data,enqueue=True):
     for row in s.rows(c,"shops"):
         if row['id']!=data.id and urls.intersection(v["url"] for v in row['sources']):
             raise ValueError("Источник уже связан с другим магазином")
+    tariffs=[]
     if data.id:
-        snapshot(c,s.get(c,'shops',data.id))
-    key=s.save(c,'shops',dict(data.model_dump(),revision=uuid4().hex,summary='',rules=[],gaps=[]))
+        old=s.get(c,'shops',data.id)
+        snapshot(c,old)
+        enabled={v.url for v in data.sources if v.role not in ('Правила','Отзывы')}
+        tariffs=[t for t in old.get("tariffs",[]) if t['source'] in enabled]
+    key=s.save(c,'shops',dict(data.model_dump(),revision=uuid4().hex,summary='',rules=[],gaps=[],tariffs=tariffs))
     if enqueue:
         s.enqueue(c,'shops',key)
     return key
+
+
+def prepare(item,shops):
+    from tariffs import apply_tariffs,_sources
+    urls=_sources(item.get('url',''))
+    owners=[shop for shop in shops if any(v['url'] in urls and v['role'] not in ('Правила','Отзывы')
+                                           for v in shop['sources'])]
+    if len(owners)==1:
+        item=dict(item,shop_id=owners[0]['id'])
+    if item.get('production','unknown')=='unknown':
+        tags={t.lower() for t in item.get('tags',[])}
+        for kind in ('official','replica','studio'):
+            if kind in tags:
+                item=dict(item,production=kind)
+                break
+    result=apply_tariffs(item,shops)
+    if result!=item and not item.get('raw_costs'):
+        result=dict(result,raw_costs={k:item.get(k) for k in ('rate','fee','shipping','evidence')})
+    return result
+
+
+def change_rules(c,shop,tariffs):
+    """Re-evaluate only inputs from a matching source. Restore raw fields first."""
+    import json
+    from tariffs import _sources
+    from domain import Item
+    allowed={v['url'] for v in shop['sources'] if v['role'] not in ('Правила','Отзывы')}
+    if any(t.source not in allowed for t in tariffs):
+        raise ValueError('Выберите источник товаров из этого магазина')
+    snapshot(c,shop)
+    shop['tariffs']=[t.model_dump() for t in tariffs]
+    shop['revision']=uuid4().hex
+    s.save(c,'shops',shop)
+    changed=0
+    for row in c.execute("SELECT value FROM listings").fetchall():
+        old=json.loads(row[0])
+        if not _sources(old['url']).intersection(allowed):
+            continue
+        raw=dict(old,**(old.get('raw_costs') or {}))
+        d=Item.model_validate(prepare(raw,[shop])).normalized()
+        if s.signature(old)!=s.signature(d) or old['evidence']!=d['evidence']:
+            s.store_item(c,{**old,**d,'lot':old['lot'],'key':old['key']})
+            changed+=1
+    if changed:
+        for q in s.rows(c,'interests'):
+            if not q['paused']:
+                s.refresh_links(c,q)
+    return changed

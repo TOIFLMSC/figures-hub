@@ -1,0 +1,48 @@
+.shopRules {
+  margin-top: 20px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.shopRules [hidden] { display: none }
+.shopRules h3 { margin: 0 0 6px }
+#ruleHistory { padding-block: 8px; border-bottom: 1px solid var(--line) }
+#ruleHistory details { padding-left: 14px; border-left: 2px solid var(--line) }
+#ruleHistory p { white-space: pre-wrap }
+#ruleHistory ul { padding-left: 18px }
+#ruleHistory li { margin-block: 10px }
+#ruleHistory .oldTariff { margin-block: 12px; padding-top: 10px; border-top: 1px solid var(--line) }
+#shopTariffs { padding-top: 18px }
+#addTariff { margin-top: 14px }
+.tariffRow,.tariffActions {
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.tariffRow {
+  width: 100%;
+  padding-block: 14px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+.tariffRow span:first-child { flex: 1; min-width: min(155px,100%); overflow-wrap: anywhere }
+.tariffRow small { display: block; margin-top: 4px }
+#tariffForm,#tariffForm label { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px }
+#tariffForm { gap: 14px }
+#tariffForm label,#tariffForm legend { font-weight: 600 }
+#tariffForm legend { padding: 0 0 8px; font-size: 18px }
+#tariffForm fieldset { border: 0; padding: 0; min-width: 0; margin: 4px 0 0 }
+#tariffForm input,#tariffForm select,#tariffForm textarea {
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+  text-overflow: ellipsis;
+}
+#tariffForm input:disabled { background: var(--paper); color: var(--mute) }
+#tariffForm .link { min-height: 40px; justify-self: start }
+#confirmTariff { border-top: 1px solid var(--line); padding-top: 14px }
+#confirmTariff .tariffActions { margin-top: 8px }
+@media (max-width:720px) {
+  #tariffForm .tariffActions .btn { width: auto; flex: auto }
+}

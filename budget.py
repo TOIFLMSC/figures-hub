@@ -5,6 +5,11 @@ from time import monotonic
 from domain import now
 import storage as s
 import codex_bridge as ai
+import schedule
+
+
+def daily_cap(c):
+    return min(caps()[0],schedule.read(c)['daily_limit'])
 
 
 def caps():
@@ -24,7 +29,7 @@ def report(c):
         row['usage']=json.loads(row['usage']) if row['usage'] else None
         for k,v in (row['usage'] or {}).items():
             sums[k]=sums.get(k,0)+v
-    return dict(count=len(rows),cap=caps()[1],dayLimit=caps()[0],usage=sums,
+    return dict(count=len(rows),cap=caps()[1],dayLimit=daily_cap(c),usage=sums,
                 withoutUsage=sum(not r['usage'] for r in rows),calls=rows[:100])
 
 
@@ -33,7 +38,7 @@ def invoke(path,job,task,payload,thread=None):
         ensure(c)
         day="calls:"+now()[:10]
         used=s.meta(c,day,0)
-        daily,limit=caps()
+        daily,limit=daily_cap(c),caps()[1]
         if used>=daily:
             raise RuntimeError("Исчерпан дневной лимит вызовов Codex.")
         if c.execute("SELECT count(*) FROM calls").fetchone()[0]>=limit:

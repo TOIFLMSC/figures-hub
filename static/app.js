@@ -57,10 +57,11 @@ function editor(q={},once=false,copy=false){
     '<details '+(q.height||q.budget||q.scales?.length||q.available?'open':'')+'><summary>Масштаб, высота, бюджет и наличие</summary>'+
     '<div class="stack"><label>Допустимые масштабы<input class="text" id="scales" placeholder="1/7, 1/8" value="'+esc(q.scales?.join(', '))+'"></label>'+
     '<div class="two"><label>До, см<input type="number" min=".1" max="1000" step=".1" id="height" value="'+(q.height||'')+'"></label>'+
-    '<label>До Москвы, ₽<input type="number" min="1" max="1000000000" id="budget" value="'+(q.budget||'')+'"></label></div>'+
+    '<label>Бюджет до, ₽<input type="number" min="1" max="1000000000" id="budget" value="'+(q.budget||'')+'"></label></div>'+
+    '<label>Цена от, ₽<input type="number" min="1" max="1000000000" id="minimum" value="'+(q.minimum||'')+'"></label>'+
     '<label class="choice"><input type="checkbox" id="available" '+(q.available?'checked':'')+'>Только доступные предложения</label>'+
     '<small>При включённом ограничении пропускаем карточки, где значение неизвестно.</small></div></details>'+
-    (once?'':'<label class="choice"><input type="checkbox" id="notify" '+(q.notify?'checked':'')+'>Сообщать о каждом новом предложении и изменении цены</label>')+
+    preferences(q,once)+(once?'':'<label class="choice"><input type="checkbox" id="notify" '+(q.notify?'checked':'')+'>Получать уведомления по интересу</label>')+
     '<small>'+(once?'Результаты останутся в истории. ':'Сначала соберём подходящие издания без рассылки. ')+
     (demo?'Учебная база. Попробуйте «Каэдэ», «Соляная обсерватория» или NSFW.':state.config.codex?'Codex проверит написания и открытые площадки.':'Codex выключен. Сейчас поиск идёт только по сохранённым карточкам.')+
     (!once&&!state.config.bot?' Без бота новые уведомления попадут только в журнал.':'')+'</small>'+
@@ -83,7 +84,7 @@ function editor(q={},once=false,copy=false){
     const val=id=>$(id).value?Number($(id).value):null
     const data={id:edit?q.id:0,query:$('#query').value.trim(),kind:kinds[$('#kind').selectedIndex],
       months:$('#months').value==='all'?null:$('#custom').disabled?val('#months'):val('#custom'),
-      aliases:list('#aliases'),height:val('#height'),budget:val('#budget'),scales:list('#scales'),
+      aliases:list('#aliases'),height:val('#height'),budget:val('#budget'),minimum:val('#minimum'),scales:list('#scales'),...readPreferences(),
       sort:$('#sorting').value,available:$('#available').checked,notify:!!$('#notify')?.checked}
     const submit=e.submitter
     submit.disabled=true
@@ -108,7 +109,8 @@ function interestsPage(){
     state.interests.map(q=>'<article class="row"><div class="grow"><small>'+esc(q.kind)+' · '+(q.paused?'На паузе':q.months===null?'Вся история':q.months?q.months+' мес.':'Только новые')+(q.notify?' · Уведомления':'')+'</small>'+
     '<h3><button data-view="'+q.id+'">'+esc(q.query)+' →</button></h3><p class="sub">'+esc(q.franchise||q.aliases.join(' · '))+'</p>'+
     '<small>В библиотеке '+state.library.filter(g=>g.matches.includes(q.id)).length+' · '+stamp(q.checked)+'</small>'+issues(q.gaps)+'</div>'+
-    '<div class="tools">'+(q.paused||(!demo&&!state.config.codex)?'':'<button class="btn" data-act="refresh">Обновить</button>')+
+    '<div class="tools">'+(q.paused||(!demo&&!state.config.codex)?'':'<button class="btn" data-act="refresh">Обновить</button>'+
+    (Object.keys(q.offsets||{}).length?'<button class="btn" data-act="more">Искать глубже</button>':''))+
     '<button class="btn" data-act="edit">Изменить</button><button class="link" data-act="pause">'+(q.paused?'Продолжить':'Пауза')+'</button>'+
     '<button class="link red" data-act="remove">Удалить</button></div></article>').join('')+'</section>'
   $('#add').onclick=()=>editor()
@@ -128,14 +130,18 @@ function interestsPage(){
 function jobsPage(){
   const c=state.config
   app.innerHTML='<section class="box"><div class="line"><h1>Журнал</h1><a class="btn" href="'+(demo?'/':'/?demo=1')+'">'+(demo?'В личную библиотеку':'Учебная база')+' ↗</a></div>'+
-    '<div class="inset">Codex '+(c.codex?'включён':'выключен')+' · Вызовы сегодня '+c.used+' / '+c.limit+
+    '<div class="inset">Codex '+(c.codex?'включён':'выключен')+' · Сегодня запусков — '+c.used+' · Текущий дневной лимит — '+c.limit+
     ' · Telegram '+(c.telegram?'настроен':'без сессии')+' · Бот '+(c.bot?'настроен':'выключен')+
-    '<p class="meta">'+(demo?'Изолированные примеры. Внешних запросов нет.':'При включённом Codex проверяем открытые площадки после 10:00 МСК. Каналы через сессию опрашиваем примерно раз в минуту, пока сервис работает.')+'</p>'+esc(c.error)+'</div>'+
-    '<h3>Уведомления</h3>'+(state.notices.map(n=>'<p class="row">'+esc(n.item.name+' · '+n.item.vendor)+' · '+esc(n.status)+' · '+stamp(n.created)+'</p>').join('')||'<p class="sub">Новых предложений пока нет.</p>')+
+    '<p class="meta">'+(demo?'Изолированные примеры. Внешних запросов нет.':!c.codex?'Внешние проверки выключены в этом процессе.':!c.schedule.active?'Автоматические проверки на паузе.':'Проверки после '+c.schedule.hour+':00 МСК · Telegram каждые '+c.schedule.interval+' с.')+'</p>'+esc(c.error)+button('Расписание и лимиты','schedule','link')+'</div>'+
+    usagePanel(c.stats)+'<h3>Уведомления</h3>'+(state.notices.map(n=>'<p class="row">'+esc(n.item.name+' · '+n.item.vendor)+' · '+esc(n.status)+' · '+stamp(n.created)+'</p>').join('')||'<p class="sub">Новых предложений пока нет.</p>')+
     '<h3 class="section">Задания</h3>'+state.jobs.map(j=>'<div class="row"><div class="grow"><strong>'+esc(j.label)+'</strong> · '+esc(({pilot:'Первый поиск',daily:'Ежедневная проверка',feed:'Telegram',refresh:'Обновление'})[j.mode]||({interests:'Интерес',shops:'Условия магазина',searches:'Поиск'})[j.kind])+'<br><small>'+stamp(j.created)+(j.count!=null&&j.kind!=='shops'?' · Получено предложений извне — '+j.count:'')+'</small>'+issues(j.gaps)+'</div><b>'+esc(j.state)+'</b></div>').join('')+'</section>'
 }
-function art(d){
-  let content='<span class="imprint">'+esc(d.nsfw?'NSFW · 18+':d.maker||'Нет фото')+'</span>'
+function art(d,g){
+  if(!d.image&&d.cover==null&&!d.nsfw&&g){
+    const other=g.offers.find(v=>!v.nsfw&&(v.cover!=null||v.image))
+    if(other)d=other
+  }
+  let content='<span class="imprint"><svg width="54" height="54" viewBox="0 0 52 52" aria-hidden="true" fill="currentColor"><circle cx="26" cy="12" r="9"/><path d="M18 22Q26 24 34 22L39 34H33L31 42H21L19 34H13Z M12 44H40V48H12Z"/></svg>'+esc(d.nsfw?'NSFW · 18+':'Нет фото')+'</span>'
   if(!d.nsfw&&(d.image||d.cover!=null)){
     const src=d.cover!=null?'/cover/'+d.cover:d.image
     content+='<img loading="lazy" referrerpolicy="no-referrer" src="'+esc(src)+'" alt="">'
@@ -147,8 +153,8 @@ function art(d){
 }
 const badge=d=>'<span class="badge s'+Object.keys(availability).indexOf(d.status)+'">'+availability[d.status]+'</span>'
 const facts=d=>[d.maker,d.scale,d.height_cm?d.height_cm+' см':''].filter(Boolean).join(' · ')
-const cost=d=>d.status==='archive'?'Справочно':d.total!=null?'≈ '+money(d.total):d.price?money(d.price,d.currency):'Цена по запросу'
-const detailCost=d=>d.status==='archive'?'':d.total!=null?'до Москвы':'без расчёта доставки'
+const cost=d=>d.status==='archive'?(d.price?money(d.price,d.currency):'Справочно'):d.total!=null?(d.price_confidence==='confirmed'?'':'≈ ')+money(d.total):d.price?money(d.price,d.currency):'Цена по запросу'
+const detailCost=d=>d.status==='archive'?'цена из публикации':d.total!=null?'до Москвы':'без расчёта доставки'
 function proof(text){
   const links=[]
   const plain=text.replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g,(_,title,url)=>{
@@ -160,18 +166,19 @@ function proof(text){
 function showEdition(g,d=g.offers[0]){
   const part=(label,value)=>'<div class="pair"><span>'+label+'</span><b>'+esc(value)+'</b></div>'
   const existing=state.library.find(v=>v.key===g.key)
-  popup('<div class="details"><div>'+art(d)+'<p class="meta">'+esc(d.franchise)+'</p>'+
+  popup('<div class="details"><div>'+art(d,g)+'<p class="meta">'+esc(d.franchise)+'</p>'+
     (existing?'<form id="notes"><label>Заметка<textarea class="text" maxlength="1200" rows="2">'+esc(existing.note)+'</textarea></label><button class="link">Сохранить заметку</button></form>':'')+
     '</div><section>'+badge(d)+'<h2 id="title">'+esc(d.name)+'</h2><div class="sub">'+esc(facts(d))+'</div>'+
     '<p class="meta">'+esc([conditions[d.condition],d.defects,d.days!=null?d.days+' дн. до Москвы':''].filter(Boolean).join(' · '))+'</p>'+
-    (g.offers.length>1?'<h3>Продавцы · '+g.offers.length+'</h3>'+g.offers.map((v,i)=>'<button data-lot="'+i+'" class="seller pair '+(v===d?'active':'')+'"><span>'+esc(v.vendor||v.maker)+' · '+availability[v.status]+'</span><b>'+cost(v)+'</b></button>').join(''):'')+
+    (g.offers.length>1?'<h3>Предложения и источники · '+g.offers.length+'</h3>'+g.offers.map((v,i)=>'<button data-lot="'+i+'" class="seller pair '+(v===d?'active':'')+'"><span>'+esc(v.vendor||v.maker)+' · '+availability[v.status]+'</span><b>'+cost(v)+'</b></button>').join(''):'')+
     (d.price?'<div class="estimate"><strong>'+esc(d.vendor)+'</strong><p class="price">'+cost(d)+' <small>'+detailCost(d)+'</small></p>'+
     part('Цена товара',money(d.price,d.currency))+(d.currency!=='RUB'?part('Курс за единицу',money(d.rate)):'')+
     part('Комиссия',money(d.fee))+part('Доставка',money(d.shipping))+(d.deposit!=null?part('В том числе аванс',money(d.deposit)):'')+'</div>':'<h3>'+esc(d.vendor||'Справочная карточка')+'</h3>')+
-    proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+'</p>'+
+    quoteInfo(d,existing)+proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+' · '+esc(productionLabels[d.production||'unknown'])+'</p>'+
     (!demo?'<a class="btn primary full" href="'+esc(d.url)+'" target="_blank" rel="noopener noreferrer">'+(d.status==='archive'?'Открыть источник':'Перейти к продавцу')+' ↗</a>':'')+
     (page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
   qa('[data-lot]',b=>b.onclick=()=>showEdition(g,g.offers[b.dataset.lot]))
+  if($('#verify'))$('#verify').onclick=()=>action('verify',{lot:d.lot,version:d.version,verified:d.price_confidence!=='confirmed'})
   if($('#save'))$('#save').onclick=()=>action('save',{id:search,key:g.key})
   if($('#notes'))$('#notes').onsubmit=e=>{e.preventDefault();action('edition',{key:g.key,note:$('#notes textarea').value})}
 }
@@ -204,7 +211,8 @@ function gallery(){
     '<div class="toolbar"><label class="field">'+icon('search')+'<input id="phrase" type="search" aria-label="Фильтр по карточкам" placeholder="Название, серия, студия" value="'+esc(phrase)+'"></label>'+filters+
     '<select id="availability" aria-label="Доступность"><option value="">Все статусы</option>'+pick(availability,statusFilter)+'</select>'+
     '<select id="sort" aria-label="Сортировка">'+pick(sorts,order)+'</select></div>'+
-    '<div class="grid"></div><div id="end"></div>'
+    (q&&!demo?'<details id="manual"></details>':'')+'<div class="grid"></div><div id="end"></div>'
+  manualLinks(q)
   if($('#new'))$('#new').onclick=()=>editor({},once)
   if($('#copy'))$('#copy').onclick=()=>editor(q,false,true)
   if($('#history'))$('#history').onchange=e=>{search=+e.target.value;reset();gallery()}
@@ -218,9 +226,10 @@ function gallery(){
     const stock=d=>Object.keys(availability).indexOf(d.status)
     const compare=(a,b)=>(a.status==='archive')-(b.status==='archive')||price(a)-price(b)||stock(a)-stock(b)
     const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,price:price(g.offers[0]),days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]
+    const hasPhoto=g=>g.offers.some(d=>d.image||d.cover!=null||d.art!=null)
     const matches=sources.map(g=>({...g,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===d.status)&&
       [d.name,d.character,d.maker,d.franchise,d.vendor,...d.tags].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())).sort(compare)}))
-      .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||score(a)-score(b)||compare(a.offers[0],b.offers[0]))
+      .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||score(a)-score(b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
     $('.grid').innerHTML=''
     $('#count').textContent=matches.length
     $('#end').innerHTML=matches.length?'':'<div class="inset">'+(phrase||statusFilter?button('Сбросить фильтры','reset','link'):once&&!q?'Запустите первый разовый поиск.':pending.length?'Идёт проверка источников…':library&&!interest?'Добавьте интерес или откройте <a class="link" href="#search">поиск</a>.':'Подходящих карточек пока нет.')+'</div>'
@@ -232,10 +241,10 @@ function gallery(){
         const d=g.offers[0]
         const node=document.createElement('article')
         node.className='card'
-        node.innerHTML='<button class="item">'+art(d)+badge(d)+'<span class="name">'+esc(d.name)+'</span><small>'+esc(facts(d))+'</small>'+
+        node.innerHTML='<button class="item">'+art(d,g)+badge(d)+'<span class="name">'+esc(d.name)+'</span><small>'+esc(facts(d))+'</small>'+
           (d.status==='archive'&&!d.price?'':'<span class="price">'+cost(d)+'<small>'+detailCost(d)+'</small></span>')+
-          '<small>'+esc([d.vendor,g.offers.length>1?'Продавцов · '+g.offers.length:'',d.defects].filter(Boolean).join(' · '))+'</small></button>'+
-          (once?'':'<button class="heart" aria-pressed="'+g.favorite+'" aria-label="Избранное · '+esc(d.name)+'">'+icon('heart')+'</button>')
+          '<small>'+esc([d.vendor,g.offers.length>1?'Источников · '+g.offers.length:'',d.condition==='used'?'Б/у':d.condition==='open'?'Распакована':'',d.defects?'См. состояние':''].filter(Boolean).join(' · '))+'</small></button>'+
+          (once?'':'<button class="heart" aria-pressed="'+g.favorite+'" aria-label="Избранное · '+esc([d.name,d.maker,d.scale].filter(Boolean).join(' · '))+'">'+icon('heart')+'</button>')
         node.querySelector('.item').onclick=()=>showEdition(g)
         if(!once)node.querySelector('.heart').onclick=()=>action('edition',{key:g.key})
         $('.grid').append(node)
@@ -259,7 +268,7 @@ function render(){
   $('.demo').textContent=demo?'Учебная база':state.config.codex?'Codex включён':'Локально'
   if(page==='shops')shopsPage()
   else if(page==='interests')interestsPage()
-  else if(page==='jobs')jobsPage()
+  else if(page==='jobs'){jobsPage();$('#schedule').onclick=scheduleDialog}
   else gallery()
 }
 async function reload(background=false){

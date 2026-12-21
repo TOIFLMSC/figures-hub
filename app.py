@@ -12,12 +12,15 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
-from domain import Settings, Shop, now, norm, accepts, score
+from domain import Settings, Shop, now, norm, accepts, score, digest
 from worker import Worker, config
 import storage as s
 import qr_auth
 import budget
 import stores
+import markets
+import schedule
+from tariffs import Tariff
 import private_config
 from connections import bot_routes
 
@@ -33,6 +36,16 @@ class Action(BaseModel):
 class Edition(BaseModel):
     key:str
     note:str | None=Field(default=None,max_length=1200)
+
+
+class Rules(Action):
+    tariffs:list[Tariff]=Field(max_length=100)
+
+
+class Verification(BaseModel):
+    lot:str
+    verified:bool
+    version:str
 
 
 class Add(Edition):
@@ -100,11 +113,46 @@ def create_app(folder=DATA,background=True):
             events=[dict(id=r['id'],interest=r['interest'],item=json.loads(r['value']),status=r['status'],created=r['created'])
                     for r in c.execute("SELECT * FROM notices WHERE status!='База' ORDER BY id DESC LIMIT 100")]
             return dict(config=dict(config(demo),used=s.meta(c,'calls:'+now()[:10],0),
-                      qr=not demo and qr_auth.configured(),botTest=s.meta(c,'bot_test'),
+                      qr=not demo and qr_auth.configured(),botTest=s.meta(c,'bot_test'),markets=markets.catalog(''),
                       alerts=not demo and os.getenv('FIGURES_HUB_ALERTS')=='1',stats=budget.report(c),
-                      limit=int(os.getenv('TIRAZH_CALLS_PER_DAY','12')),error=s.meta(c,'tg_error','')),
+                      limit=budget.daily_cap(c),schedule=schedule.read(c),ceiling=budget.caps()[0],error=s.meta(c,'tg_error','')),
                     shops=public('shops'),reports=public('reports'),interests=public('interests'),searches=public('searches'),
                     jobs=s.rows(c,'jobs',80),notices=events,library=s.library(c))
+
+    @app.get('/api/markets')
+    def catalog(query:str=''):
+        return markets.catalog(query[:180])
+
+    @app.post('/api/schedule')
+    def schedule_settings(data:schedule.Schedule,demo:bool=False):
+        if data.daily_limit>budget.caps()[0]:
+            raise HTTPException(422,'Это больше лимита процесса.')
+        with s.db(paths[demo]) as c:
+            s.remember(c,'schedule',data.model_dump())
+        return {'ok':True}
+
+    @app.post('/api/tariffs')
+    def tariffs(data:Rules,demo:bool=False):
+        with s.db(paths[demo]) as c:
+            try:
+                return {'updated':stores.change_rules(c,s.get(c,'shops',data.id),data.tariffs)}
+            except ValueError as exc:
+                raise HTTPException(422,'Проверьте источник, даты и значения тарифа.') from exc
+
+    @app.post('/api/verify')
+    def verify(data:Verification,demo:bool=False):
+        with s.db(paths[demo]) as c:
+            row=c.execute("SELECT value FROM listings WHERE lot=?",(data.lot,)).fetchone()
+            if not row:
+                raise LookupError()
+            current=json.loads(row[0])
+            if digest(s.signature(current),current["evidence"])!=data.version:
+                raise HTTPException(409,'Цена или источник изменились. Откройте карточку заново.')
+            try:
+                s.set_price_verified(c,data.lot,data.verified)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
+        return {'ok':True}
 
     @app.post("/api/shops")
     def shop(data:Shop,demo:bool=False):
@@ -121,6 +169,7 @@ def create_app(folder=DATA,background=True):
 
     @app.post("/api/interests")
     def interest(data:Settings,demo:bool=False):
+        validate_search(data)
         with s.db(paths[demo]) as c:
             if any(norm(q['query'])==norm(data.query) and q['kind']==data.kind and
                    q["id"]!=data.id for q in s.rows(c,'interests')):
@@ -141,13 +190,13 @@ def create_app(folder=DATA,background=True):
             return {'id':q['id']}
 
     @app.post("/api/interest/{action}")
-    def update(action:Literal['remove','pause','refresh'],data:Action,demo:bool=False):
+    def update(action:Literal['remove','pause','refresh','more'],data:Action,demo:bool=False):
         with s.db(paths[demo]) as c:
             q=s.get(c,'interests',data.id)
-            if action=="refresh":
+            if action in ("refresh","more"):
                 if q['paused']:
                     raise HTTPException(409,"Сначала возобновите интерес")
-                s.enqueue(c,'interests',data.id,"refresh")
+                s.enqueue(c,'interests',data.id,action)
             else:
                 c.execute("UPDATE notices SET status='Отменено' WHERE interest=? AND status='Ожидает'",(data.id,))
                 if action=='pause':
@@ -162,6 +211,7 @@ def create_app(folder=DATA,background=True):
 
     @app.post("/api/searches")
     def search(data:Settings,demo:bool=False):
+        validate_search(data)
         with s.db(paths[demo]) as c:
             q=dict(data.model_dump(),id=0,notify=False,revision=uuid4().hex,created=now(),gaps=[])
             q['results']=[]
@@ -173,6 +223,14 @@ def create_app(folder=DATA,background=True):
             n=s.save(c,'searches',q)
             s.enqueue(c,'searches',n)
             return {'id':n}
+
+    def validate_search(data):
+        if data.minimum and data.budget and data.minimum>data.budget:
+            raise HTTPException(422,'Минимальная цена превышает максимальную.')
+        try:
+            markets.selection(data.markets,data.query)
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from exc
 
     @app.post("/api/save")
     def pin_result(data:Add,demo:bool=False):

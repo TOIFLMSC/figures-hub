@@ -52,6 +52,9 @@ def _entity(text):
     # with its single English publication. Keep ambiguous combinations intact.
     labels = text.split(" / ")
     latin = [label for label in labels if label.isascii() and re.search("[a-zA-Z]", label)]
+    # Imported multilingual catalogues use "Russian / English / romanisation".
+    if len(labels)==3 and re.search("[А-Яа-яЁё]",labels[0]) and latin==labels[1:]:
+        return _words(labels[1])
     return _words(latin[0] if len(latin) == 1 else text)
 
 
@@ -86,6 +89,13 @@ class Settings(BaseModel):
     scales: list[str] = Field(default_factory=list, max_length=20)
     height: float | None = Field(default=None, gt=0, le=1000)
     budget: int | None = Field(default=None, gt=0, le=10**9)
+    minimum: int | None = Field(default=None,gt=0,le=10**9)
+    conditions:list[Literal['new','open','used','unknown']]=Field(default_factory=list,max_length=4)
+    shop_ids:list[int]=Field(default_factory=list,max_length=100)
+    markets:list[str]=Field(default_factory=list,max_length=50)
+    web:bool=True
+    types:list[Literal['official','studio','replica','unknown']]=Field(default_factory=list,max_length=4)
+    alerts:list[Literal['new','drop','price','stock','preorder','change']]=Field(default_factory=list,max_length=6)
     aliases: list[str] = Field(default_factory=list, max_length=30)
     sort: Literal["relevance","price","stock","days","height"] = "relevance"
     notify: bool = False
@@ -124,6 +134,12 @@ class Item(BaseModel):
     url: str = Field(max_length=2000)
     image: str = ""
     vendor: str = ""
+    shop_id: int | None=None
+    raw_costs:dict|None=None
+    weight_kg:float|None=Field(None,gt=0)
+    volume_weight_kg:float|None=Field(None,gt=0)
+    dimensions_cm:list[float]|None=Field(None,min_length=3,max_length=3)
+    production: Literal["official","studio","replica","unknown"]="unknown"
     status: Literal["stock","preorder","order","archive"] = "archive"
     condition: Literal["new","open","used","unknown"] = "unknown"
     defects: str = ""
@@ -202,6 +218,21 @@ def score(q,d,semantic=False):
 
 
 def accepts(q,d):
+    if q.get('markets') and not d.get('shop_id'):
+        import markets
+        allowed,_=markets.selection(q['markets'],q['query'])
+        host=(urlsplit(d['url']).hostname or '').lower()
+        if not any(host==base or host.endswith('.'+base) for base in
+                   (x.removeprefix('www.') for x in allowed)):
+            return False
+    if q.get("minimum") and (d["total"] is None or d["total"]<q["minimum"]):
+        return False
+    if q.get("conditions") and d['condition'] not in q['conditions']:
+        return False
+    if q.get("types") and d.get('production','unknown') not in q['types']:
+        return False
+    if q.get("shop_ids") and d.get('shop_id') not in q['shop_ids']:
+        return False
     if q.get("height") and (not d["height_cm"] or d["height_cm"]>q["height"]):
         return False
     if q.get("scales") and canonical_scale(d["scale"]) not in {canonical_scale(v) for v in q["scales"]}:

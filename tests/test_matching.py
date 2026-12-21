@@ -167,3 +167,8 @@ class HistoryTests(TestCase):
             self.assertEqual(rows[0]['key'],old_key)
             self.assertEqual(rows[0]['offers'][0]['lot'],old_lot)
             self.assertEqual([v['price'] for v in s.history(c,old_lot)], [8100,8000])
+
+    def test_legacy_multilingual_franchise_version(self):
+        variant=normalized(franchise="Пример / Example / Rei")
+        self.assertEqual(variant['key'],normalized()['key'])
+        self.assertNotEqual(normalized(franchise="Example / Other")['key'],normalized()['key'])

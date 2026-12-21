@@ -122,6 +122,30 @@ def _upgrade_listings(c):
             previous=meta(c,alias,d["key"])
             # Never pick an arbitrary winner among conflicting legacy records.
             remember(c,alias,previous if previous==d["key"] else None)
+    if not meta(c,'multilingual-v2'):
+        reconcile(c)
+        remember(c,'multilingual-v2',True)
+
+
+def reconcile(c):
+    """Fold exact old aliases without losing per-offer IDs, notes or price history."""
+    identities={}
+    for row in c.execute("SELECT value FROM listings ORDER BY rowid").fetchall():
+        d=json.loads(row[0])
+        canonical=edition_key(d)
+        key=identities.setdefault(canonical,d['key'])
+        if key!=canonical:
+            remember(c,'edition:'+canonical,key)
+        if d['key']==key:
+            continue
+        previous=c.execute("SELECT * FROM editions WHERE key=?",(d['key'],)).fetchone()
+        current=c.execute("SELECT * FROM editions WHERE key=?",(key,)).fetchone()
+        notes='\n'.join(dict.fromkeys(x for x in (current['note'],previous['note']) if x))
+        c.execute('UPDATE editions SET favorite=max(favorite,?), manual=max(manual,?), note=? WHERE key=?',
+                  (previous['favorite'],previous['manual'],notes,key))
+        d['key']=key
+        remember(c,'lot:'+digest(key,d['url'],norm(d['vendor'])),d['lot'])
+        c.execute('UPDATE listings SET edition=?,value=? WHERE lot=?',(key,dump(d),d['lot']))
 
 
 def history(c,lot,limit=100):
@@ -180,6 +204,8 @@ def remember_interest(c,q,d,rank,live=False,*,local=False):
 
 
 def _unlink(c,q,d):
+    from discovery import retain_match
+    retain_match(c,q,d)
     c.execute('DELETE FROM matches WHERE interest=? AND lot=?',(q['id'],d['lot']))
     # Keep a silent out-of-budget observation so returning to exactly the old
     # price is still a new event. Nothing here authorises a notification.
@@ -193,7 +219,16 @@ def _notice(c,q,d,live):
         if previous and signature(json.loads(previous['value']))==signature(d):
             return
         sig=digest(previous['id'] if previous else 0,signature(d))
-        status="Ожидает" if live and d['status']!='archive' else "База"
+        old=json.loads(previous['value']) if previous else None
+        events={'new'} if not old or old['status']=='archive' else {'change'}
+        if d['status'] in ('stock','preorder') and (not old or old['status']!=d['status']):
+            events.add(d['status'])
+        if old and (old['total'],old['price'])!=(d['total'],d['price']):
+            events.add('price')
+            if d['total'] is not None and old['total'] is not None and d['total']<old['total']:
+                events.add('drop')
+        allowed=not q.get('alerts') or bool(events.intersection(q['alerts']))
+        status="Ожидает" if live and allowed and d['status']!='archive' else "База"
         c.execute("INSERT OR IGNORE INTO notices(interest,lot,signature,value,status,created) VALUES(?,?,?,?,?,?)",
                   (q['id'],d['lot'],sig,dump(d),status,now()))
 
@@ -226,6 +261,7 @@ def transfer(c,kind,query,items,*,semantic=False,live=False):
         saved_key=meta(c,"edition:"+d['key'])
         if saved_key:
             d.update(key=saved_key,lot=digest(saved_key,d['url'],norm(d['vendor'])))
+        d['lot']=meta(c,'lot:'+d['lot'],d['lot'])
         rank=score(query,d,semantic)
         if not rank or not accepts(query,d) or not within(query,d):
             # A changed tracked lot must not keep yesterday's lower quote.
@@ -251,6 +287,7 @@ def library(c):
         group=grouped.setdefault(r['key'],dict(key=r['key'],favorite=bool(r['favorite']),
           manual=bool(r['manual']),note=r['note'],all=[],matches=set(),offers=[],rank=0))
         d=dict(json.loads(r['value']),checked=r['checked'])
+        d['version']=digest(signature(d),d['evidence'])
         d['history']=history(c,d['lot'],limit=10)
         d['history_count']=len(d['history']) if len(d['history'])<10 else c.execute(
             "SELECT count(*) FROM price_events WHERE lot=?",(d['lot'],)).fetchone()[0]

@@ -29,8 +29,13 @@ def bot_routes(path):
                 r'@[a-zA-Z][a-zA-Z0-9_]{2,31}|-?[1-9][0-9]{0,18}',chat):
             raise HTTPException(422,'Проверьте формат токена и ID получателя.')
         with lock:
+            previous=pc.read('bot.json')
             pc.write("bot.json",dict(token=token,chat=chat))
             os.environ.update(TIRAZH_BOT_TOKEN=token,TIRAZH_CHAT_ID=chat)
+            if previous!={'token':token,'chat':chat}:
+                with s.db(path) as c:
+                    if s.meta(c,'bot_test'):
+                        s.remember(c,'bot_test',dict(time=now(),state='Настройки изменены после теста. Новый получатель не проверен.'))
         return {'ok':True}
 
     @router.post('/test')

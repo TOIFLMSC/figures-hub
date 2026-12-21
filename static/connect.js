@@ -4,11 +4,11 @@ function mountConnections(){
   const c=state.config
   if(c.demo)return
   const bar=$('.shopConnections')
-  bar.innerHTML='<div class="grow"><b>Telegram</b><br>'+ (c.telegram?'Сессия сохранена':c.qr?'Ожидает входа':'Нужны настройки приложения')+'</div>'+
-    (!c.telegram&&c.qr?button('Войти по QR','login','btn'):'')+
-    '<div class="grow"><b>Уведомления</b><br>'+(c.bot?(c.alerts?'Бот настроен':'Автоотправка выключена'):'Только журнал')+'</div>'+
-    button(c.bot?'Настройки бота':'Подключить бота','bot','btn')+
-    '<div class="grow"><b>ВК и сайты</b><br><a class="link" href="#jobs">'+(c.codex?'Codex включён':'Codex выключен')+'</a></div>'
+  bar.innerHTML='<div><span><b>Telegram</b><br>'+ (c.telegram?'Сессия сохранена':c.qr?'Ожидает входа':'Нужны настройки приложения')+'</span>'+
+    (!c.telegram&&c.qr?button('Войти по QR','login','btn'):'')+'</div>'+
+    '<div><span><b>Уведомления</b><br>'+(c.bot?((c.botTest?.state==='Доставлено в Telegram'?'Тест доставлен':'Бот настроен')+(c.alerts?' · автоотправка':' · только журнал')):'Только журнал')+'</span>'+
+    button(c.bot?'Настройки бота':'Подключить бота','bot','btn')+'</div>'+
+    '<div><span><b>ВК и сайты</b><br>'+(c.codex?'Codex включён':'Codex выключен')+'</span><a class="link" href="#jobs">Журнал →</a></div>'
   if($('#login'))$('#login').onclick=loginDialog
   $('#bot').onclick=botDialog
 }
@@ -42,6 +42,7 @@ function loginDialog(){
         field.focus()
         $('#cloud').onsubmit=e=>{
           e.preventDefault()
+          clearTimeout(timeout)
           const password=field.value
           field.value=''
           area.textContent='Проверяем пароль…'
@@ -65,7 +66,7 @@ function loginDialog(){
 }
 function botDialog(){
   const c=state.config
-  popup('<h2 id="title">Бот уведомлений</h2><p class="meta">Токен хранится на этом компьютере. Укажите ID личного чата или @имя канала, где бот может публиковать. В личном чате сначала нажмите «Старт».</p>'+
+  popup('<h2 id="title">Бот уведомлений</h2><p class="meta">'+(c.bot?'Настройки сохранены на этом компьютере. Заполняйте поля только для замены бота или получателя.':'Укажите ID чата, числовой ID закрытого канала или @имя публичного канала. В личном чате сначала нажмите «Старт». В канале разрешите боту публикацию.')+'</p>'+
     '<form class="stack" id="botForm"><label>Токен от BotFather<input type="password" autocomplete="off" required class="text" id="botKey"></label>'+
     '<label>Получатель<input class="text" required id="recipient" autocomplete="off" placeholder="ID чата или @канал"></label>'+
     '<button class="btn primary">Сохранить без отправки</button></form><p class="meta" role="status" id="botStatus">'+esc(c.botTest?.state||'')+'</p>'+
@@ -85,7 +86,8 @@ function botDialog(){
     e.target.disabled=true
     try{
       const r=await api('bot/test',{})
-      $('#botStatus').textContent=r.message
+      if($('#botStatus'))$('#botStatus').textContent=r.message
+      await reload()
     }catch(err){if($('#botStatus'))$('#botStatus').textContent=err.message}
   }
 }

@@ -147,10 +147,11 @@ function shopsPage() {
       esc(shop.summary || 'Сводки пока нет. Проверьте настройки сбора и состояние задания.') + '</p>' +
       (rules ? '<h3>Условия и подтверждения</h3><ul>' + rules + '</ul>' : '') +
       (gaps ? '<h3 class="red">Что уточнить</h3><ul>' + gaps + '</ul>' : '') +
-      '</section><form id="shopActions"><p role="alert" class="red"></p><div class="line actions">' +
+      '</section>'+renderShopRules(shop)+'<form id="shopActions"><p role="alert" class="red"></p><div class="line actions">' +
       '<button type="button" class="btn" id="editShop">Изменить источники</button>' +
       '<button class="btn primary">Повторить исследование</button></div></form>')
     $('#editShop').onclick = () => edit(shop)
+    bindShopRules(shop)
     $('#shopActions').onsubmit = event => {
       event.preventDefault()
       submit(event.currentTarget, 'research', {id: shop.id})
@@ -160,10 +161,10 @@ function shopsPage() {
   const shops = state.shops
   const rows = shops.map((shop, i) => {
     const gaps = shop.gaps?.length
-    const result = gaps ? 'Есть пробелы · ' + gaps : shop.summary ? 'Открыть сводку' : 'Нет сводки'
+    const result = shop.summary ? 'Условия · '+shop.rules.length : 'Сводки пока нет'
     return '<button class="row" data-shop="' + i + '"><span class="grow"><strong>' + esc(shop.name) +
-      '</strong><br><small>' + counts(shop.sources) + '</small></span><span class="' +
-      (gaps ? 'red' : '') + '">' + result + ' →</span></button>'
+      '</strong><br><small>' + counts(shop.sources) + '</small>'+(shop.purchase_note?'<p class="purchase">'+esc(shop.purchase_note)+'</p>':'')+'</span><span class="shopState">' +
+      result + ' →'+(gaps?'<br><small>Требует уточнения · '+gaps+'</small>':'')+'</span></button>'
   }).join('')
   app.innerHTML = '<section class="box stores"><div class="line"><h1>Магазины</h1>' +
     '<button class="btn primary" id="addShop">+ Добавить магазин</button></div>' +
