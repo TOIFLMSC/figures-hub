@@ -24,6 +24,53 @@ class ReleaseTests(TestCase):
         self.assertFalse(accepts(q,dict(url='https://ozon.ru.example.org/1')))
         self.assertTrue(accepts(q,dict(url='https://www.ozon.ru/test')))
 
+    def queue_album(self, count=1):
+        self.enterContext(patch.dict(os.environ,FIGURES_HUB_ALERTS='1'))
+        self.enterContext(patch.object(worker.tg,'bot_enabled',return_value=True))
+        self.enterContext(patch.object(worker.tg,'reader_enabled',return_value=True))
+        send=self.enterContext(patch.object(worker.tg,'send'))
+        url='https://t.me/test_shop/100'
+        with s.db(self.path) as c:
+            s.save(c,'shops',dict(name='Shop',sources=[dict(url=url,role='Товары')]))
+            for _ in range(count):
+                q=dict(Settings(query='Каэдэ',notify=True).model_dump(),revision='test')
+                q['id']=s.save(c,'interests',q)
+                s.transfer(c,'interests',q,[dict(next(fixtures()),url=url,nsfw=True)],live=True)
+        return send
+
+    def test_shared_album_once_and_scoped(self):
+        send=self.queue_album(2)
+        photos=[b'one',b'two']
+        with patch.object(worker.tg,'album',return_value=photos) as read:
+            worker.deliver(self.path)
+            worker.deliver(self.path)
+            read.assert_called_once_with('https://t.me/test_shop/100',100)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1],photos)
+
+    def test_download_delay_before_sending(self):
+        send=self.queue_album()
+        with patch.object(worker.tg,'album',side_effect=worker.tg.TelegramError('pause',retry_after=200)) as read:
+            worker.deliver(self.path)
+            worker.deliver(self.path)
+            send.assert_not_called()
+            read.assert_called_once()
+        with s.db(self.path) as c:
+            self.assertEqual(c.execute('SELECT status FROM notices').fetchone()[0],'Ожидает')
+        with patch.object(worker.tg,'album',return_value=[b'photo']),patch.object(worker.time,'time',return_value=10**11):
+            worker.deliver(self.path)
+        send.assert_called_once()
+
+    def test_cancel_during_album_read(self):
+        send=self.queue_album()
+        def disable(*args):
+            with s.db(self.path) as c:
+                s.save(c,'interests',dict(s.rows(c,'interests')[0],paused=True))
+            return [b'jpeg']
+        with patch.object(worker.tg,'album',side_effect=disable):
+            worker.deliver(self.path)
+        send.assert_not_called()
+
     def test_schedule_cannot_raise_server_ceiling_or_run_with_zero(self):
         for invalid in [dict(daily_limit=4),dict(daily_limit=2,interval=1),dict(daily_limit=2,hour=24)]:
             self.assertEqual(self.client.post('/api/schedule',json=invalid).status_code,422)
@@ -89,7 +136,7 @@ class ReleaseTests(TestCase):
               patch.object(worker.tg,'bot_enabled',return_value=True),
               patch.object(worker.tg,'reader_enabled',return_value=True),
               patch.object(worker.tg,'poll',return_value=(posts,100)),
-              patch.object(worker.tg,'photo',return_value=b'photo'),
+              patch.object(worker.tg,'album',return_value=[b'photo',b'angle']),
               patch.object(worker.ai,'enabled',return_value=True),
               patch.object(worker.ai,'run',return_value=dict(items=[item])) as run,
               patch.object(worker.tg,'send') as send):
@@ -99,7 +146,7 @@ class ReleaseTests(TestCase):
             run.assert_called_once()
             send.assert_called_once()
             self.assertIn(item['url'],send.call_args.args[0])
-            self.assertEqual(send.call_args.args[1],b'photo')
+            self.assertEqual(send.call_args.args[1],[b'photo',b'angle'])
         with s.db(self.path) as c:
             self.assertEqual(s.meta(c,'cursor:'+url),100)
 

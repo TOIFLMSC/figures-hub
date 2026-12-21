@@ -43,6 +43,21 @@
 #tariffForm .link { min-height: 40px; justify-self: start }
 #confirmTariff { border-top: 1px solid var(--line); padding-top: 14px }
 #confirmTariff .tariffActions { margin-top: 8px }
+#tariffForm label[hidden] { display:none }
+#tariffForm label.choice,.costEstimate label:has(input[type="checkbox"]) {
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+#tariffForm .choice input,.costEstimate input[type="checkbox"] { width:18px; min-height:18px; flex:none }
+.costDetails { font-size:14px; margin:12px 0; overflow-wrap:anywhere }
+.costDetails summary { color:var(--red); cursor:pointer }
+.costDetails p { margin:6px 0 }
+.costEstimate { display:grid; gap:10px; margin-top:12px }
+.costEstimate .two label { display:flex; flex-direction:column; justify-content:space-between; gap:4px; min-width:0 }
+.costEstimate .two input { width:100%; min-width:0; margin:0 }
+.costEstimate .btn { justify-self:start }
+.costEstimate [role=status]:empty { display:none }
 @media (max-width:720px) {
   #tariffForm .tariffActions .btn { width: auto; flex: auto }
 }

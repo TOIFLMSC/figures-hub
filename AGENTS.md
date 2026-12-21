@@ -8,6 +8,6 @@
 - python -m unittest discover -s tests
 - python -m pip check
 - node --check для каждого файла в static
-- node tests/browser.cjs, node tests/flows.cjs и node tests/gallery.cjs при запущенном сервисе, установленном Chrome и Playwright. Используйте отдельную базу для изменений. Переменная PRACTICE=1 включает сценарии редактирования на учебных данных.
+- node tests/browser.cjs, node tests/flows.cjs, node tests/gallery.cjs, node tests/interests.cjs и node tests/estimate.cjs при запущенном сервисе, установленном Chrome и Playwright. Используйте отдельную базу для изменений. Переменная PRACTICE=1 включает сценарии редактирования на учебных данных.
 
 Никаких токенов, сессий, локальных БД, приватных списков, QR, отчётов с личными данными и журналов запросов в Git. Внешняя отправка и платные вызовы требуют разрешения владельца. Для ревью используйте изолированные тестовые данные.

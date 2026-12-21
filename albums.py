@@ -45,6 +45,29 @@ def attach(c,lot,files,caption=''):
                  VALUES(?,?,?,NULL)""",(lot,json.dumps(unique),caption))
 
 
+def for_delivery(path,lot):
+    """Only this offer's imported media, never another seller's gallery."""
+    import storage as s
+    with s.db(path) as c:
+        row=c.execute('SELECT files FROM albums WHERE lot=?',(lot,)).fetchone()
+    if not row:
+        return []
+    base=Path(path).parent.resolve()/'media'
+    pictures=[]
+    for name in json.loads(row[0]):
+        if not FILE.fullmatch(name):
+            continue
+        f=base/name
+        try:
+            if f.is_file() and not f.is_symlink() and f.resolve().parent==base and f.stat().st_size<=10_000_000:
+                blob=f.read_bytes()
+                if hashlib.sha256(blob).hexdigest()==f.stem:
+                    pictures.append(blob)
+        except OSError:
+            continue
+    return pictures
+
+
 def process(path):
     """Handle one pending album outside the SQLite transaction."""
     import storage as s

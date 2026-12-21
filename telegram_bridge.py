@@ -360,6 +360,14 @@ def photo(source: str, post_id: int) -> bytes | None:
     return _read(name, fetch)
 
 
+def _photo_format(photo):
+    if photo.startswith(b'\x89PNG'):
+        return 'png', 'png'
+    if photo[8:12] == b'WEBP':
+        return 'webp', 'webp'
+    return 'jpg', 'jpeg'
+
+
 def _payload(chat, text, image):
     if not text.strip() or len(text) > (1024 if image else 4096):
         raise TelegramError("Проверьте длину сообщения для Telegram.")
@@ -367,11 +375,12 @@ def _payload(chat, text, image):
         if len(image) > 10_000_000:
             raise TelegramError("Фотография превышает лимит Telegram.")
         boundary = secrets.token_hex(24)
+        ext, mime = _photo_format(image)
         head = (
             f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat}\r\n'
             f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{text}\r\n'
-            f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="photo.jpg"\r\n'
-            'Content-Type: image/jpeg\r\n\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="photo.{ext}"\r\n'
+            f'Content-Type: image/{mime}\r\n\r\n'
         )
         body = head.encode() + image + f"\r\n--{boundary}--\r\n".encode()
         return body, f"multipart/form-data; boundary={boundary}"
@@ -388,20 +397,85 @@ def _payload(chat, text, image):
     return json.dumps(fields).encode(), "application/json"
 
 
-def send(text: str, photo_url: str | bytes | None = None) -> int:
-    """One Bot API attempt, without redirects, chat overrides or automatic retries."""
+def _caption(text):
+    if len(text.encode('utf-16-le')) <= 2048:
+        return text
+    # Keep the source link even if the description exceeds Telegram's caption size.
+    prefix, sep, tail = text.rpartition('\n')
+    if not sep or len(tail.encode('utf-16-le')) > 1900:
+        prefix, tail = text, ''
+    limit = 2048 - len(('…\n'+tail).encode('utf-16-le'))
+    return prefix.encode('utf-16-le')[:limit].decode('utf-16-le','ignore')+'…\n'+tail
+
+
+def _group_payload(chat, caption, photos):
+    boundary = secrets.token_hex(24)
+    media = []
+    parts = []
+    def field(name, data, extra=''):
+        header = f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{extra}\r\n\r\n'
+        parts.extend((header.encode(),data,b'\r\n'))
+    field('chat_id',chat.encode())
+    if not caption:
+        field('disable_notification',b'true')
+    for i, photo in enumerate(photos):
+        name = f'frame{i}'
+        ext, mime = _photo_format(photo)
+        field(name,photo,f'; filename="{name}.{ext}"\r\nContent-Type: image/{mime}')
+        media.append(dict(type='photo',media='attach://'+name))
+    if caption:
+        media[0]['caption']=caption
+    field('media',json.dumps(media,ensure_ascii=False).encode())
+    parts.append(f'--{boundary}--\r\n'.encode())
+    return b''.join(parts),f'multipart/form-data; boundary={boundary}'
+
+
+def send(text: str, photo_url: str | bytes | list[bytes] | None = None) -> int:
+    """Pin the recipient once. Never repeat a partially delivered album."""
     bot = _bot()
     if not bot:
         raise TelegramError("Не настроен бот Telegram или получатель.")
     token, chat = bot
+    if isinstance(photo_url,list):
+        if not text.strip() or any(not isinstance(p,bytes) or not p or len(p)>10_000_000 for p in photo_url):
+            raise TelegramError('Проверьте подпись и размер фотографий.')
+        photos=list(dict.fromkeys(photo_url))
+        if len(photos)>1:
+            first=None
+            while photos:
+                # With 11 left use 9+2, so all parts are valid media groups.
+                n=9 if len(photos)==11 else 10
+                batch,photos=photos[:n],photos[n:]
+                body,kind=_group_payload(chat,_caption(text) if first is None else '',batch)
+                try:
+                    mid=_request(token,'sendMediaGroup',body,kind,len(batch))
+                except TelegramError:
+                    if first is not None:
+                        raise TelegramError('Альбом передан частично.',uncertain=True) from None
+                    raise
+                if first is None:
+                    first=mid
+            return first
+        photo_url=photos[0] if photos else None
+    if photo_url:
+        text=_caption(text)
     body, content_type = _payload(chat, text, photo_url)
     method = "sendPhoto" if photo_url else "sendMessage"
-    conn = http.client.HTTPSConnection("api.telegram.org", timeout=20)
+    return _request(token,method,body,content_type)
+
+
+def _request(token,method,body,content_type,count=1):
+    conn = http.client.HTTPSConnection("api.telegram.org", timeout=60 if count>1 else 20)
     try:
         conn.request("POST", f"/bot{token}/{method}", body, {"Content-Type": content_type})
         reply = conn.getresponse()
         result = json.loads(reply.read(1_000_000))
         if result.get("ok") is True and reply.status == 200:
+            if count>1:
+                rows=result["result"]
+                if len(rows)!=count or not all(m.get('message_id') for m in rows):
+                    raise TelegramError('Не все фотографии подтверждены Telegram.',uncertain=True)
+                return int(rows[0]['message_id'])
             return int(result["result"]["message_id"])
         retry = result.get("parameters", {}).get("retry_after")
         raise TelegramError("Telegram отклонил уведомление.",

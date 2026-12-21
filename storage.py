@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 import sqlite3
 import albums
+import edition_checks
 
 from domain import now, accepts, score, Item, digest, since, edition_key, norm, price_fields
 
@@ -269,10 +270,7 @@ def transfer(c,kind,query,items,*,semantic=False,live=False):
         except ValueError:
             rejected+=1
             continue
-        saved_key=meta(c,"edition:"+d['key'])
-        if saved_key:
-            d.update(key=saved_key,lot=digest(saved_key,d['url'],norm(d['vendor'])))
-        d['lot']=meta(c,'lot:'+d['lot'],d['lot'])
+        edition_checks.resolve(c,d, list(hits.values())+query.get('results',[]) if kind=='searches' else ())
         rank=score(query,d,semantic)
         if not rank or not accepts(query,d) or not within(query,d):
             # A changed tracked lot must not keep yesterday's lower quote.
@@ -298,9 +296,11 @@ def library(c):
         group=grouped.setdefault(r['key'],dict(key=r['key'],favorite=bool(r['favorite']),
           manual=bool(r['manual']),note=r['note'],all=[],matches=set(),offers=[],rank=0))
         d=dict(json.loads(r['value']),checked=r['checked'])
+        d['jan']=edition_checks.barcode(d)
+        d['version']=digest(signature(d),d['evidence'])
+        edition_checks.annotate(d)
         d['photos']=['/api/media/'+name for name in json.loads(r['files'] or '[]')]
         d['photo_caption']=r['caption'] or ''
-        d['version']=digest(signature(d),d['evidence'])
         d['history']=history(c,d['lot'],limit=10)
         d['history_count']=len(d['history']) if len(d['history'])<10 else c.execute(
             "SELECT count(*) FROM price_events WHERE lot=?",(d['lot'],)).fetchone()[0]
@@ -308,7 +308,7 @@ def library(c):
         d['matches']=list(matched)
         group['matches'].update(matched)
         group['all'].append(d)
-        if matched or group['manual']:
+        if matched or group['manual'] or group['favorite']:
             group['offers'].append(d)
             group['rank']=max(group['rank'],max(matched.values(),default=0))
     for g in grouped.values():
@@ -318,4 +318,3 @@ def library(c):
         del g['all']
         g['matches']=sorted(g['matches'])
     return list(grouped.values())
-

@@ -3,7 +3,7 @@ const demo = new URLSearchParams(location.search).get('demo')==='1'
 const pages={library:'Библиотека',interests:'Мои интересы',favorites:'Избранное',search:'Поиск',shops:'Магазины',jobs:'Журнал'}
 const kinds=['Тема','Персонаж','Тайтл','Игра','Стиль','Категория','Производитель','NSFW']
 const sorts={relevance:'По совпадению',price:'Сначала дешевле',stock:'Сначала в наличии',days:'Сначала быстрее',height:'По высоте'}
-const availability={stock:'В наличии',preorder:'Предзаказ',order:'Под заказ',archive:'Нет предложения'}
+const availability={stock:'В наличии',preorder:'Предзаказ',order:'Под заказ',preview:'Анонс',ended:'Предзаказ завершён',sold:'Нет в наличии',check:'Требует проверки'}
 const conditions={new:'Новая',open:'Распакована',used:'Б/у',unknown:'Состояние не указано'}
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
 const options=(list,ch)=>list.map((v,i)=>'<option value="'+i+'" '+(i===ch?'selected':'')+'>'+esc(v)+'</option>').join('')
@@ -107,7 +107,7 @@ function interestsPage(){
     '<p class="sub">Выберите, что попадёт в библиотеку. Для каждой темы можно задать свою глубину поиска и уведомления.</p>'+
     (!demo&&!state.config.codex?'<p class="meta">Внешний сбор выключен. Пока доступны совпадения по сохранённым карточкам. <a class="link" href="#jobs">Журнал</a></p>':'')+
     (state.interests.length?'':'<p class="inset">Начните с персонажа, игры или категории. Для поиска без подписки откройте <a href="#search" class="link">разовый поиск</a>.</p>')+
-    state.interests.map(q=>'<article class="row"><div class="grow"><small>'+esc(q.kind)+' · '+(q.paused?'На паузе':q.months===null?'Вся история':q.months?q.months+' мес.':'Только новые')+(q.notify?' · Уведомления':'')+'</small>'+
+    state.interests.map(q=>'<article class="row interest-row">'+interestArt(q)+'<div class="grow"><small>'+esc(q.kind)+' · '+(q.paused?'На паузе':q.months===null?'Вся история':q.months?q.months+' мес.':'Только новые')+(q.notify?' · Уведомления':'')+'</small>'+
     '<h3><button data-view="'+q.id+'">'+esc(q.query)+' →</button></h3><p class="sub">'+esc(q.franchise||q.aliases.join(' · '))+'</p>'+
     '<small>В библиотеке '+state.library.filter(g=>g.matches.includes(q.id)).length+' · '+stamp(q.checked)+'</small>'+issues(q.gaps)+'</div>'+
     '<div class="tools">'+(q.paused||(!demo&&!state.config.codex)?'':'<button class="btn" data-act="refresh">Обновить</button>'+
@@ -133,11 +133,12 @@ function jobsPage(){
   app.innerHTML='<section class="box"><div class="line"><h1>Журнал</h1><a class="btn" href="'+(demo?'/':'/?demo=1')+'">'+(demo?'В личную библиотеку':'Учебная база')+' ↗</a></div>'+
     '<div class="inset">Codex '+(c.codex?'включён':'выключен')+' · Сегодня запусков — '+c.used+' · Текущий дневной лимит — '+c.limit+
     ' · Telegram '+(c.telegram?'настроен':'без сессии')+' · Бот '+(c.bot?'настроен':'выключен')+
-    '<p class="meta">'+(demo?'Изолированные примеры. Внешних запросов нет.':!c.codex?'Внешние проверки выключены в этом процессе.':!c.schedule.active?'Автоматические проверки на паузе.':'Проверки после '+c.schedule.hour+':00 МСК · Telegram каждые '+c.schedule.interval+' с.')+'</p>'+esc(c.error)+button('Расписание и лимиты','schedule','link')+'</div>'+
-    usagePanel(c.stats)+'<h3>Уведомления</h3>'+(state.notices.map(n=>'<p class="row">'+esc(n.item.name+' · '+n.item.vendor)+' · '+esc(n.status)+' · '+stamp(n.created)+'</p>').join('')||'<p class="sub">Новых предложений пока нет.</p>')+
+    '<p class="meta">'+(demo?'Изолированные примеры. Внешних запросов нет.':!c.codex?'Поиск через Codex выключен.':!c.schedule.active?'Автоматические проверки на паузе.':'Проверки после '+c.schedule.hour+':00 МСК · Telegram каждые '+c.schedule.interval+' с.')+'</p>'+esc(c.error)+button('Расписание и лимиты','schedule','link')+'</div>'+
+    coverageSummary()+'<div id="watchpilot"></div>'+usagePanel(c.stats)+'<h3>Уведомления</h3>'+(state.notices.map(n=>'<p class="row">'+esc(n.item.name+' · '+n.item.vendor)+' · '+esc(n.status)+' · '+stamp(n.created)+'</p>').join('')||'<p class="sub">Новых предложений пока нет.</p>')+
     '<h3 class="section">Задания</h3>'+state.jobs.map(j=>'<div class="row"><div class="grow"><strong>'+esc(j.label)+'</strong> · '+esc(({pilot:'Первый поиск',daily:'Ежедневная проверка',feed:'Telegram',refresh:'Обновление'})[j.mode]||({interests:'Интерес',shops:'Условия магазина',searches:'Поиск'})[j.kind])+'<br><small>'+stamp(j.created)+(j.count!=null&&j.kind!=='shops'?' · Получено предложений извне — '+j.count:'')+'</small>'+issues(j.gaps)+'</div><b>'+esc(j.state)+'</b></div>').join('')+'</section>'
 }
-const badge=d=>'<span class="badge s'+Object.keys(availability).indexOf(d.status)+'">'+availability[d.status]+'</span>'
+const availabilityKey=d=>d.availability?.code||(d.status==='archive'?'check':d.status)
+const badge=d=>'<span class="badge s'+Object.keys(availability).indexOf(availabilityKey(d))+'">'+availability[availabilityKey(d)]+'</span>'
 const facts=d=>[d.maker,d.scale,d.height_cm?d.height_cm+' см':''].filter(Boolean).join(' · ')
 const cost=d=>d.status==='archive'?(d.price?money(d.price,d.currency):'Справочно'):d.total!=null?(d.price_confidence==='confirmed'?'':'≈ ')+money(d.total):d.price?money(d.price,d.currency):'Цена по запросу'
 const detailCost=d=>d.status==='archive'?'цена из публикации':d.total!=null?'до Москвы':'без расчёта доставки'
@@ -155,16 +156,17 @@ function showEdition(g,d=g.offers[0],selected=''){
   popup('<div class="details"><div class="photo-column"><div class="photo-stage">'+art(d,g)+'</div><div class="photo-info"><div class="photo-source"></div></div><div class="photo-extra"><p class="meta">'+esc(d.franchise)+'</p>'+
     (existing?'<form id="notes"><label>Заметка<textarea class="text" maxlength="1200" rows="2">'+esc(existing.note)+'</textarea></label><button class="link">Сохранить заметку</button></form>':'')+
     '</div></div><section>'+badge(d)+'<h2 id="title">'+esc(d.name)+'</h2><div class="sub">'+esc(facts(d))+'</div>'+
-    '<p class="meta">'+esc([conditions[d.condition],d.defects,d.days!=null?d.days+' дн. до Москвы':''].filter(Boolean).join(' · '))+'</p>'+
-    (g.offers.length>1?'<h3>Предложения и источники · '+g.offers.length+'</h3>'+g.offers.map((v,i)=>'<button data-lot="'+i+'" class="seller pair '+(v===d?'active':'')+'"><span>'+esc(v.vendor||v.maker)+' · '+availability[v.status]+'</span><b>'+cost(v)+'</b></button>').join(''):'')+
+    '<p class="meta">'+esc(d.availability?.reason)+'</p><p class="meta">'+esc([d.jan?'JAN '+d.jan:'',d.matched_by,conditions[d.condition],d.defects,d.days!=null?d.days+' дн. до Москвы':''].filter(Boolean).join(' · '))+'</p>'+
+    (g.offers.length>1?'<h3>Предложения и источники · '+g.offers.length+'</h3>'+g.offers.map((v,i)=>'<button data-lot="'+i+'" class="seller pair '+(v===d?'active':'')+'"><span>'+esc(v.vendor||v.maker)+' · '+availability[availabilityKey(v)]+'</span><b>'+cost(v)+'</b></button>').join(''):'')+
     (d.price?'<div class="estimate"><strong>'+esc(d.vendor)+'</strong><p class="price">'+cost(d)+' <small>'+detailCost(d)+'</small></p>'+
     part('Цена товара',money(d.price,d.currency))+(d.currency!=='RUB'?part('Курс за единицу',money(d.rate)):'')+
     part('Комиссия',money(d.fee))+part('Доставка',money(d.shipping))+(d.deposit!=null?part('В том числе аванс',money(d.deposit)):'')+'</div>':'<h3>'+esc(d.vendor||'Справочная карточка')+'</h3>')+
-    quoteInfo(d,existing)+proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+' · '+esc(productionLabels[d.production||'unknown'])+'</p>'+
+    tariffBreakdown(d)+quoteInfo(d,existing)+proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+' · '+esc(productionLabels[d.production||'unknown'])+'</p>'+
     (!demo?'<a class="btn primary full" href="'+esc(d.url)+'" target="_blank" rel="noopener noreferrer">'+(d.status==='archive'?'Открыть источник':'Перейти к продавцу')+' ↗</a>':'')+
-    (page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
+    coverageDetails(existing)+(page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
   photoAlbum($('.photo-column'),d,g,'detail',selected)
   qa('[data-lot]',b=>b.onclick=()=>showEdition(g,g.offers[b.dataset.lot]))
+  if($('#compare'))$('#compare').onclick=()=>action('compare',{key:g.key})
   if($('#verify'))$('#verify').onclick=()=>action('verify',{lot:d.lot,version:d.version,verified:d.price_confidence!=='confirmed'})
   if($('#save'))$('#save').onclick=()=>action('save',{id:search,key:g.key})
   if($('#notes'))$('#notes').onsubmit=e=>{e.preventDefault();action('edition',{key:g.key,note:$('#notes textarea').value})}
@@ -191,7 +193,7 @@ function gallery(){
   const intro=once?'Поиск сохраняется в истории. Добавьте выбранные модели в библиотеку или создайте интерес.':
     page==='archive'?'Модели без активной привязки. Сердце вернёт издание в библиотеку.':
     library?'По вашим интересам и вручную. Цены с доставкой до Москвы отмечены знаком ≈.':'Ваши сохранённые модели.'
-  const filters=library?'<select id="interest" aria-label="Интерес"><option value="0">Все интересы</option>'+pick(Object.fromEntries(state.interests.map(q=>[q.id,q.query])),interest)+'</select>':''
+  const filters=library?'<select id="interest" aria-label="Интерес"><option value="0">Все интересы</option>'+interestOptions()+'</select>':''
   app.innerHTML='<div class="line"><h1>'+title+' <span class="number" id="count"></span></h1><div class="tools">'+(library?'<a href="#archive" class="link">Архив</a>':'')+actionBtn+'</div></div>'+
     '<div class="meta">'+intro+(pending.length?' <a href="#jobs" class="link">Заданий в работе · '+pending.length+'</a>':'')+'</div>'+
     (once&&q?'<div class="line section"><select class="history" id="history" aria-label="История поиска">'+pick(Object.fromEntries(state.searches.map(v=>[v.id,v.query+' · '+stamp(v.created)])),search)+'</select>'+button('Создать интерес','copy')+'</div>'+issues(q.gaps):'')+
@@ -213,13 +215,13 @@ function gallery(){
     const priceTier=d=>d.total!=null?0:d.price==null?3:d.currency==='RUB'?1:2
     const byPrice=(a,b)=>priceTier(a)-priceTier(b)||
       (a.total!=null?a.total-b.total:a.currency==='RUB'&&a.price!=null?a.price-b.price:0)
-    const stock=d=>Object.keys(availability).indexOf(d.status)
+    const stock=d=>Object.keys(availability).indexOf(availabilityKey(d))
     const compare=(a,b)=>(a.status==='archive')-(b.status==='archive')||byPrice(a,b)||stock(a)-stock(b)
     const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]
     const byOrder=(a,b)=>order==='price'?byPrice(a.offers[0],b.offers[0]):score(a)-score(b)
     const hasPhoto=g=>g.offers.some(d=>d.photos?.length||d.image||d.cover!=null||d.art!=null)
-    const matches=sources.map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===d.status)&&
-      [d.name,d.character,d.maker,d.franchise,d.vendor,...d.tags].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())).sort(compare)}))
+    const matches=sources.map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===availabilityKey(d))&&
+      [d.name,d.character,d.maker,d.franchise,d.vendor,d.jan,...d.tags].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())).sort(compare)}))
       .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
     $('.grid').innerHTML=''
     $('#count').textContent=matches.length
@@ -260,7 +262,7 @@ function render(){
   $('.demo').textContent=demo?'Учебная база':state.config.codex?'Codex включён':'Локально'
   if(page==='shops')shopsPage()
   else if(page==='interests')interestsPage()
-  else if(page==='jobs'){jobsPage();$('#schedule').onclick=scheduleDialog}
+  else if(page==='jobs'){jobsPage();renderWatchpilot();$('#schedule').onclick=scheduleDialog}
   else gallery()
 }
 async function reload(background=false){
@@ -281,5 +283,3 @@ window.onhashchange=()=>{
 }
 reload().catch(()=>tell('Сервис недоступен'))
 setInterval(()=>{if(!document.hidden&&!panel.open)reload(true).catch(()=>tell('Нет связи с сервисом'))},2500)
-
-

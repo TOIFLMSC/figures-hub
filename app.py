@@ -21,7 +21,10 @@ import budget
 import stores
 import markets
 import schedule
-from tariffs import Tariff
+from tariffs import Tariff, Parcel
+import comparisons
+import watchpilot
+import edition_checks
 import private_config
 from connections import bot_routes
 
@@ -74,6 +77,7 @@ def create_app(folder=DATA,background=True):
 
     app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
     app.include_router(login)
+    watchpilot.routes(app,paths[False])
     app.include_router(bot_routes(paths[False]))
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1","localhost","testserver"])
 
@@ -125,12 +129,40 @@ def create_app(folder=DATA,background=True):
                         for row in s.rows(c,kind)]
             events=[dict(id=r['id'],interest=r['interest'],item=json.loads(r['value']),status=r['status'],created=r['created'])
                     for r in c.execute("SELECT * FROM notices WHERE status!='База' ORDER BY id DESC LIMIT 100")]
-            return dict(config=dict(config(demo),used=s.meta(c,'calls:'+now()[:10],0),
+            shops=public('shops')
+            library=stores.describe_costs(s.library(c),shops)
+            comparisons.describe(c,library)
+            searches=public('searches')
+            for search in searches:
+                for item in search.get('results',[]):
+                    edition_checks.annotate(item)
+            interests=public('interests')
+            for q in interests:
+                art=s.meta(c,'portrait:'+str(q['id']),{})
+                if art.get('query')==q['query'] and art.get('kind')==q['kind']:
+                    q['portrait']='/api/media/'+art['file']
+                    q['credit']=art.get('source','')
+                    q['focus']=art.get('focus')
+            return dict(watchpilot=watchpilot.report(c) if not demo else None,
+                    config=dict(config(demo),used=s.meta(c,'calls:'+now()[:10],0),
                       qr=not demo and qr_auth.configured(),botTest=s.meta(c,'bot_test'),markets=markets.catalog(''),
                       alerts=not demo and os.getenv('FIGURES_HUB_ALERTS')=='1',stats=budget.report(c),
                       limit=budget.daily_cap(c),schedule=schedule.read(c),ceiling=budget.caps()[0],error=s.meta(c,'tg_error','')),
-                    shops=public('shops'),reports=public('reports'),interests=public('interests'),searches=public('searches'),
-                    jobs=s.rows(c,'jobs',80),notices=events,library=s.library(c))
+                    shops=shops,reports=public('reports'),interests=interests,searches=searches,
+                    jobs=s.rows(c,'jobs',80),notices=events,library=library)
+
+    @app.post('/api/estimate')
+    def estimate(data:Parcel,demo:bool=False):
+        with s.db(paths[demo]) as c:
+            return stores.estimate(c,data)
+
+    @app.post('/api/compare')
+    def compare(data:Edition,demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        with s.db(paths[demo]) as c:
+            comparisons.enqueue(c,data.key)
+        return {'ok':True}
 
     @app.get('/api/markets')
     def catalog(query:str=''):
@@ -266,6 +298,11 @@ def create_app(folder=DATA,background=True):
                 r=c.execute("UPDATE editions SET note=? WHERE key=?",(data.note,data.key))
             if not r.rowcount:
                 raise LookupError()
+            if data.note is None and not demo:
+                if c.execute('SELECT favorite FROM editions WHERE key=?',(data.key,)).fetchone()[0]:
+                    comparisons.enqueue(c,data.key)
+                else:
+                    comparisons.cancel(c,data.key)
             return {"ok":True}
 
     app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
@@ -277,5 +314,3 @@ if __name__=="__main__":
     import uvicorn
     private_config.load()
     uvicorn.run(app,host='127.0.0.1',port=PORT,access_log=False)
-
-

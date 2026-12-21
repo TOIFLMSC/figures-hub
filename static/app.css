@@ -119,3 +119,21 @@ button:disabled{opacity:.6}
   .card .photo-nav{top:7px;left:5px;right:46px;max-width:100px}
   .card .photo-nav button{flex:1;min-width:24px}
 }
+
+.interest-art{position:relative;width:58px;height:74px;flex:none;overflow:hidden;border-radius:8px;background:#eae4d9;display:grid;place-items:center;font:24px var(--serif)}
+.interest-art.portrait{height:58px;border-radius:50%}
+.interest-art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 22%}
+.interest-row>.grow{min-width:0}
+.interest-row h3 button{text-align:left}
+.coverage{margin:16px 0}
+.coverage summary{padding-block:9px;font-weight:600}
+.check-row{border-top:1px solid var(--line);padding:10px 0;overflow-wrap:anywhere;font-size:14px}
+.check-row small{display:block;margin:4px 0;color:var(--mute);font-size:13px}
+.check-row strong{font-weight:600}
+.card .badge.s4,.card .badge.s5,.card .badge.s6,.details .badge.s4,.details .badge.s5,.details .badge.s6{color:var(--mute)}
+@media(max-width:720px){
+  .interest-row{display:grid;grid-template-columns:46px minmax(0,1fr);align-items:start;gap:8px 11px}
+  .interest-row .tools{grid-column:2;flex-wrap:wrap}
+  .interest-art{width:46px;height:60px}
+  .interest-art.portrait{height:46px}
+}

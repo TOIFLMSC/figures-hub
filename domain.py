@@ -129,6 +129,11 @@ class Item(BaseModel):
     maker: str = ""
     scale: str = ""
     height_cm: float | None = Field(None, gt=0, le=3000)
+    jan: str = ""
+    variant: str = Field(default="",max_length=150)
+    deadline: str = ""
+    released_on: str = ""
+    expected_by: str = ""
     nsfw: bool = False
     tags: list[str] = Field(default_factory=list)
     url: str = Field(max_length=2000)
@@ -164,13 +169,25 @@ class Item(BaseModel):
             raise ValueError("Нужна HTTPS-ссылка")
         return v
 
-    @field_validator("date")
+    @field_validator("date","deadline","released_on","expected_by")
     @classmethod
     def valid_date(cls,v):
         return date.fromisoformat(v[:10]).isoformat() if v else ""
 
     def normalized(self):
+        import edition_checks
         d=self.model_dump()
+        d["jan"]=edition_checks.barcode(d)
+        for tag in d['tags']:
+            if tag.startswith('JAN '):
+                d['jan']=d['jan'] or edition_checks.jan(tag[4:])
+            for k in ('deadline','released_on','expected_by'):
+                if re.fullmatch(k+r'=\d{4}-\d\d-\d\d',tag):
+                    try:
+                        d[k]=date.fromisoformat(tag.split('=')[1]).isoformat()
+                    except ValueError:
+                        pass
+        edition_checks.annotate(d)
         d["scale"]=canonical_scale(self.scale)
         if self.currency=="RUB":
             d["rate"]=1
@@ -242,4 +259,3 @@ def accepts(q,d):
     if q.get("budget") and (d["total"] is None or d["total"]>q["budget"]):
         return False
     return True
-

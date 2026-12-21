@@ -1,10 +1,14 @@
 """Manual tariff boundaries. No source, rate or quote is fetched here."""
 from unittest import TestCase
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from pydantic import ValidationError
 
-from domain import Item
-from tariffs import Tariff, apply_tariffs
+from domain import Item, Shop
+import stores
+import storage as s
+from tariffs import Tariff, Parcel, apply_tariffs, describe
 
 
 CHANNEL = 'https://t.me/hub_shop'
@@ -29,6 +33,115 @@ def shop(*rules):
 
 
 class TariffTests(TestCase):
+    def test_split_shipping_and_local_unknown(self):
+        row=card(weight_kg=1, dimensions_cm=[30,20,20])
+        split=rule(shipping_mode='split',volume_divisor=5000,per_kg=300)
+        partial=describe(row,[shop(split)])
+        self.assertEqual(partial['linehaul'],[1320,1320])
+        self.assertIsNone(partial['local'])
+        self.assertIsNone(apply_tariffs(row,[shop(split)])['shipping'])
+        self.assertIn('по Москве',' '.join(partial['missing']))
+        split.update(local_shipping=250)
+        updated=apply_tariffs(row,[shop(split)])
+        self.assertEqual(updated['shipping'],1570)
+        self.assertEqual(Item(**updated).normalized()['total'],12620)
+        self.assertEqual(apply_tariffs(dict(row,shipping=0),[shop(split)])['shipping'],0)
+
+    def test_quote_range_is_not_a_fixed_cost(self):
+        split=rule(shipping_mode='split',shipping_fixed=0,surcharge=0,per_kg=1100,
+                   per_kg_max=1200,local_shipping=300)
+        row=card(weight_kg=1.5,volume_weight_kg=2)
+        estimate=describe(row,[shop(split)])
+        self.assertEqual(estimate['linehaul'],[2200,2400])
+        self.assertEqual(estimate['total'],[13550,13750])
+        self.assertIsNone(apply_tariffs(row,[shop(split)])['shipping'])
+        self.assertIsNone(describe(card(),[shop(split)])['total'])
+        self.assertEqual(describe(dict(row,shipping=0),[shop(split)])['total'],[11050]*2)
+
+    def test_diagnosis_and_manual_scenario(self):
+        for rules,status in [([], 'missing'),([rule(currency='JPY')], 'currency'),
+                             ([rule(source=VK)],'source'),([rule(valid_until='2026-11-30')],'date'),
+                             ([rule(),rule()], 'conflict'),([rule()], 'matched')]:
+            self.assertEqual(describe(card(),[shop(*rules)])['state'],status)
+        original=card()
+        parcel=Parcel(lot='example',rate=13,fee=0,linehaul=500,local_shipping=150)
+        self.assertEqual(describe(original,[],parcel)['total'],[11050]*2)
+        self.assertEqual(original,card())
+        self.assertIsNone(describe(original,[],Parcel(lot='example',rate=13,fee=0,linehaul=0))['total'])
+        self.assertEqual(describe(card(rate=12,fee=100,shipping=0),[],parcel)['total'],[9700]*2)
+
+    def test_reference_tariff_is_opt_in(self):
+        rule_data=rule(reference_only=True,shipping_mode='split',local_shipping=0)
+        self.assertEqual(apply_tariffs(card(),[shop(rule_data)]),card())
+        self.assertIsNone(describe(card(),[shop(rule_data)])['total'])
+        estimate=describe(card(),[shop(rule_data)],Parcel(lot='example',use_reference=True))
+        self.assertEqual(estimate['total'],[11650]*2)
+
+    def test_per_kg_estimate_with_missing_weights_and_surcharge(self):
+        data=rule(reference_only=True,currency='RUB',rate=None,fee_fixed=None,fee_percent=None,
+                  per_kg=1100,per_kg_max=1200,shipping_fixed=0,surcharge=None,shipping_mode='split')
+        modes=[shop(data)]
+        row=card(currency='RUB',price=10000)
+        inputs=dict(lot='example',use_reference=True,weight_kg=1.5,
+                    dimensions_cm=[30,20,20],volume_divisor=6000,fee=0,local_shipping=200)
+        self.assertIsNone(describe(row,modes,Parcel(**inputs))['total'])
+        estimate=describe(row,modes,Parcel(**inputs,surcharge=100))
+        self.assertEqual(estimate['weight'],2)
+        self.assertEqual(estimate['linehaul'],[2300,2500])
+        self.assertEqual(estimate['total'],[12500,12700])
+        for bad in [[1,-1,1],[1,1],[0,0,0]]:
+            with self.assertRaises(ValidationError):
+                Parcel(lot='example',dimensions_cm=bad)
+
+    def test_editing_shop_does_not_leave_stale_tariff_amounts(self):
+        with TemporaryDirectory() as td:
+            path=Path(td)/'test.sqlite'
+            s.setup(path)
+            with s.db(path) as c:
+                channel=stores.parse_list('Shop\n'+CHANNEL)[0]
+                key=stores.upsert(c,channel,enqueue=False)
+                stores.change_rules(c,s.get(c,'shops',key),[Tariff(**rule())])
+                row=Item(**stores.prepare(card(),s.rows(c,'shops'))).normalized()
+                s.store_item(c,row)
+                p=Parcel(lot=row['lot'])
+                self.assertEqual(stores.estimate(c,p)['total'],[11650]*2)
+                with self.assertRaises(LookupError):
+                    stores.estimate(c,Parcel(lot='other'))
+                other=stores.parse_list('Shop\n'+VK)[0]
+                stores.upsert(c,Shop(**dict(other.model_dump(),id=key)),enqueue=False)
+                library=stores.describe_costs(s.library(c),s.rows(c,'shops'))
+                offer=library[0]['offers'][0]
+                self.assertIsNone(offer['total'])
+                self.assertEqual(offer['costs']['state'],'missing')
+                self.assertIsNone(offer['shop_id'])
+
+    def test_api_range_preview_is_private_and_does_not_mutate_listing(self):
+        from app import create_app
+        from fastapi.testclient import TestClient
+        with TemporaryDirectory() as td, TestClient(create_app(Path(td),False)) as client:
+            with s.db(Path(td)/'practice.sqlite') as c:
+                key=stores.upsert(c,stores.parse_list('Shop\n'+CHANNEL)[0],enqueue=False)
+                row=Item(**stores.prepare(card(),s.rows(c,'shops'))).normalized()
+                s.store_item(c,row)
+            tariff=rule(reference_only=True,per_kg=100,per_kg_max=150,shipping_mode='split')
+            headers={'X-Tirazh':'1'}
+            response=client.post('/api/tariffs?demo=true',headers=headers,json=dict(id=key,tariffs=[tariff]))
+            self.assertEqual(response.status_code,200,response.text)
+            def offer():
+                return client.get('/api/state?demo=true').json()['library'][0]['offers'][0]
+            before=offer()
+            self.assertEqual(before['costs']['state'],'reference')
+            payload=dict(lot=row['lot'],use_reference=True,weight_kg=2,volume_weight_kg=1,local_shipping=350)
+            url='/api/estimate?demo=true'
+            result=client.post(url,headers=headers,json=payload)
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()['total'],[12200,12300])
+            self.assertEqual(offer(),before)
+            self.assertEqual(client.post('/api/estimate',headers=headers,json=payload).status_code,404)
+            self.assertEqual(client.post(url,json=payload).status_code,403)
+            self.assertEqual(client.post(url,headers=headers,json=dict(payload,fee=-1)).status_code,422)
+            self.assertEqual(client.post(url,headers=headers,json=dict(payload,price=1)).status_code,422)
+
     def test_manual_amounts_feed_the_existing_total_once(self):
         original=card(deposit=3000)
         shops=[shop(rule())]
@@ -114,7 +227,9 @@ class TariffTests(TestCase):
                         {'rate':0}, {'rate':'float(99)'}, {'rate':float('nan')},
                         {'evidence':' '}, {'source':'https://t.me/shop?x=1'},
                         {'valid_from':'2026-03-10','valid_until':'2026-02-01'},
-                        {'valid_from':'2025-02-29'}, {'extra':123}, {'volume_divisor':0}):
+                        {'valid_from':'2025-02-29'}, {'extra':123}, {'volume_divisor':0},
+                        {'per_kg':100,'per_kg_max':99}, {'per_kg_max':125,'per_kg':None},
+                        {'local_shipping':100}):
             with self.subTest(changes=changes):
                 with self.assertRaises(ValidationError):
                     Tariff(**rule(**changes))

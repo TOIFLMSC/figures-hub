@@ -287,6 +287,44 @@ class BotTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "application/json")
         self.conn.close.assert_called_once()
 
+    def test_album_all_frames_in_order_once(self):
+        from email.parser import BytesParser
+        from email.policy import default
+        self.reply.read.return_value=b'{"ok":true,"result":[{"message_id":51},{"message_id":52}]}'
+        text="Карточка "*180+"\nhttps://t.me/shop/18"
+        self.assertEqual(tg.send(text,[b'photo1',b'photo2',b'photo1']),51)
+        _, path, body, headers=self.conn.request.call_args.args
+        self.assertTrue(path.endswith('/sendMediaGroup'))
+        decoded=BytesParser(policy=default).parsebytes(
+            ('Content-Type: '+headers['Content-Type']+'\r\n\r\n').encode()+body)
+        fields={p.get_param('name',header='content-disposition'):p.get_payload(decode=True)
+                for p in decoded.iter_parts()}
+        self.assertEqual(fields['chat_id'],b'-100234567890')
+        entries=json.loads(fields['media'])
+        self.assertLessEqual(len(entries[0]['caption']),1024)
+        self.assertTrue(entries[0]['caption'].endswith('https://t.me/shop/18'))
+        self.assertNotIn('caption',entries[1])
+        self.assertEqual([fields[x['media'].removeprefix('attach://')] for x in entries],[b'photo1',b'photo2'])
+        self.conn.request.assert_called_once()
+
+    def test_photo_count_boundaries_and_partial_send(self):
+        with patch.object(tg,'_request',return_value=11) as send:
+            for n,groups in [(0,[1]),(1,[1]),(2,[2]),(10,[10]),(11,[9,2]),(21,[10,9,2])]:
+                send.reset_mock()
+                tg.send('Figure',[bytes([i]) for i in range(n)])
+                self.assertEqual([x.args[4] if len(x.args)>4 else 1 for x in send.call_args_list],groups)
+                self.assertEqual(send.call_args_list[0].args[1],
+                                 'sendMediaGroup' if n>1 else 'sendPhoto' if n else 'sendMessage')
+                if n>10:
+                    self.assertIn(b'disable_notification',send.call_args_list[-1].args[2])
+                    self.assertNotIn(b'caption',send.call_args_list[-1].args[2])
+            send.reset_mock()
+            send.side_effect=[1,tg.TelegramError('stop')]
+            with self.assertRaises(tg.TelegramError) as exc:
+                tg.send('Figure',[bytes([i]) for i in range(12)])
+            self.assertTrue(exc.exception.uncertain)
+            self.assertEqual(send.call_count,2)
+
     def test_photo_url_and_bytes(self):
         tg.send("Test", "https://example.org/kit.jpg")
         _, path, body, _ = self.conn.request.call_args.args
@@ -298,6 +336,10 @@ class BotTests(unittest.TestCase):
         self.assertIn(b"jpeg-file", body)
         self.assertIn(b"-100234567890", body)
         self.assertIn("multipart/form-data", headers["Content-Type"])
+        tg.send("Test", [b"\x89PNG\r\n"])
+        body = self.conn.request.call_args.args[2]
+        self.assertIn(b'filename="photo.png"', body)
+        self.assertIn(b"Content-Type: image/png", body)
 
     def test_reject_invalid_configuration_and_image(self):
         for bad in ["file:///C:/secret", "http://example.org/image"]:

@@ -31,6 +31,8 @@ class AlbumTests(TestCase):
             albums.process(self.path)
             fetch.assert_called_once_with('https://t.me/test_shop',12)
         data=self.client.get('/api/state').json()['library'][0]['offers'][0]
+        self.assertEqual(albums.for_delivery(self.path,self.offer['lot']),[self.jpg,self.jpg+b'2'])
+        self.assertEqual(albums.for_delivery(self.path,'other'),[])
         self.assertEqual(len(data['photos']),2)
         for index,path in enumerate(data['photos']):
             self.assertEqual(self.client.get(path).content,self.jpg+(b'2' if index else b''))

@@ -14,6 +14,9 @@ import discovery
 import markets
 import schedule
 import albums
+import watchpilot
+import comparisons
+import edition_checks
 from domain import now, MOSCOW, since, match_score, accepts, score
 from sample import fixtures
 
@@ -219,11 +222,20 @@ def daily(path):
 
 
 def deliver(path):
+    from connections import lock
+    destination=tg._bot()
     with s.db(path) as c:
-        notice=c.execute("SELECT * FROM notices WHERE status='Ожидает' ORDER BY id LIMIT 1").fetchone()
+        notice=c.execute("""SELECT n.* FROM notices n LEFT JOIN metadata m
+            ON m.key='media-wait:'||n.id WHERE n.status='Ожидает'
+            AND coalesce(json_extract(m.value,'$.until'),0)<=? ORDER BY n.id LIMIT 1""",
+            (time.time(),)).fetchone()
         if not notice:
             return
         status='Отправка' if tg.bot_enabled() and os.getenv("FIGURES_HUB_ALERTS")=="1" else 'В журнале'
+        wait_key='media-wait:'+str(notice['id'])
+        wait=s.meta(c,wait_key,{})
+        if wait and wait.get('destination')!=s.digest(destination):
+            status='Отменено'
         try:
             q=s.get(c,'interests',notice['interest'])
             if q.get('paused') or not q['notify']:
@@ -233,7 +245,7 @@ def deliver(path):
             if not current:
                 status='Устарело'
             else:
-                item=json.loads(current[0])
+                item=edition_checks.annotate(json.loads(current[0]))
                 if (item['status']=='archive' or not accepts(q,item) or
                     s.signature(item)!=s.signature(json.loads(notice['value']))):
                     status='Устарело'
@@ -251,25 +263,61 @@ def deliver(path):
           f"{d['vendor']} · {label[d['status']]} · {condition[d['condition']]} {d['defects']}\n"
           f"У продавца — {base} · До Москвы — {price}\nЗаказать у продавца — {d['url']}")
     try:
-        media=None
-        if not d['nsfw'] and len(text)<=1024:
-            media=d['image'] or None
-            if d['url'].startswith('https://t.me/') and tg.reader_enabled():
-                media=None
-                source,_,pid=d['url'].rpartition('/')
-                with s.db(path) as c:
-                    allowed=tg_only(sources(s.rows(c,'shops')))
-                if pid.isdecimal() and (source in allowed or d['url'] in allowed):
-                    try:
-                        media=tg.photo(source,int(pid))
-                    except tg.TelegramError:
-                        pass
-        tg.send(text,media)
-        status='Отправлено'
+        media=d['image'] or None
+        if d['url'].startswith('https://t.me/'):
+            media=None
+            source,_,pid=d['url'].rpartition('/')
+            with s.db(path) as c:
+                allowed={url.lower() for url in tg_only(sources(s.rows(c,'shops')))}
+            permitted=source if source.lower() in allowed else d['url']
+            if pid.isdecimal() and permitted.lower() in allowed and tg.reader_enabled():
+                try:
+                    media=tg.album(permitted,int(pid))
+                except tg.TelegramError as exc:
+                    # No delivery attempt yet. Only downloading may be retried.
+                    attempts=wait.get('attempts',0)+1
+                    with s.db(path) as c:
+                        if attempts<=3:
+                            s.remember(c,wait_key,dict(attempts=attempts,destination=s.digest(destination),
+                                until=time.time()+max(60*attempts,exc.retry_after or 0)))
+                            status='Ожидает'
+                        else:
+                            status='Ошибка получения фото'
+                        c.execute("UPDATE notices SET status=? WHERE id=?",(status,notice['id']))
+                    return
+        else:
+            media=albums.for_delivery(path,d['lot']) or media
+        # Reading a whole album can take seconds. Recheck the subscription and
+        # destination just before handing the images to Telegram.
+        with lock:
+            with s.db(path) as c:
+                try:
+                    latest=s.get(c,'interests',notice['interest'])
+                except LookupError:
+                    latest={}
+                row=c.execute("""SELECT l.value FROM listings l JOIN matches m ON l.lot=m.lot
+                        WHERE m.interest=? AND m.lot=?""",(notice['interest'],notice['lot'])).fetchone()
+                if (not latest.get('notify') or latest.get('paused') or latest.get('revision')!=q.get('revision')
+                        or destination!=tg._bot() or os.getenv('FIGURES_HUB_ALERTS')!='1'):
+                    status='Отменено'
+                elif not row or s.signature(edition_checks.annotate(json.loads(row[0])))!=s.signature(d):
+                    status='Устарело'
+                elif d['url'].startswith('https://t.me/') and permitted.lower() not in {
+                        url.lower() for url in tg_only(sources(s.rows(c,'shops')))}:
+                    status='Отменено'
+            if status=='Отправка':
+                tg.send(text,media)
+                status='Отправлено'
     except tg.TelegramError as exc:
         status='Исход неизвестен' if exc.uncertain else 'Ошибка отправки'
     with s.db(path) as c:
         c.execute("UPDATE notices SET status=? WHERE id=?",(status,notice['id']))
+        if status in ('Отправлено','Исход неизвестен'):
+            # Two interests (e.g. hero and title) may have queued the same lot.
+            for duplicate in c.execute("""SELECT id,value FROM notices WHERE status='Ожидает'
+                     AND lot=? AND interest!=?""",(notice['lot'],notice['interest'])).fetchall():
+                if s.signature(json.loads(duplicate['value']))==s.signature(d):
+                    c.execute("UPDATE notices SET status=? WHERE id=?",('Учтено в другом интересе',duplicate['id']))
 
 
 class Worker:
@@ -280,7 +328,9 @@ class Worker:
 
     def loop(self):
         next_check=0
+        next_comparison=0
         next_album=0
+        next_pilot=0
         while not self.stop.is_set():
             if not self.demo and time.monotonic()>=next_check:
                 with s.db(self.path) as c:
@@ -294,7 +344,13 @@ class Worker:
                         s.remember(c,"tg_error",str(error))
                 next_check=time.monotonic()+preferences['interval']
             if not self.demo:
+                if time.monotonic()>=next_pilot:
+                    watchpilot.tick(self.path)
+                    next_pilot=time.monotonic()+2
                 deliver(self.path)
+                if time.monotonic()>=next_comparison:
+                    comparisons.process(self.path)
+                    next_comparison=time.monotonic()+5
                 if tg.reader_enabled() and time.monotonic()>=next_album:
                     albums.process(self.path)
                     next_album=time.monotonic()+5
@@ -360,5 +416,3 @@ def receive(path):
         else:
             with s.db(path) as c:
                 s.remember(c,"retry:"+url,time.time()+900)
-
-

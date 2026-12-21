@@ -59,6 +59,11 @@ def upsert(c,data,enqueue=True):
         enabled={v.url for v in data.sources if v.role not in ('Правила','Отзывы')}
         tariffs=[t for t in old.get("tariffs",[]) if t['source'] in enabled]
     key=s.save(c,'shops',dict(data.model_dump(),revision=uuid4().hex,summary='',rules=[],gaps=[],tariffs=tariffs))
+    if data.id:
+        prior={v['url'].lower() for v in old['sources'] if v['role'] not in ('Правила','Отзывы')}
+        current={url.lower() for url in enabled}
+        if prior!=current:
+            _reprice(c,prior|current)
     if enqueue:
         s.enqueue(c,'shops',key)
     return key
@@ -67,7 +72,7 @@ def upsert(c,data,enqueue=True):
 def prepare(item,shops):
     from tariffs import apply_tariffs,_sources
     urls=_sources(item.get('url',''))
-    owners=[shop for shop in shops if any(v['url'] in urls and v['role'] not in ('Правила','Отзывы')
+    owners=[shop for shop in shops if any(v['url'].lower() in urls and v['role'] not in ('Правила','Отзывы')
                                            for v in shop['sources'])]
     if len(owners)==1:
         item=dict(item,shop_id=owners[0]['id'])
@@ -83,11 +88,26 @@ def prepare(item,shops):
     return result
 
 
+def describe_costs(library,shops):
+    from tariffs import describe
+    for edition in library:
+        for item in edition['offers']:
+            if item.get('price'):
+                item['costs']=describe(item,shops)
+    return library
+
+
+def estimate(c,parcel):
+    import json
+    from tariffs import describe
+    row=c.execute('SELECT value FROM listings WHERE lot=?',(parcel.lot,)).fetchone()
+    if not row:
+        raise LookupError()
+    return describe(json.loads(row[0]),s.rows(c,'shops'),parcel)
+
+
 def change_rules(c,shop,tariffs):
     """Re-evaluate only inputs from a matching source. Restore raw fields first."""
-    import json
-    from tariffs import _sources
-    from domain import Item
     allowed={v['url'] for v in shop['sources'] if v['role'] not in ('Правила','Отзывы')}
     if any(t.source not in allowed for t in tariffs):
         raise ValueError('Выберите источник товаров из этого магазина')
@@ -95,14 +115,23 @@ def change_rules(c,shop,tariffs):
     shop['tariffs']=[t.model_dump() for t in tariffs]
     shop['revision']=uuid4().hex
     s.save(c,'shops',shop)
+    return _reprice(c,{url.lower() for url in allowed})
+
+
+def _reprice(c,allowed):
+    import json
+    from tariffs import _sources
+    from domain import Item
+    shops=s.rows(c,'shops')
     changed=0
     for row in c.execute("SELECT value FROM listings").fetchall():
         old=json.loads(row[0])
         if not _sources(old['url']).intersection(allowed):
             continue
-        raw=dict(old,**(old.get('raw_costs') or {}))
-        d=Item.model_validate(prepare(raw,[shop])).normalized()
-        if s.signature(old)!=s.signature(d) or old['evidence']!=d['evidence']:
+        raw=dict(old,**(old.get('raw_costs') or {}),shop_id=None,raw_costs=None)
+        d=Item.model_validate(prepare(raw,shops)).normalized()
+        if (s.signature(old)!=s.signature(d) or old['evidence']!=d['evidence']
+                or old.get('shop_id')!=d.get('shop_id')):
             s.store_item(c,{**old,**d,'lot':old['lot'],'key':old['key']})
             changed+=1
     if changed:

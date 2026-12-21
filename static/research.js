@@ -37,7 +37,7 @@ function quoteInfo(d,existing){
   const missing=(d.missing_costs||[]).map(k=>titles[k])
   return (d.price?'<div class="meta">'+esc(level[d.price_confidence])+(missing.length?' · Требуется '+esc(missing.join(', ')):'')+
     (existing&&d.total!=null&&d.evidence&&page!=='search'?button(d.price_confidence==='confirmed'?'Снять отметку':'Я проверил цену','verify','link'):'')+'</div>':'')+
-   (d.history?.length?'<details><summary>История предложения · '+d.history_count+'</summary>'+d.history.map(p=>'<p class="row"><span class="grow">'+stamp(p.checked)+'<br><small>'+availability[p.status]+'</small></span><strong>'+esc(p.total!=null?money(p.total):p.price?money(p.price,p.currency):'—')+'</strong></p>').join('')+
+   (d.history?.length?'<details><summary>История предложения · '+d.history_count+'</summary>'+d.history.map(p=>'<p class="row"><span class="grow">'+stamp(p.checked)+'<br><small>'+(availability[p.status]||'Архивная запись')+'</small></span><strong>'+esc(p.total!=null?money(p.total):p.price?money(p.price,p.currency):'—')+'</strong></p>').join('')+
     (d.history_count>d.history.length?'<small>Показаны последние десять изменений.</small>':'')+'</details>':'')
 }
 async function manualLinks(q){
