@@ -8,7 +8,7 @@ function usagePanel(stats){
   return '<section class="stats"><h3>Использование Codex</h3><div class="measures">'+
     [['Запуски',stats.count+' / '+stats.cap],['Вход',u.input_tokens],['Из них из кеша',u.cached_input_tokens],['Ответ',u.output_tokens]]
       .map(([label,n])=>'<div><small>'+label+'</small><strong>'+tokens(n)+'</strong></div>').join('')+'</div>'+
-    '<details><summary>Задачи и расход токенов</summary><p class="sub">Кеш входит во входные токены. Статистика недоступна для '+stats.withoutUsage+' запусков, включая незавершённые.</p>'+
+    '<details id="jrUsage" open><summary>Задачи и расход токенов</summary><p class="sub">Кеш входит во входные токены. Статистика недоступна для '+stats.withoutUsage+' запусков, включая незавершённые.</p>'+
     stats.calls.map(v=>'<div class="row"><div class="grow"><strong>'+esc(v.label)+'</strong> · '+esc(({shop:'Магазин',shop_local:'Условия Telegram',extract:'Посты',expand:'Синонимы',discover:'Веб-поиск'})[v.kind])+
     '<br><small>'+stamp(v.created)+' · '+esc(v.model)+' · '+esc(v.state)+(v.seconds!=null?' · '+v.seconds+' с':'')+'</small></div>'+
     '<div><small>Вход '+tokens(v.usage?.input_tokens)+' · кеш '+tokens(v.usage?.cached_input_tokens)+' · ответ '+tokens(v.usage?.output_tokens)+'</small></div></div>').join('')+'</details></section>'

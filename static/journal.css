@@ -1,0 +1,73 @@
+.journal{max-width:1320px;margin:auto;overflow-wrap:anywhere}
+.journal .link,.jr-more a{min-height:44px;display:inline-flex;align-items:center;text-underline-offset:4px}
+.jr-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(300px,30%);gap:clamp(24px,3.5vw,58px);margin-top:26px}
+.jr-main{grid-area:1/1;min-width:0}
+.jr-info{grid-area:1/2;min-width:0;font-size:14px}
+.jr-info>section,.jr-info>#watchpilot{padding:18px 0;border-top:1px solid var(--line)}
+.jr-info h3{font-size:17px}
+.jr-heading,.jr-headline{display:flex;gap:4px 14px;align-items:baseline;justify-content:space-between;flex-wrap:wrap}
+.jr-info p{margin-top:9px}
+.journal small{font-size:14px;line-height:1.45;display:block;margin-top:4px}
+.journal summary{padding:12px 0;min-height:44px}
+.jr-info .coverage{margin:4px 0 0}
+.jr-info .coverage summary{padding-block:12px}
+.jr-actions{display:flex;gap:2px 12px;flex-wrap:wrap;align-items:center;margin:14px 0 0}
+.jr-actions .btn{padding:9px 12px;font-size:14px;min-height:44px}
+.jr-ok,.jr-receipt{color:var(--green)}
+.jr-fail{color:var(--red);margin-block:10px}
+.jr-headline .jr-fail{margin:0}
+#jrRail{display:none}
+.jr-switch{display:flex;gap:0 clamp(12px,2vw,30px);border-bottom:1px solid var(--line);flex-wrap:wrap}
+.jr-switch button{font-size:16px;font-weight:600;padding:9px 0 13px;border-bottom:3px solid transparent;margin-bottom:-1px}
+.jr-switch button[aria-pressed=true]{border-color:var(--red);color:var(--red)}
+.jr-switch .jr-count{font-variant-numeric:tabular-nums;font-weight:400;font-size:14px;color:var(--mute);margin-left:3px}
+.jr-switch [aria-pressed=true] span{color:inherit}
+.jr-search{display:flex;gap:12px;flex-wrap:wrap;margin:20px 0 10px}
+.jr-search .field{min-width:0;flex:1 1 220px;gap:10px}
+.jr-search input{width:100%;background:none}
+.jr-search input::placeholder{color:var(--mute)}
+.jr-search select{max-width:100%}
+.jr-note,.jr-empty{font-size:14px;margin:10px 0 16px;color:var(--mute)}
+.jr-line,.jr-event{border-top:1px solid var(--line);padding:16px 0}
+.jr-event{display:flex;gap:16px;padding-bottom:6px}
+.jr-photo,.jr-event .interest-art{width:48px;height:60px;margin-top:4px}
+.jr-photo{border-radius:6px;object-fit:cover}
+.jr-event .interest-art.portrait{height:48px}
+.jr-body{flex:auto;min-width:0}
+.jr-body>small{margin:0 0 4px}
+.jr-headline h3{font-size:17px;letter-spacing:-.012em;line-height:1.38;flex:1 1 280px}
+.jr-headline strong{font-size:15px;font-variant-numeric:tabular-nums;max-width:100%}
+.jr-headline .jr-price{font-size:17px}
+.jr-subject,.jr-receipt{font-size:14px;margin-top:4px}
+.jr-subject{color:var(--mute)}
+.jr-more{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:start;font-size:14px}
+.jr-more details{display:contents}
+.jr-more details>div{grid-area:2/1/3/-1;line-height:1.65;margin:-10px 0 14px;padding-left:14px;border-left:2px solid var(--line)}
+.jr-more summary{width:fit-content;color:var(--mute)}
+.jr-more a{color:var(--red);font-weight:600;grid-area:1/2}
+.jr-more a:hover,.jr-more summary:hover{text-decoration:underline}
+.journal .stats{margin:0;border:0}
+.journal .stats .row{flex-wrap:wrap;gap:8px}
+.journal .measures{grid-template-columns:repeat(auto-fit,minmax(min(125px,100%),1fr))}
+@media(max-width:960px){
+  .jr-layout{display:block;margin-top:16px}
+  #jrRail{display:block;border-block:1px solid var(--line);margin:0 0 12px}
+  .jr-info>section,.jr-info>#watchpilot{padding-block:12px}
+}
+@media(max-width:650px){
+  .journal #schedule{font-size:14px;padding:8px}
+  .jr-switch{gap:0 6px;justify-content:space-between}
+  .jr-switch button{font-size:15px;min-height:44px;flex:none;text-align:left;padding:9px 2px;margin:0;outline-offset:-3px}
+  .jr-search{gap:8px;margin-top:14px}
+  .jr-search .field,.jr-search select{flex:1 1 100%}
+  .jr-event{gap:10px}
+  .jr-event .interest-art,.jr-photo{width:38px;height:48px}
+  .jr-event .interest-art.portrait{height:38px}
+  .jr-headline h3,.jr-headline .jr-price{font-size:16px}
+  .jr-more{gap:6px}
+  .jr-more details>div{padding-left:8px;margin-top:0}
+}
+@media(max-width:560px){
+  .jr-count{display:none}
+  .jr-switch button{font-size:14px}
+}

@@ -1,39 +1,69 @@
 'use strict'
 
-function renderWatchpilot(){
-  const box=$('#watchpilot'), pilot=state.watchpilot
-  if(!box || !pilot || demo)return
-  const ready=state.config.telegram && pilot.interests && pilot.channels.length
-  const pending=pilot.active && pilot.channels.filter(row=>row.pending).length
-  const label=!pilot.active?'На паузе':!ready?'Ожидает настройки':
-    pending?'Осталось проверить каналов · '+pending:'Включено'
-  const enabled=pilot.active && ready && !pending
-  const eventHtml=e=>'<article class="row"><div class="grow"><small>'+
-    (e.sample?'Из недавних публикаций':'Новое сообщение')+' · '+stamp(e.posted)+'</small>'+
-    '<p>'+e.text.split('\n').slice(1,-1).map(esc).join('<br>')+'</p>'+
-    '<a class="link" rel="noopener noreferrer" target="_blank" href="'+esc(e.url)+'">'+
-    esc(e.text.split('\n')[0].replace(/^Figures Hub · /,''))+' ↗</a></div></article>'
-  box.innerHTML='<h3 class="section">Тестовое наблюдение в Telegram</h3>'+
-    '<div class="meta">'+label+' · Интересов '+pilot.interests+' · Каналов '+pilot.channels.length+'</div>'+
-    '<p class="sub">Сверяем названия и другие написания до проверки цены, размера и наличия. '+
-    'Первые совпадения ищем среди последних 100 сообщений каждого канала, затем проверяем новые каждые '+
-    (pilot.interval/60)+' мин. Примеры остаются в журнале. Рассылка и вызовы Codex для теста отключены.</p>'+
-    '<div class="tools">'+(pilot.active?button('Приостановить тест','watchStop','btn'):
-      ready?button('Запустить тест','watchStart','btn'):'')+
-    (enabled?button('Проверить новые','watchPoll','link')+button('Повторить выборку','watchReplay','link'):'')+
-    (!ready?'<span class="sub">Нужны подключённый Telegram, канал магазина и активный интерес.</span>':'')+'</div>'+
-    '<details><summary>Проверки каналов · '+pilot.channels.length+'</summary>'+
-    pilot.channels.map(row=>'<div class="row"><div class="grow">'+esc(row.shop)+' · '+esc(row.url.split('/').pop())+
-       '<br><small>'+stamp(row.checked)+' · '+(row.error?esc(row.error):
-         row.checked?(row.sample?'Выборка':'Новые сообщения')+' · Подписей '+row.captions+' · Новых совпадений '+row.hits:'Без данных')+
-       '</small></div></div>').join('')+'</details>'+
-    (pilot.delivery?'<p class="meta">Разовая отправка · '+stamp(pilot.delivery.at)+' · '+esc(pilot.delivery.status)+'</p>':'')+
-    (pilot.events.length?'<h3>Примеры уведомлений</h3>'+eventHtml(pilot.events[0])+
-      (pilot.events.length>1?'<details><summary>Ещё совпадений · '+(pilot.events.length-1)+'</summary>'+
-        pilot.events.slice(1).map(eventHtml).join('')+'</details>':''):
-      '<p class="meta">Совпадений пока нет.</p>')
-  for(const mode of ['start','stop','poll','replay']){
-    const btn=$('#watch'+mode[0].toUpperCase()+mode.slice(1))
-    if(btn)btn.onclick=()=>action('watchpilot',{mode})
-  }
+function journalStatus(p,c){
+  if(!p.active)return 'На паузе'
+  if(!c.telegram||!p.interests||!p.channels.length)return 'Нужна настройка'
+  const waiting=p.channels.filter(r=>r.pending).length
+  return waiting?'Осталось проверить · '+waiting:'Включён'
+}
+
+function monitorPanel(p,c){
+  if(!p||demo)return ''
+  const ready=c.telegram&&p.interests&&p.channels.length
+  const latest=p.channels.map(v=>v.checked).filter(Boolean).sort().pop()
+  const errors=p.channels.filter(r=>r.error)
+  const status=journalStatus(p,c)
+  const control=p.active?button('Приостановить тест','watchStop'):
+    ready?button('Запустить тест','watchStart'):''
+  const run=p.active&&ready&&!p.channels.some(r=>r.pending)
+  return '<div id="watchpilot"><div class="jr-heading"><h3>Мониторинг Telegram</h3>'+
+    '<strong class="'+(status==='Включён'?'jr-ok':'')+'">'+status+'</strong></div>'+
+    '<p>Интересов '+p.interests+' · Каналов '+p.channels.length+' · Каждые '+p.interval/60+' мин</p>'+
+    '<small>'+(latest?'Последняя проверка · '+stamp(latest):'Проверок ещё не было')+'</small>'+
+    '<p>Тестовый режим. Совпадения остаются в журнале.</p>'+
+    (!ready?'<p>Нужны <a class="link" href="#shops">Telegram и канал магазина</a>, а также <a class="link" href="#interests">активный интерес</a>.</p>':'')+
+    errors.map(r=>'<p class="jr-fail">'+esc(r.shop+' · '+r.error)+'</p>').join('')+
+    '<div class="jr-actions">'+(run?button('Проверить новые','watchPoll','btn primary'):'')+control+
+    (run?button('Повторить выборку','watchReplay','link'):'')+'</div>'+
+    '<details id="jrChannels"><summary>Проверки каналов · '+p.channels.length+'</summary>'+
+    '<p>Первый просмотр охватывает до 100 последних сообщений на канал. Затем проверяем новые посты без вызовов Codex.</p>'+
+    p.channels.map(r=>'<div class="check-row"><strong>'+esc(r.shop+' · @'+r.url.split('/').pop())+'</strong>'+
+      '<small>'+stamp(r.checked)+'</small>'+ (r.error?esc(r.error):r.checked?
+        (r.sample?'Выборка':'Новые сообщения')+' · Подписей '+r.captions+' · Совпадений '+r.hits:'')+'</div>').join('')+
+    '</details></div>'
+}
+
+// Only use an explicit full price or price. A deposit alone is never the offer price.
+function publication(event){
+  const lines=event.text.split('\n')
+  const shop=lines[0].replace(/^Figures Hub · /,'')
+  const title=lines[1]||'Публикация магазина'
+  const facts=lines.slice(2,-1)
+  const hit=facts.find(line=>line.startsWith('Совпало · '))||''
+  const subject=hit.slice('Совпало · '.length)
+  const prices=facts.filter(line=>/^(полная (стоимость|цена)|цена)\s*[:—\d]/i.test(line))
+  const quote=prices.length===1?prices[0].replace(/^(полная (стоимость|цена)|цена)\s*[:—]?\s*/i,''):''
+  const rollup=prices.length>1||facts.some(v=>v.includes('несколько комплектаций'))
+  const amount=quote.match(/^(\d[\d\s]*)\s*(₽|руб(?:лей|ля|ль)?\.?|юан(?:ей|ь|я)|CNY|RUB)$/i)
+  const price=rollup?'Несколько версий':amount?
+    money(Number(amount[1].replace(/\s/g,'')),/^(юан|CNY)/i.test(amount[2])?'CNY':'RUB'):quote
+  return {event,shop,title,facts,subject,price}
+}
+
+function publicationRow({event,shop,title,facts,subject,price}){
+  const matches=state.interests.filter(q=>subject.split(', ').includes(q.query))
+  const interest=matches.find(q=>q.kind==='Персонаж')||matches[0]
+  const offer=state.library.flatMap(g=>g.offers).find(d=>d.url===event.url&&d.photos?.length)
+  const photo=offer?'<img class="jr-photo" alt="" src="'+esc(offer.photos[0])+'" loading="lazy">':
+    interest?.portrait?'<span title="'+esc('Интерес · '+interest.query)+'">'+interestArt(interest)+'</span>':''
+  const receipt=state.watchpilot.delivery
+  return '<article class="jr-event">'+photo+'<div class="jr-body">'+
+    '<small>'+esc(shop)+' · '+stamp(event.posted)+(event.sample?' · Выборка':' · Новый пост')+'</small>'+
+    '<div class="jr-headline"><h3>'+esc(title)+'</h3>'+
+    (price?'<strong class="jr-price">'+esc(price)+'</strong>':'<small>Цена не указана</small>')+'</div>'+
+    (subject?'<p class="jr-subject">'+esc(subject)+'</p>':'')+
+    (receipt?.event===event.id?'<p class="jr-receipt">Разовая отправка · '+esc(receipt.status)+'</p>':'')+
+    '<div class="jr-more"><details id="post-'+esc(event.id)+'"><summary>Подробности</summary>'+
+    '<div>'+facts.map(esc).join('<br>')+'</div></details>'+
+    '<a href="'+esc(event.url)+'" target="_blank" rel="noopener noreferrer" aria-label="Открыть пост · '+esc(title)+'">В Telegram ↗</a></div></div></article>'
 }

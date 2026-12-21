@@ -44,6 +44,7 @@ const url='http://127.0.0.1:8787/'
  await click('#tariffForm .primary')
  if(errors.length)throw Error(errors.join(' '))
  await p.waitForSelector('#panel',{state:'hidden'})
+ await p.locator('#status').filter({hasText:'Тарифы сохранены'}).waitFor()
  await click('[data-shop]:has-text("'+tag+'")')
  await click('[data-edit-tariff]')
  await click('#deleteTariff')

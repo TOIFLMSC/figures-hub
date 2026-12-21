@@ -128,15 +128,6 @@ function interestsPage(){
     })
   })
 }
-function jobsPage(){
-  const c=state.config
-  app.innerHTML='<section class="box"><div class="line"><h1>Журнал</h1><a class="btn" href="'+(demo?'/':'/?demo=1')+'">'+(demo?'В личную библиотеку':'Учебная база')+' ↗</a></div>'+
-    '<div class="inset">Codex '+(c.codex?'включён':'выключен')+' · Сегодня запусков — '+c.used+' · Текущий дневной лимит — '+c.limit+
-    ' · Telegram '+(c.telegram?'настроен':'без сессии')+' · Бот '+(c.bot?'настроен':'выключен')+
-    '<p class="meta">'+(demo?'Изолированные примеры. Внешних запросов нет.':!c.codex?'Поиск через Codex выключен.':!c.schedule.active?'Автоматические проверки на паузе.':'Проверки после '+c.schedule.hour+':00 МСК · Telegram каждые '+c.schedule.interval+' с.')+'</p>'+esc(c.error)+button('Расписание и лимиты','schedule','link')+'</div>'+
-    coverageSummary()+'<div id="watchpilot"></div>'+usagePanel(c.stats)+'<h3>Уведомления</h3>'+(state.notices.map(n=>'<p class="row">'+esc(n.item.name+' · '+n.item.vendor)+' · '+esc(n.status)+' · '+stamp(n.created)+'</p>').join('')||'<p class="sub">Новых предложений пока нет.</p>')+
-    '<h3 class="section">Задания</h3>'+state.jobs.map(j=>'<div class="row"><div class="grow"><strong>'+esc(j.label)+'</strong> · '+esc(({pilot:'Первый поиск',daily:'Ежедневная проверка',feed:'Telegram',refresh:'Обновление'})[j.mode]||({interests:'Интерес',shops:'Условия магазина',searches:'Поиск'})[j.kind])+'<br><small>'+stamp(j.created)+(j.count!=null&&j.kind!=='shops'?' · Получено предложений извне — '+j.count:'')+'</small>'+issues(j.gaps)+'</div><b>'+esc(j.state)+'</b></div>').join('')+'</section>'
-}
 const availabilityKey=d=>d.availability?.code||(d.status==='archive'?'check':d.status)
 const badge=d=>'<span class="badge s'+Object.keys(availability).indexOf(availabilityKey(d))+'">'+availability[availabilityKey(d)]+'</span>'
 const facts=d=>[d.maker,d.scale,d.height_cm?d.height_cm+' см':''].filter(Boolean).join(' · ')
@@ -254,6 +245,7 @@ function gallery(){
 }
 function reset(){phrase='';statusFilter='';order=''}
 function render(){
+  journal.screen?.abort()
   observer?.disconnect()
   const raw=location.hash.slice(1)
   page=Object.hasOwn(pages,raw)||raw==='archive'?raw:'library'
@@ -262,7 +254,7 @@ function render(){
   $('.demo').textContent=demo?'Учебная база':state.config.codex?'Codex включён':'Локально'
   if(page==='shops')shopsPage()
   else if(page==='interests')interestsPage()
-  else if(page==='jobs'){jobsPage();renderWatchpilot();$('#schedule').onclick=scheduleDialog}
+  else if(page==='jobs'){journal.screen=new AbortController();jobsPage()}
   else gallery()
 }
 async function reload(background=false){
