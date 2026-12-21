@@ -22,7 +22,7 @@ function coverageDetails(g){
   const checked=g.coverage.filter(v=>['empty','review','partial','found'].includes(v.state)).length
   return '<details class="coverage"><summary>Проверено источников · '+checked+' из '+g.coverage.length+'</summary>'+
     g.coverage.map(row=>'<div class="check-row"><a class="link" href="'+esc(row.url)+'" target="_blank" rel="noopener noreferrer">'+
-      esc(row.shop+' · '+(row.url.includes('t.me/')?'@'+row.url.split('/')[3]:'ВК'))+' ↗</a> <strong>'+esc(checkLabels[row.state])+'</strong>'+
+      esc(row.shop+' · '+(row.url.includes('t.me/')?'@'+row.url.split('/')[3]:row.url.includes('vk.ru/')?'ВК':'Сайт'))+' ↗</a> <strong>'+esc(checkLabels[row.state])+'</strong>'+
       '<small>'+esc([row.checked?stamp(row.checked):'',row.known?'В карточке · '+row.known:'',row.detail].filter(Boolean).join(' · '))+'</small>'+
       (row.links||[]).map((link,i)=>'<a class="link" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">Сверить пост '+(i+1)+' ↗</a>').join(' ')+'</div>').join('')+
     (g.favorite&&!g.queued?button('Проверить Telegram повторно','compare','btn full'):'')+'</details>'
@@ -41,6 +41,6 @@ function coverageSummary(){
     if(row.checked && (!value.at||row.checked>value.at))value.at=row.checked
   }
   return '<details class="coverage"><summary>Проверки избранного · '+fav.length+' моделей</summary>'+
-    [...rows].map(([url,v])=>'<div class="check-row"><strong>'+esc(v.shop+' · '+(url.includes('t.me/')?'@'+url.split('/')[3]:'ВК'))+'</strong><small>'+
+    [...rows].map(([url,v])=>'<div class="check-row"><strong>'+esc(v.shop+' · '+(url.includes('t.me/')?'@'+url.split('/')[3]:url.includes('vk.ru/')?'ВК':'Сайт'))+'</strong><small>'+
       esc([stamp(v.at),'Проверено '+v.done+' из '+fav.length,'Сохранено '+v.known,v.review?'На сверке '+v.review:'',v.blocked?'Без доступа '+v.blocked:''].filter(Boolean).join(' · '))+'</small></div>').join('')+'</details>'
 }

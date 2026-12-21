@@ -51,6 +51,8 @@
 }
 #tariffForm .choice input,.costEstimate input[type="checkbox"] { width:18px; min-height:18px; flex:none }
 .costDetails { font-size:14px; margin:12px 0; overflow-wrap:anywhere }
+.parcelDetails,.listingDetails { font-size:14px; margin:12px 0; overflow-wrap:anywhere }
+.parcelDetails summary,.listingDetails summary { color:var(--red); cursor:pointer }
 .costDetails summary { color:var(--red); cursor:pointer }
 .costDetails p { margin:6px 0 }
 .costEstimate { display:grid; gap:10px; margin-top:12px }

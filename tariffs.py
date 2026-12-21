@@ -14,7 +14,7 @@ class Tariff(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, str_strip_whitespace=True)
     source: str = Field(
         max_length=250,
-        pattern=r"^https://(t\.me/[a-zA-Z0-9_]{3,32}(/[1-9][0-9]*)?|vk\.ru/[a-zA-Z0-9._-]+)$",
+        pattern=r"^https://(t\.me/[a-zA-Z0-9_]{3,32}(/[1-9][0-9]*)?|vk\.ru/[a-zA-Z0-9._-]+|[a-zA-Z0-9][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/?)$",
     )
     currency: Literal["RUB", "CNY", "JPY", "USD", "EUR"]
     evidence: str = Field(min_length=1, max_length=1000)
@@ -31,6 +31,13 @@ class Tariff(BaseModel):
     reference_only: bool = False
     surcharge: float | None = Field(None, ge=0, le=10**9)
     volume_divisor: float | None = Field(None, ge=1, le=10**9)
+    # Whether the carrier charges physical weight, volumetric weight, or the greater.
+    weight_mode: Literal['max','physical','volumetric'] = 'max'
+    weight_step: float | None = Field(None,gt=0,le=1000)
+    minimum_weight: float | None = Field(None,ge=0,le=10000)
+    # Documented lower bounds by scale, not inferred parcel weights.
+    scale_minimums: dict[str,float] = Field(default_factory=dict,max_length=20)
+    order_status: Literal['any','preorder','stock','order'] = 'any'
 
     @field_validator('valid_from', 'valid_until')
     @classmethod
@@ -49,6 +56,8 @@ class Tariff(BaseModel):
             raise ValueError("Укажите нижнюю и верхнюю границы ставки в порядке возрастания")
         if self.shipping_mode=='combined' and self.local_shipping is not None:
             raise ValueError("Местная доставка уже входит в общий тариф")
+        if any(not re.fullmatch(r'1/[1-9][0-9]*',k) or not 0<v<=10**9 for k,v in self.scale_minimums.items()):
+            raise ValueError("Проверьте ориентиры по масштабу")
         return self
 
     def active(self, day):
@@ -107,11 +116,13 @@ def _sources(url):
         if post:
             result.update('https://vk.ru/' + prefix + post[1] for prefix in ('club','public','event'))
         return result
+    if link.hostname==host and re.fullmatch(r'[a-z0-9][a-z0-9.-]+\.[a-z]{2,}',host):
+        return {'https://'+host,'https://'+host+'/'}
     return set()
 
 
 def _rule(item, shops):
-    candidates = _sources(item.get('url', ''))
+    candidates = item_sources(item)
     matches = []
     reason='missing'
     for shop in shops:
@@ -131,6 +142,8 @@ def _rule(item, shops):
                 if reason!='date':
                     reason='currency'
                 continue
+            if tariff.order_status!='any' and tariff.order_status!=item.get('status'):
+                continue
             if not tariff.active(item.get('date')):
                 reason='date'
                 continue
@@ -140,6 +153,15 @@ def _rule(item, shops):
         return None, 'conflict' if matches else reason
     rule=matches[0]
     return rule, 'reference' if rule.reference_only else 'matched'
+
+
+def item_sources(item):
+    """source_url is assigned by the VK adapter after validating numeric wall owner."""
+    candidates=_sources(item.get('url',''))
+    source=item.get('source_url','')
+    if source.startswith('https://vk.ru/') and re.fullmatch(r'https://vk.ru/wall-[1-9]\d*_[1-9]\d*',item.get('url','')):
+        candidates.add(source.lower())
+    return candidates
 
 
 def _number(value):
@@ -157,9 +179,17 @@ def _weight(item, rule):
         length, width, height = map(_number, dimensions)
         if length and width and height:
             volumetric = length * width * height / Decimal(str(rule.volume_divisor))
-    if physical and volumetric:
-        return max(physical, volumetric)
-    return None
+    weight = (physical if rule.weight_mode=='physical' else volumetric if rule.weight_mode=='volumetric'
+              else max(physical,volumetric) if physical and volumetric else None)
+    if weight is None:
+        return None
+    if rule.minimum_weight is not None:
+        weight=max(weight,Decimal(str(rule.minimum_weight)))
+    if rule.weight_step:
+        from decimal import ROUND_CEILING
+        step=Decimal(str(rule.weight_step))
+        weight=(weight/step).to_integral_value(rounding=ROUND_CEILING)*step
+    return weight
 
 
 def _shipping(item, rule, details):
@@ -239,6 +269,19 @@ def describe(item, shops, parcel=None):
     data=dict(item,**(item.get('raw_costs') or {}))
     details=dict(state=state,rule=rule.model_dump() if rule else None,
                  missing=[],total=None,linehaul=None,local=None)
+    if rule and item.get('shipping') is None:
+        floor=rule.scale_minimums.get(item.get('scale'))
+        if floor is not None:
+            details['scale_minimum']=floor
+        reference=(item.get('weight_kg') or (item.get('parcel_reference') or {}).get('weight_kg'))
+        if reference and rule.per_kg and rule.weight_mode!='volumetric':
+            # Physical-weight-only example. Carrier may bill more by volume and extras.
+            details['physical_shipping']=[round(reference*rule.per_kg,2),
+                                          round(reference*(rule.per_kg_max or rule.per_kg),2)]
+        examples=[r['weight_kg'] for r in item.get('parcel_examples',[]) if r.get('weight_kg')]
+        if len(examples)>=2 and rule.per_kg and not reference and rule.weight_mode!='volumetric':
+            details['analog_shipping']=[round(min(examples)*rule.per_kg,2),
+                                        round(max(examples)*(rule.per_kg_max or rule.per_kg),2)]
     if state=='reference' and not (parcel and parcel.use_reference):
         rule=None
     if parcel:
@@ -303,4 +346,8 @@ def describe(item, shops, parcel=None):
     if not missing and shipping:
         amount=Decimal(str(data['price']))*Decimal(str(data['rate']))+Decimal(str(data['fee']))
         details['total']=[float(round(amount+Decimal(str(value)),2)) for value in shipping]
+    # A documented starting price is useful even when the complete route is unknown.
+    if details.get('scale_minimum') and data.get('price') is not None and data.get('rate') is not None:
+        details['known_minimum']=round(data['price']*data['rate']+
+                                       (data.get('fee') or 0)+details['scale_minimum'],2)
     return details

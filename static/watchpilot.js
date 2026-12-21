@@ -1,6 +1,7 @@
 'use strict'
 
 function journalStatus(p,c){
+  if(c.schedule?.monitor&&c.schedule.active)return 'Сбор включён'
   if(!p.active)return 'На паузе'
   if(!c.telegram||!p.interests||!p.channels.length)return 'Нужна настройка'
   const waiting=p.channels.filter(r=>r.pending).length
@@ -13,20 +14,22 @@ function monitorPanel(p,c){
   const latest=p.channels.map(v=>v.checked).filter(Boolean).sort().pop()
   const errors=p.channels.filter(r=>r.error)
   const status=journalStatus(p,c)
-  const control=p.active?button('Приостановить тест','watchStop'):
+  const live=!!(c.schedule?.monitor&&c.schedule.active)
+  const control=live?button('Приостановить сбор','watchStop'):p.active?button('Приостановить тест','watchStop'):
     ready?button('Запустить тест','watchStart'):''
-  const run=p.active&&ready&&!p.channels.some(r=>r.pending)
-  return '<div id="watchpilot"><div class="jr-heading"><h3>Мониторинг Telegram</h3>'+
+  const run=!live&&p.active&&ready&&!p.channels.some(r=>r.pending)
+  return '<div id="watchpilot"><div class="jr-heading"><h3>Мониторинг магазинов</h3>'+
     '<strong class="'+(status==='Включён'?'jr-ok':'')+'">'+status+'</strong></div>'+
-    '<p>Интересов '+p.interests+' · Каналов '+p.channels.length+' · Каждые '+p.interval/60+' мин</p>'+
+    '<p>Интересов '+p.interests+' · Источников '+p.channels.length+' · Telegram каждые '+(live?c.schedule.interval:p.interval)/60+' мин</p>'+
+    (live?'<p>VK '+(c.vk?'каждые '+c.schedule.vk_interval/60+' мин':'ожидает подключения ключа')+'</p>':'')+
     '<small>'+(latest?'Последняя проверка · '+stamp(latest):'Проверок ещё не было')+'</small>'+
-    '<p>Тестовый режим. Совпадения остаются в журнале.</p>'+
+    '<p>'+(live?'Новые совпадения разбираются и добавляются в библиотеку. Отправка зависит от настроек интересов.':'Тестовый режим. Совпадения остаются в журнале.')+'</p>'+
     (!ready?'<p>Нужны <a class="link" href="#shops">Telegram и канал магазина</a>, а также <a class="link" href="#interests">активный интерес</a>.</p>':'')+
     errors.map(r=>'<p class="jr-fail">'+esc(r.shop+' · '+r.error)+'</p>').join('')+
     '<div class="jr-actions">'+(run?button('Проверить новые','watchPoll','btn primary'):'')+control+
     (run?button('Повторить выборку','watchReplay','link'):'')+'</div>'+
     '<details id="jrChannels"><summary>Проверки каналов · '+p.channels.length+'</summary>'+
-    '<p>Первый просмотр охватывает до 100 последних сообщений на канал. Затем проверяем новые посты без вызовов Codex.</p>'+
+    '<p>'+(live?'Проверяются новые сообщения. Сложные публикации остаются в очереди при исчерпании лимита Codex.':'Первый просмотр охватывает до 100 последних сообщений на канал. Затем проверяем новые посты без вызовов Codex.')+'</p>'+
     p.channels.map(r=>'<div class="check-row"><strong>'+esc(r.shop+' · @'+r.url.split('/').pop())+'</strong>'+
       '<small>'+stamp(r.checked)+'</small>'+ (r.error?esc(r.error):r.checked?
         (r.sample?'Выборка':'Новые сообщения')+' · Подписей '+r.captions+' · Совпадений '+r.hits:'')+'</div>').join('')+
@@ -65,5 +68,5 @@ function publicationRow({event,shop,title,facts,subject,price}){
     (receipt?.event===event.id?'<p class="jr-receipt">Разовая отправка · '+esc(receipt.status)+'</p>':'')+
     '<div class="jr-more"><details id="post-'+esc(event.id)+'"><summary>Подробности</summary>'+
     '<div>'+facts.map(esc).join('<br>')+'</div></details>'+
-    '<a href="'+esc(event.url)+'" target="_blank" rel="noopener noreferrer" aria-label="Открыть пост · '+esc(title)+'">В Telegram ↗</a></div></div></article>'
+    '<a href="'+esc(event.url)+'" target="_blank" rel="noopener noreferrer" aria-label="Открыть пост · '+esc(title)+'">'+(event.url.startsWith('https://vk.ru/')?'В VK':'В Telegram')+' ↗</a></div></div></article>'
 }

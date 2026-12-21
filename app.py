@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
 
 from domain import Settings, Shop, now, norm, accepts, score, digest
@@ -26,6 +27,9 @@ import comparisons
 import watchpilot
 import edition_checks
 import private_config
+import vk_bridge
+import exchange
+import parcel_reference
 from connections import bot_routes
 
 ROOT=Path(__file__).parent.resolve()
@@ -56,6 +60,23 @@ class Add(Edition):
     id:int
 
 
+class VKKey(BaseModel):
+    token:str=Field(min_length=10,max_length=512,pattern=r'^[a-zA-Z0-9_.-]+$')
+
+
+class SavedParcel(BaseModel):
+    lot:str
+    weight_kg:float|None=Field(None,gt=0,le=10000)
+    volume_weight_kg:float|None=Field(None,gt=0,le=10000)
+    dimensions_cm:list[float]|None=Field(None,min_length=3,max_length=3)
+    evidence:str=Field(min_length=1,max_length=1000)
+
+
+class MoveListing(BaseModel):
+    lot:str
+    target:str=''
+
+
 def create_app(folder=DATA,background=True):
     paths={False:folder/'personal.sqlite',True:folder/'practice.sqlite'}
     login=qr_auth.build_router(folder)
@@ -79,6 +100,21 @@ def create_app(folder=DATA,background=True):
     app.include_router(login)
     watchpilot.routes(app,paths[False])
     app.include_router(bot_routes(paths[False]))
+
+    @app.post('/api/vk/connect')
+    def connect_vk(data:VKKey,demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        with s.db(paths[False]) as c:
+            sources=[v['url'] for shop in s.rows(c,'shops') for v in shop['sources']
+                     if v['url'].startswith('https://vk.ru/') and v['role'] not in ('Правила','Отзывы')]
+        result=vk_bridge.check(sources,data.token)
+        if not any(r['state']=='Доступно' for r in result):
+            return {'connected':False,'sources':result}
+        private_config.write('vk.json',{'token':data.token})
+        with s.db(paths[False]) as c:
+            s.remember(c,'vk:checks',result)
+        return {'connected':True,'sources':result}
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=["127.0.0.1","localhost","testserver"])
 
     @app.middleware("http")
@@ -98,6 +134,14 @@ def create_app(folder=DATA,background=True):
     @app.exception_handler(LookupError)
     async def missing(request,exc):
         return JSONResponse({"detail":"Запись не найдена. Обновите страницу."},404)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request,exc):
+        # Do not echo submitted credentials from Pydantic's error input field.
+        if request.url.path=='/api/vk/connect':
+            return JSONResponse({'detail':'Проверьте формат ключа VK.'},422)
+        from fastapi.exception_handlers import request_validation_exception_handler
+        return await request_validation_exception_handler(request,exc)
 
     @app.get("/")
     def main():
@@ -125,17 +169,28 @@ def create_app(folder=DATA,background=True):
     def state(demo:bool=False):
         with s.db(paths[demo]) as c:
             def public(kind):
-                return [{k:v for k,v in row.items() if k not in ('thread_id','revision')}
+                return [{k:v for k,v in row.items() if k not in ('thread_id','revision','posts')}
                         for row in s.rows(c,kind)]
             events=[dict(id=r['id'],interest=r['interest'],item=json.loads(r['value']),status=r['status'],created=r['created'])
                     for r in c.execute("SELECT * FROM notices WHERE status!='База' ORDER BY id DESC LIMIT 100")]
             shops=public('shops')
             library=stores.describe_costs(s.library(c),shops)
+            fx=s.meta(c,'exchange:rates',{})
+            parcels=s.meta(c,'parcel:references',[])
+            for group in library:
+                for item in group['offers']:
+                    exchange.describe(item,fx)
+                    parcel_reference.attach(item,parcels)
+                    item['parcel_examples']=parcel_reference.comparable(item,parcels)
+                    if item.get('parcel_reference') or item.get('parcel_examples'):
+                        item['costs']=__import__('tariffs').describe(item,shops)
             comparisons.describe(c,library)
             searches=public('searches')
             for search in searches:
                 for item in search.get('results',[]):
                     edition_checks.annotate(item)
+                    item['costs']=__import__('tariffs').describe(item,shops)
+                    exchange.describe(item,fx)
             interests=public('interests')
             for q in interests:
                 art=s.meta(c,'portrait:'+str(q['id']),{})
@@ -144,17 +199,47 @@ def create_app(folder=DATA,background=True):
                     q['credit']=art.get('source','')
                     q['focus']=art.get('focus')
             return dict(watchpilot=watchpilot.report(c) if not demo else None,
-                    config=dict(config(demo),used=s.meta(c,'calls:'+now()[:10],0),
+                    config=dict(config(demo),used=budget.report(c)['dailyCharged'],
+                      vk=not demo and vk_bridge.enabled(),vkChecks=s.meta(c,'vk:checks',[]) if not demo else [],
+                      exchange=fx if not demo else {},
                       qr=not demo and qr_auth.configured(),botTest=s.meta(c,'bot_test'),markets=markets.catalog(''),
                       alerts=not demo and os.getenv('FIGURES_HUB_ALERTS')=='1',stats=budget.report(c),
                       limit=budget.daily_cap(c),schedule=schedule.read(c),ceiling=budget.caps()[0],error=s.meta(c,'tg_error','')),
                     shops=shops,reports=public('reports'),interests=interests,searches=searches,
-                    jobs=s.rows(c,'jobs',80),notices=events,library=library)
+                    jobs=[{k:v for k,v in j.items() if k!='posts'} for j in s.rows(c,'jobs',80)],notices=events,library=library)
 
     @app.post('/api/estimate')
     def estimate(data:Parcel,demo:bool=False):
         with s.db(paths[demo]) as c:
             return stores.estimate(c,data)
+
+    @app.post('/api/parcel')
+    def save_parcel(data:SavedParcel,demo:bool=False):
+        from domain import Item
+        with s.db(paths[demo]) as c:
+            row=c.execute('SELECT value FROM listings WHERE lot=?',(data.lot,)).fetchone()
+            if not row:
+                raise LookupError()
+            if not (data.weight_kg or data.volume_weight_kg or data.dimensions_cm):
+                raise HTTPException(422,'Укажите вес или размеры коробки.')
+            item=json.loads(row[0])
+            fields=data.model_dump(exclude={'lot','evidence'},exclude_none=True)
+            try:
+                Item.model_validate(dict(item,**fields))
+            except ValueError:
+                raise HTTPException(422,'Проверьте параметры упаковки.') from None
+            new=stores.reprice_item(dict(item,**fields,parcel_evidence=data.evidence,parcel_locked=True),s.rows(c,'shops'))
+            s.store_item(c,new)
+            s.refresh_listing_links(c,new)
+        return {'ok':True}
+
+    @app.post('/api/listing/move')
+    def move_listing(data:MoveListing,demo:bool=False):
+        with s.db(paths[demo]) as c:
+            try:
+                return {'key':s.move_listing(c,data.lot,data.target)}
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
 
     @app.post('/api/compare')
     def compare(data:Edition,demo:bool=False):
@@ -173,6 +258,9 @@ def create_app(folder=DATA,background=True):
         if data.daily_limit>budget.caps()[0]:
             raise HTTPException(422,'Это больше лимита процесса.')
         with s.db(paths[demo]) as c:
+            previous=schedule.read(c)
+            if previous['monitor'] and previous['active'] and not (data.active and data.monitor):
+                c.execute("UPDATE notices SET status='В журнале' WHERE status='Ожидает'")
             s.remember(c,'schedule',data.model_dump())
         return {'ok':True}
 
@@ -285,7 +373,11 @@ def create_app(folder=DATA,background=True):
                 raise LookupError()
             for d in matches:
                 if not c.execute('SELECT 1 FROM listings WHERE lot=?',(d['lot'],)).fetchone():
-                    s.store_item(c,d)
+                    s.store_item(c,stores.reprice_item(d,s.rows(c,'shops')))
+                    files=[v.removeprefix('/api/media/') for v in d.get('photos',[]) if
+                           v.startswith('/api/media/') and albums.FILE.fullmatch(v.removeprefix('/api/media/'))]
+                    if files:
+                        albums.attach(c,d['lot'],files)
             c.execute("UPDATE editions SET manual=1 WHERE key=?",(data.key,))
         return {"ok":True}
 

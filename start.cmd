@@ -6,7 +6,6 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
-set "TIRAZH_CODEX=0"
 set "TIRAZH_TG_SESSION="
 set "TIRAZH_BOT_TOKEN="
 set "TIRAZH_PORT=8787"

@@ -36,6 +36,11 @@ def report(c):
     data = s.meta(c, KEY, {})
     channels = data.get('channels', {})
     sources = _sources(c)
+    import schedule
+    if schedule.read(c)['monitor']:
+        sources.update({v['url']:shop for shop in s.rows(c,'shops') for v in shop['sources']
+                        if v['role'] not in ('Правила','Отзывы') and v['url'].startswith('https://vk.ru/')
+                        and not v['url'].split('/')[-1].startswith(('topic','wall','album','market','product'))})
     rows = []
     for url, shop in sources.items():
         state = channels.get(url, {})
@@ -44,7 +49,23 @@ def report(c):
                          hits=state.get('hits', 0), sample=state.get('sample', False),
                          pending=state.get('run') != data.get('run')))
     return dict(active=data.get('active', False), interests=len(_interests(c)), channels=rows,
-                events=data.get('events', []), delivery=s.meta(c, SENT), interval=INTERVAL)
+                events=data.get('events', []), delivery=s.meta(c, SENT+':album') or s.meta(c, SENT), interval=INTERVAL)
+
+
+def record_live(c,url,shop,posts,cursor):
+    """Update the existing journal from the real feed, including the durable cursor."""
+    data=s.meta(c,KEY,{})
+    matches=_events(url,posts,shop,_interests(c),cursor,False) if all('id' in p and 'date' in p for p in posts) else []
+    events=data.setdefault('events',[])
+    for event in matches:
+        key=KEY+':seen:'+event['id']
+        if not s.meta(c,key):
+            s.remember(c,key,True)
+            events.append(event)
+    data['events']=sorted(events,key=lambda e:e['posted'],reverse=True)[:50]
+    data.setdefault('channels',{})[url]=dict(cursor=cursor,checked=now(),run=data.get('run'),hits=len(matches),
+                                             captions=len(posts),sample=False)
+    s.remember(c,KEY,data)
 
 
 def routes(app, path):
@@ -133,7 +154,10 @@ def _events(url, posts, shop, interests, previous, sample):
     matchers = _matchers(interests, shop['id'])
     events = []
     for post in posts:
-        if not post['text'].strip() or post['url'] != url + '/' + str(post['id']):
+        valid=(post['url'] == url+'/'+str(post['id']) or
+               (post.get('source')==url and url.startswith('https://vk.ru/') and
+                bool(re.fullmatch(r'https://vk.ru/wall-[1-9]\d*_'+str(post['id']),post['url']))))
+        if not post['text'].strip() or not valid:
             continue
         if re.search(r'\b(?:брелок|брелоки|брелки|значок|постер|футболка|keychain|keyring)\b',post['text'].strip().splitlines()[0],re.I):
             continue
@@ -144,7 +168,7 @@ def _events(url, posts, shop, interests, previous, sample):
         events.append(dict(id=eid, source=url, url=post['url'], posted=post['date'],
                            sample=sample and (previous is None or post['id'] <= previous),
                            found=now(), text=_preview(post, shop.get('name','Магазин'), names),
-                           version=digest(post['text']), photo=post['id'] in post.get('photo_ids', [])))
+                           version=digest(post['text']), photo=post['id'] in post.get('photo_ids', []) or bool(post.get('images'))))
     return events
 
 
@@ -198,12 +222,13 @@ def tick(path):
         s.remember(c, KEY, current)
 
 
-def send_once(path, event_id, expected_chat, *, approved=False):
+def send_once(path, event_id, expected_chat, *, approved=False, album_test=False):
     """Explicit operator action only. No route, scheduler or automated retries."""
     import private_config
     from connections import lock
     if approved is not True:
         raise ValueError('Нужно разрешение владельца на конкретное уведомление.')
+    receipt_key=SENT+':album' if album_test else SENT
     with lock:
         saved = private_config.read('bot.json')
         if (not tg.bot_enabled() or saved.get('chat') != expected_chat
@@ -211,7 +236,7 @@ def send_once(path, event_id, expected_chat, *, approved=False):
             raise ValueError('Проверьте сохранённого получателя.')
         with s.db(path) as c:
             if (s.meta(c, 'bot_test', {}).get('state') != 'Доставлено в Telegram'
-                    or s.meta(c, SENT)):
+                    or s.meta(c, receipt_key)):
                 raise ValueError('Получатель не проверен или попытка уже выполнялась.')
             event = next((v for v in s.meta(c, KEY, {}).get('events', []) if v['id'] == event_id), None)
             if not event or event['source'] not in _sources(c):
@@ -222,18 +247,18 @@ def send_once(path, event_id, expected_chat, *, approved=False):
         if missing or len(rows) != 1 or digest(rows[0]['text']) != event['version']:
             raise ValueError('Публикация изменилась или недоступна.')
         photos = tg.album(url, mid)
-        if event.get('photo') and not photos:
+        if (album_test and len(photos)<2) or (event.get('photo') and not photos):
             raise ValueError('Фотографии публикации больше недоступны.')
         with s.db(path) as c:
-            if s.meta(c, SENT) or private_config.read('bot.json') != saved or url not in _sources(c):
+            if s.meta(c, receipt_key) or private_config.read('bot.json') != saved or url not in _sources(c):
                 raise ValueError('Проверьте настройки и историю отправки.')
             attempt = dict(event=event_id, at=now(), status='Отправка начата')
-            s.remember(c, SENT, attempt)
+            s.remember(c, receipt_key, attempt)
         try:
             message_id = tg.send(event['text'], photos)
             attempt.update(status='Доставлено в Telegram', message=message_id, photos=len(set(photos)))
         except tg.TelegramError as exc:
             attempt.update(status='Исход неизвестен' if exc.uncertain else 'Отклонено Telegram')
         with s.db(path) as c:
-            s.remember(c, SENT, attempt)
+            s.remember(c, receipt_key, attempt)
         return attempt

@@ -1,7 +1,7 @@
 // При добавлении магазина в API уходят только подтверждённые адреса и их роли.
 function shopsPage() {
   const roles = ['Все данные', 'Наличие', 'Предзаказы', 'Правила', 'Отзывы', 'Все товары']
-  const networks = ['Telegram', 'ВКонтакте']
+  const networks = ['Telegram', 'ВКонтакте', 'Сайт магазина']
   const config = state.config
 
   function source(raw, network) {
@@ -20,6 +20,11 @@ function shopsPage() {
       return {url: 'https://t.me/' + match[1] + (match[2] ? '/' + match[2] : ''),
               kind: match[2] ? 'Публикация' : 'Канал'}
     }
+    if(network===2){
+      if(u.protocol!=='https:'||path||u.search||u.hash||!/[a-z0-9]\.[a-z]{2,}$/i.test(u.hostname)||
+         ['vk.ru','vk.com','t.me','telegram.me'].includes(host))throw Error()
+      return {url:'https://'+u.hostname,kind:'Сайт'}
+    }
     if (!['vk.com', 'vk.ru'].includes(host)) throw Error()
     // Ссылки на стену и обсуждения иногда приходят в параметре w.
     const item = u.searchParams.get('w') || u.searchParams.get('z') || ''
@@ -33,7 +38,7 @@ function shopsPage() {
     return {url: 'https://vk.ru/' + target, kind}
   }
 
-  const platform = url => /^https:\/\/t\.me\//i.test(url) ? 0 : 1
+  const platform = url => /^https:\/\/t\.me\//i.test(url) ? 0 : /^https:\/\/vk\.ru\//i.test(url)?1:2
   const counts = sources => networks.map((name, i) =>
     name + ' — ' + sources.filter(s => platform(s.url) === i).length).join(' · ')
   function evidence(url) {
@@ -67,7 +72,7 @@ function shopsPage() {
   function edit(shop = {id: 0, name: '', sources: []}) {
     const inputs = networks.map((label, i) => {
       const addresses = shop.sources.filter(s => platform(s.url) === i).map(s => s.url).join('\n')
-      const hint = i ? 'vk.ru/shop_name&#10;vk.ru/topic-12345_67890' : '@channel_name&#10;t.me/second_channel'
+      const hint = i===2?'https://example.org':i ? 'vk.ru/shop_name&#10;vk.ru/topic-12345_67890' : '@channel_name&#10;t.me/second_channel'
       return '<label>' + label + '<textarea id="net' + i + '" rows="4" spellcheck="false" placeholder="' +
         hint + '">' + esc(addresses) + '</textarea></label>'
     }).join('')

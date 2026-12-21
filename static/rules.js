@@ -2,7 +2,7 @@
 ;(() => {
   const currencies = {RUB:'Рубли · RUB', CNY:'Юани · CNY', JPY:'Иены · JPY', USD:'Доллары · USD', EUR:'Евро · EUR'}
   const numeric = ['rate','fee_percent','fee_fixed','shipping_fixed','per_kg','per_kg_max',
-                   'surcharge','volume_divisor','local_shipping']
+                   'surcharge','volume_divisor','local_shipping','weight_step','minimum_weight']
   const saleSources = shop => shop.sources.filter(s => !['Правила','Отзывы'].includes(s.role))
   const date = day => day.split('-').reverse().join('.')
   const term = t => [t.valid_from && 'с '+date(t.valid_from), t.valid_until && 'по '+date(t.valid_until)]
@@ -74,10 +74,14 @@
       c.fee!=null && 'Комиссия '+money(c.fee),
       c.linehaul && (c.split?'До склада ':'Доставка ')+range(c.linehaul),
       c.local!=null && 'По Москве '+money(c.local),
-      c.shipping && (c.split || !c.linehaul) && 'Вся доставка '+range(c.shipping)
+      c.shipping && (c.split || !c.linehaul) && 'Вся доставка '+range(c.shipping),
+      c.scale_minimum!=null && 'Ориентир магазина за перевозку от '+money(c.scale_minimum)
+      ,c.physical_shipping && 'По физическому весу '+range(c.physical_shipping)+'; объём и доплаты могут увеличить сумму',
+      c.analog_shipping && 'По массе коробок аналогов '+range(c.analog_shipping)+'; фактическая упаковка и объём могут отличаться'
     ].filter(Boolean)
     return (rows.length?'<p>'+esc(rows.join(' · '))+'</p>':'')+
       (c.total?'<strong>Ориентир до Москвы · '+esc(range(c.total))+'</strong>':
+        (c.known_minimum?'<strong>Ориентир от '+money(c.known_minimum)+' · при применимости маршрута</strong>':'')+
         '<p>Осталось уточнить '+esc(c.missing.join(', '))+'.</p>')
   }
   window.tariffBreakdown = d => {
@@ -115,6 +119,7 @@
     const summary=c.total && c.total[0]!==c.total[1]?'Ориентир · '+range(c.total):
       reference && rate?'Ориентир · '+rate:d.total!=null?'Из чего сложился итог':'Оценить стоимость до Москвы'
     return '<details class="costDetails"><summary>'+summary+'</summary>'+
+      (d.reference_fx?'<p>Ориентир курса ЦБ на '+esc(d.reference_fx.date)+' · '+money(d.reference_fx.rate)+' за единицу. Курс продавца уточняется.</p>':'')+
       (c.state==='missing' && d.total!=null?'':'<p>'+esc(reasons[c.state])+'</p>')+
       (rule?'<p>'+esc(rule.source.slice(8))+(rate?' · '+rate:'')+'<br>'+esc(rule.evidence)+'</p>':'')+
       amounts(c)+((controls.length||reference)?
@@ -166,6 +171,40 @@
   window.renderShopRules = shop => '<section class="shopRules">'+history(shop)+
     '<div id="shopTariffs">'+overview(shop)+'</div></section>'
 
+  window.parcelEditor=d=>{
+    const field=(name,title,value)=>'<label>'+title+'<input type="number" name="'+name+'" min=".001" max="10000" step="any" value="'+esc(value)+'"></label>'
+    const p=d.parcel_reference
+    const examples=d.parcel_examples||[]
+    return '<details class="parcelDetails"><summary>Параметры упаковки</summary>'+
+      (p?'<p>По данным другого продавца того же JAN · '+esc(p.weight_kg)+' кг, '+esc(p.dimensions_cm.join(' × '))+' см. '+esc(p.note)+' <a class="link" href="'+esc(p.source)+'" target="_blank" rel="noopener noreferrer">Источник ↗</a></p>':'')+
+      (examples.length?'<details><summary>Примеры коробок того же производителя и масштаба</summary>'+
+      examples.map(x=>'<p>'+esc(x.name)+' · '+esc(x.weight_kg)+' кг · '+esc(x.dimensions_cm.join(' × '))+
+       ' см <a class="link" target="_blank" rel="noopener noreferrer" href="'+esc(x.source)+'">↗</a></p>').join('')+
+       '<small>Это коробки других моделей, внешняя упаковка может отличаться.</small></details>':'')+
+      (d.parcel_evidence?'<p>'+esc(d.parcel_evidence)+'</p>':'')+
+      '<form class="parcelSave stack" data-parcel-lot="'+esc(d.lot)+'"><div class="two">'+
+      field('weight_kg','Вес с упаковкой, кг',d.weight_kg)+field('volume_weight_kg','Объёмный вес, кг',d.volume_weight_kg)+
+      ['Длина','Ширина','Высота'].map((n,i)=>field('dim'+i,n+' коробки, см',d.dimensions_cm?.[i])).join('')+
+      '</div><label>Источник параметров<textarea class="text" name="evidence" required maxlength="1000" rows="2">'+esc(d.parcel_evidence)+'</textarea></label>'+
+      '<button class="btn">Сохранить и пересчитать</button><div role="status"></div></form></details>'
+  }
+  document.addEventListener('submit',async e=>{
+    const form=e.target
+    if(!form.matches('.parcelSave'))return
+    e.preventDefault()
+    const raw=new FormData(form),payload={lot:form.dataset.parcelLot,evidence:raw.get('evidence')}
+    for(const k of ['weight_kg','volume_weight_kg'])if(raw.get(k)!=='')payload[k]=Number(raw.get(k))
+    const sizes=['dim0','dim1','dim2'].map(k=>raw.get(k))
+    if(sizes.some(v=>v!==''))payload.dimensions_cm=sizes.map(Number)
+    if(sizes.some(v=>v!=='')&&sizes.some(v=>v==='')){
+      form.querySelector('[role=status]').textContent='Укажите все три размера.';return
+    }
+    const btn=form.querySelector('button');btn.disabled=true
+    try{await change('parcel',payload);tell('Параметры сохранены, стоимость пересчитана')}
+    catch(err){form.querySelector('[role=status]').textContent=err.message}
+    finally{btn.disabled=false}
+  })
+
   function editor(shop, t, editing) {
     const number = (key, label, min=0, max=1000000000) =>
       '<label>'+label+'<input type="number" inputmode="decimal" step="any" name="'+key+
@@ -180,6 +219,7 @@
       options+'</select></label>'+
       '<div class="two"><label>Валюта<select name="currency">'+pick(currencies,t.currency || 'RUB')+'</select></label>'+
       number('rate','Курс, ₽ за единицу',0.00000001,100000)+'</div>'+
+      '<label>Тип заказа<select name="order_status">'+pick({any:'Любой',preorder:'Предзаказ',stock:'В наличии',order:'Под заказ'},t.order_status||'any')+'</select></label>'+
       '<div class="two">'+calendar('valid_from','Действует с')+calendar('valid_until','По включительно')+'</div>'+
       '<small>Оставьте даты пустыми для бессрочного тарифа. Если задан период, нужна дата публикации.</small>'+
       '<fieldset><legend>Комиссия</legend><div class="two">'+number('fee_percent','Процент от цены, %',0,1000)+
@@ -190,10 +230,14 @@
       number('surcharge','Доплата, ₽')+number('per_kg','Ставка, ₽/кг')+
       number('per_kg_max','До, ₽/кг · для диапазона')+
       number('volume_divisor','Делитель, см³/кг',1)+number('local_shipping','По Москве, ₽')+'</div></fieldset>'+
+      '<label>Расчётный вес<select name="weight_mode">'+pick({max:'Больший из двух',physical:'Фактический',volumetric:'Объёмный'},t.weight_mode||'max')+'</select></label>'+
+      '<div class="two">'+number('weight_step','Округление вверх, кг',0.00001,1000)+number('minimum_weight','Минимальный вес, кг',0,10000)+'</div>'+
+      '<label>Ориентиры доставки по масштабу<textarea class="text" name="scale_minimums" rows="2" placeholder="1/6=4700">'+
+      esc(Object.entries(t.scale_minimums||{}).map(([k,v])=>k+'='+v).join('\n'))+'</textarea></label>'+
       '<small>Укажите обе части комиссии, базовую сумму, доплату и ставку за кг. Если доставка по Москве считается отдельно, укажите и её. Ноль означает отсутствие расхода, пустое поле — неизвестную сумму.</small>'+
       '<small>При оплате за килограмм берём больший из двух весов посылки. Для расчёта объёмного веса по габаритам нужен делитель перевозчика.</small>'+
       '<label class="choice"><input name="reference_only" type="checkbox" '+(t.reference_only?'checked':'')+'>Только для оценки в карточке</label>'+
-      '<small>Ориентировочные ставки и диапазоны не участвуют в сортировке по итоговой цене.</small>'+
+      '<small>Ориентир по масштабу отображается отдельно. Полный диапазон участвует в сравнении по верхней границе.</small>'+
       '<label>Основание расчёта<textarea class="text" required maxlength="1000" rows="2" name="evidence" placeholder="Ссылка или описание условий магазина">'+esc(t.evidence)+'</textarea></label>'+
       '<p class="red" role="alert" tabindex="-1"></p><div class="tariffActions">'+
       '<button type="button" class="link" id="cancelTariff">Отмена</button>'+
@@ -206,6 +250,7 @@
 
   function overlaps(a,b) {
     return a.source === b.source && a.currency === b.currency &&
+      (!a.order_status||a.order_status==='any'||!b.order_status||b.order_status==='any'||a.order_status===b.order_status)&&
       (!a.valid_from || !b.valid_until || a.valid_from <= b.valid_until) &&
       (!b.valid_from || !a.valid_until || b.valid_from <= a.valid_until)
   }
@@ -273,6 +318,14 @@
           draft[key]=field(key).value==='' ? null : field(key).valueAsNumber
         }
         draft.shipping_mode=field('shipping_mode').value
+        draft.order_status=field('order_status').value
+        draft.weight_mode=field('weight_mode').value
+        draft.scale_minimums={}
+        for(const line of field('scale_minimums').value.split(/\r?\n/).filter(v=>v.trim())){
+          const m=line.trim().match(/^(1\/[1-9]\d*)\s*=\s*(\d+(?:[.,]\d+)?)$/)
+          if(!m)return showError('Укажите масштаб и цену в формате 1/6=4700')
+          draft.scale_minimums[m[1]]=Number(m[2].replace(',','.'))
+        }
         draft.reference_only=field('reference_only').checked
         if(draft.shipping_mode!=='split')draft.local_shipping=null
         if(draft.per_kg_max!=null && (draft.per_kg==null || draft.per_kg>draft.per_kg_max)){

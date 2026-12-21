@@ -8,9 +8,29 @@ function mountConnections(){
     (!c.telegram&&c.qr?button('Войти по QR','login','btn'):'')+'</div>'+
     '<div><span><b>Уведомления</b><br>'+(c.bot?((c.botTest?.state==='Доставлено в Telegram'?'Тест доставлен':'Бот настроен')+(c.alerts?' · автоотправка':' · только журнал')):'Только журнал')+'</span>'+
     button(c.bot?'Настройки бота':'Подключить бота','bot','btn')+'</div>'+
-    '<div><span><b>ВК и сайты</b><br>'+(c.codex?'Codex включён':'Codex выключен')+'</span><a class="link" href="#jobs">Журнал →</a></div>'
+    '<div><span><b>VK API</b><br>'+(c.vk?'Ключ сохранён':'Нужен ключ приложения')+'</span>'+
+    button(c.vk?'Настройки VK':'Подключить VK','vkConnect','btn')+'</div>'+
+    '<div><span><b>Веб-поиск</b><br>'+(c.codex?'Codex включён':'Codex выключен')+'</span><a class="link" href="#jobs">Журнал →</a></div>'
   if($('#login'))$('#login').onclick=loginDialog
   $('#bot').onclick=botDialog
+  $('#vkConnect').onclick=()=>{
+    popup('<h2 id="title">Подключить VK API</h2><p>Создайте приложение в кабинете VK и скопируйте сервисный ключ. '+
+      '<a class="link" href="https://dev.vk.ru/ru/api/access-token/service-token" target="_blank" rel="noopener noreferrer">Инструкция VK ↗</a></p>'+
+      '<form id="vkForm" class="stack"><label>Сервисный ключ или токен<input type="password" required minlength="10" maxlength="512" id="vkKey" class="text" autocomplete="off"></label>'+
+      '<button class="btn primary">Проверить и сохранить</button><div id="vkResult" role="status"></div></form>')
+    $('#vkForm').onsubmit=async e=>{
+      e.preventDefault()
+      const form=e.currentTarget,btn=form.querySelector('button'),output=$('#vkResult')
+      btn.disabled=true;output.textContent='Проверяем доступ к магазинам…'
+      try{
+        const result=await api('vk/connect',{token:$('#vkKey').value})
+        $('#vkKey').value=''
+        output.textContent=(result.connected?'Ключ сохранён. ':'Ключ не сохранён. ')+
+          result.sources.map(v=>v.source+' · '+v.state).join('\n')
+      }catch(err){output.textContent=err.message}
+      finally{btn.disabled=false}
+    }
+  }
 }
 function loginDialog(){
   popup('<h2 id="title">Вход в Telegram</h2><p class="meta">На телефоне откройте Настройки → Устройства → Подключить устройство. Наведите камеру на код и подтвердите вход в Figures Hub.</p><div id="loginBody" class="stack" role="status"></div>')

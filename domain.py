@@ -110,7 +110,7 @@ class Settings(BaseModel):
 
 
 class Source(BaseModel):
-    url: str = Field(pattern=r"^https://(t\.me/[a-zA-Z0-9_]{3,32}(/\d+)?|vk\.ru/[a-zA-Z0-9._-]+)$", max_length=250)
+    url: str = Field(pattern=r"^https://(t\.me/[a-zA-Z0-9_]{3,32}(/\d+)?|vk\.ru/[a-zA-Z0-9._-]+|[a-zA-Z0-9][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/?)$", max_length=250)
     role: Literal["Все данные","Наличие","Предзаказы","Правила","Отзывы","Все товары"]
 
 
@@ -140,10 +140,15 @@ class Item(BaseModel):
     image: str = ""
     vendor: str = ""
     shop_id: int | None=None
+    source_url:str=""
+    source_fingerprint:str=""
     raw_costs:dict|None=None
-    weight_kg:float|None=Field(None,gt=0)
-    volume_weight_kg:float|None=Field(None,gt=0)
+    weight_kg:float|None=Field(None,gt=0,le=10000)
+    volume_weight_kg:float|None=Field(None,gt=0,le=10000)
     dimensions_cm:list[float]|None=Field(None,min_length=3,max_length=3)
+    parcel_evidence:str=Field(default="",max_length=1000)
+    parcel_locked:bool=False
+    total_range:list[float]|None=Field(None,min_length=2,max_length=2)
     production: Literal["official","studio","replica","unknown"]="unknown"
     status: Literal["stock","preorder","order","archive"] = "archive"
     condition: Literal["new","open","used","unknown"] = "unknown"
@@ -167,6 +172,16 @@ class Item(BaseModel):
         u=urlsplit(v)
         if u.scheme!="https" or not u.hostname or u.username or u.password or "\\" in v:
             raise ValueError("Нужна HTTPS-ссылка")
+        return v
+
+    @field_validator("dimensions_cm","total_range")
+    @classmethod
+    def valid_measurements(cls,v,info):
+        if v is not None:
+            if info.field_name=="dimensions_cm" and any(not 0<x<=10000 for x in v):
+                raise ValueError("Проверьте размеры коробки")
+            if info.field_name=="total_range" and not 0<v[0]<=v[1]<=10**12:
+                raise ValueError("Проверьте диапазон")
         return v
 
     @field_validator("date","deadline","released_on","expected_by")
@@ -242,7 +257,8 @@ def accepts(q,d):
         if not any(host==base or host.endswith('.'+base) for base in
                    (x.removeprefix('www.') for x in allowed)):
             return False
-    if q.get("minimum") and (d["total"] is None or d["total"]<q["minimum"]):
+    bounds=d.get('total_range') or ([d['total']]*2 if d.get('total') is not None else None)
+    if q.get("minimum") and (bounds is None or bounds[0]<q["minimum"]):
         return False
     if q.get("conditions") and d['condition'] not in q['conditions']:
         return False
@@ -256,6 +272,6 @@ def accepts(q,d):
         return False
     if q.get("available") and d["status"]=="archive":
         return False
-    if q.get("budget") and (d["total"] is None or d["total"]>q["budget"]):
+    if q.get("budget") and (bounds is None or bounds[1]>q["budget"]):
         return False
     return True

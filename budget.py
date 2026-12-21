@@ -29,7 +29,11 @@ def report(c):
         row['usage']=json.loads(row['usage']) if row['usage'] else None
         for k,v in (row['usage'] or {}).items():
             sums[k]=sums.get(k,0)+v
+    today=now()[:10]
+    recorded=sum(row['created'][:10]==today for row in rows)
+    charged=max(recorded,s.meta(c,'calls:'+today,0))
     return dict(count=len(rows),cap=caps()[1],dayLimit=daily_cap(c),usage=sums,
+                dailyCharged=charged,dailyRecorded=recorded,unloggedToday=charged-recorded,
                 withoutUsage=sum(not r['usage'] for r in rows),calls=rows[:100])
 
 
@@ -37,7 +41,7 @@ def invoke(path,job,task,payload,thread=None):
     with s.db(path) as c:
         ensure(c)
         day="calls:"+now()[:10]
-        used=s.meta(c,day,0)
+        used=report(c)['dailyCharged']
         daily,limit=daily_cap(c),caps()[1]
         if used>=daily:
             raise RuntimeError("Исчерпан дневной лимит вызовов Codex.")
@@ -61,4 +65,9 @@ def invoke(path,job,task,payload,thread=None):
         with s.db(path) as c:
             c.execute("UPDATE calls SET state=?,seconds=?,usage=? WHERE id=?",
                       (state,round(monotonic()-started,2),s.dump(usage),call))
+
+
+def remaining(c):
+    stats=report(c)
+    return max(0,min(stats['cap']-stats['count'],stats['dayLimit']-stats['dailyCharged']))
 

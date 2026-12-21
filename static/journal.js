@@ -15,7 +15,9 @@ function taskLine(j){
   return journalLine(j.label,j.state,label+' · '+stamp(j.created)+
     (j.count!=null&&j.kind!=='shops'?' · Внешних предложений '+j.count:''),
     (failed&&j.gaps?.length?'<p>'+esc(j.gaps[0])+'</p>':'')+
-    issues(gaps).replace('<details>','<details id="job-'+esc(j.id)+'">'))
+    issues(gaps).replace('<details>','<details id="job-'+esc(j.id)+'">')+
+    (j.decisions?.length?'<details id="decision-'+esc(j.id)+'"><summary>Решения по публикациям · '+j.decisions.length+'</summary>'+
+      j.decisions.map(v=>'<p>'+esc(v.state)+' · <a class="link" target="_blank" rel="noopener noreferrer" href="'+esc(v.url)+'">Публикация ↗</a></p>').join('')+'</details>':''))
 }
 function deliveryRows(p,events){
   const rows=state.notices.map(n=>({title:n.item.name,source:n.item.vendor,status:n.status,at:n.created}))
@@ -38,7 +40,7 @@ function journalInfo(p,c){
     coverageSummary()+'</section><section><h3>'+esc(status)+'</h3>'+
     '<p>Дневной счётчик · '+c.used+'<br>Текущий лимит в день · '+c.limit+'</p>'+
     (stats?'<small>В журнале Codex · '+stats.count+' из '+stats.cap+' запусков</small>':'')+
-    (stats&&c.used>stats.count?'<small>Дневной счётчик выше числа записей. Расход токенов известен только по сохранённым запускам.</small>':'')+'</section></div>'
+    (stats?.unloggedToday?'<small>Попыток без записи сегодня · '+stats.unloggedToday+'. Они учтены в дневном ограничении.</small>':'')+'</section></div>'
 }
 function journalFeed(p,events,sent){
   const feed=journal.view==='feed',jobs=journal.view==='tasks'
@@ -128,7 +130,7 @@ function jobsPage(){
   if(coverage)coverage.id='jrCoverage'
   for(const mode of ['start','stop','poll','replay']){
     const btn=$('#watch'+mode[0].toUpperCase()+mode.slice(1))
-    if(btn)btn.onclick=()=>action('watchpilot',{mode})
+    if(btn)btn.onclick=()=>mode==='stop'&&c.schedule?.monitor?change('schedule',{...c.schedule,monitor:false}).catch(e=>tell(e.message)):action('watchpilot',{mode})
   }
   $('#schedule').onclick=scheduleDialog
   const show=()=>journalFeed(p,events,sent)

@@ -60,9 +60,15 @@ def setup(path):
                     c.execute('INSERT OR IGNORE INTO albums(lot,retry) VALUES(?,0)',(row[0],))
             remember(c,'photo-queue-v1',True)
         c.execute("UPDATE notices SET status='Исход неизвестен' WHERE status='Отправка'")
+        import budget
+        budget.ensure(c)
+        c.execute("UPDATE calls SET state='Прервано' WHERE state='В работе'")
         for job in rows(c,"jobs"):
             if job['state']=='В работе':
-                save(c,"jobs",dict(job,state="Прервано",gaps=["После перезапуска повторите задачу вручную."]))
+                if job.get('mode')=='feed' and job.get('posts'):
+                    save(c,'jobs',dict(job,state='В очереди'))
+                else:
+                    save(c,"jobs",dict(job,state="Прервано",gaps=["После перезапуска повторите задачу вручную."]))
 
 
 def get(c,kind,key):
@@ -109,11 +115,15 @@ _QUOTE_FIELDS = ("status", "price", "currency", "rate", "fee", "shipping", "depo
 
 
 def signature(d):
-    return digest(*(d.get(k) for k in _QUOTE_FIELDS))
+    fields=[d.get(k) for k in _QUOTE_FIELDS]
+    if d.get('total') is None and d.get('total_range'):
+        fields.append(d['total_range'])
+    return digest(*fields)
 
 
 def _event(c,d,checked):
     event = {k:d.get(k) for k in _QUOTE_FIELDS}
+    event['total_range']=d.get('total_range')
     event.update(checked=checked, price_confidence=d['price_confidence'])
     c.execute("INSERT INTO price_events(lot,value) VALUES(?,?)",(d["lot"],dump(event)))
 
@@ -180,9 +190,21 @@ def set_price_verified(c,lot,verified=True):
     _update_confidence(c,lot,d['price_confidence'])
 
 
+def preserve_parcel(c,d,old=None):
+    if old is None:
+        previous=c.execute("SELECT value FROM listings WHERE lot=?",(d['lot'],)).fetchone()
+        old=json.loads(previous[0]) if previous else {}
+    if old.get('parcel_locked') and not d.get('parcel_locked'):
+        from stores import reprice_item
+        fields={k:old.get(k) for k in ('weight_kg','volume_weight_kg','dimensions_cm','parcel_evidence','parcel_locked')}
+        return reprice_item(dict(d,**fields),rows(c,'shops'))
+    return d
+
+
 def store_item(c,d):
     previous=c.execute("SELECT value FROM listings WHERE lot=?",(d['lot'],)).fetchone()
     old=json.loads(previous[0]) if previous else {}
+    d=preserve_parcel(c,d,old)
     changed=not old or signature(old)!=signature(d)
     verified=(not changed and old.get('price_confidence')=='confirmed'
               and d.get('evidence')==old.get('evidence'))
@@ -254,13 +276,58 @@ def refresh_links(c,q):
             remember_interest(c,q,d,rank,local=True)
 
 
+def refresh_listing_links(c,d):
+    """Only re-evaluate the lot whose costs changed. Preserve prior semantic links."""
+    existing={r['interest']:r['rank'] for r in c.execute('SELECT interest,rank FROM matches WHERE lot=?',(d['lot'],))}
+    for q in rows(c,'interests'):
+        if q.get('paused'):
+            continue
+        rank=existing.get(q['id']) or score(q,d)
+        if rank and accepts(q,d) and within(q,d):
+            remember_interest(c,q,d,rank,local=True)
+        elif q['id'] in existing:
+            _unlink(c,q,d)
+
+
+def move_listing(c,lot,target):
+    """Owner-confirmed association; keep offer ID, photos, match links, and price history."""
+    row=c.execute('SELECT edition,value FROM listings WHERE lot=?',(lot,)).fetchone()
+    if not row:
+        raise LookupError()
+    old_key=row['edition']
+    d=json.loads(row['value'])
+    original=digest(edition_key(d),d['url'],norm(d['vendor']))
+    count=c.execute('SELECT count(*) FROM listings WHERE edition=?',(old_key,)).fetchone()[0]
+    old=c.execute('SELECT favorite,manual,note FROM editions WHERE key=?',(old_key,)).fetchone()
+    if target==old_key:
+        return old_key
+    if not target:
+        if count<2:
+            raise ValueError('В карточке уже одно предложение.')
+        target=digest('manual edition',lot,now())
+        c.execute('INSERT INTO editions(key,favorite,manual,note,created) VALUES(?,?,?,?,?)',
+                  (target,old['favorite'],old['manual'],'',now()))
+    elif not c.execute('SELECT 1 FROM editions WHERE key=?',(target,)).fetchone():
+        raise LookupError()
+    if count==1:
+        current=c.execute('SELECT favorite,manual,note FROM editions WHERE key=?',(target,)).fetchone()
+        note='\n'.join(dict.fromkeys(v for v in (current['note'],old['note']) if v))
+        c.execute('UPDATE editions SET favorite=?,manual=?,note=? WHERE key=?',
+                  (max(current['favorite'],old['favorite']),max(current['manual'],old['manual']),note[:1200],target))
+    d.update(key=target,matched_by='Связь подтверждена вручную')
+    c.execute('UPDATE listings SET edition=?,value=? WHERE lot=?',(target,dump(d),lot))
+    remember(c,'manual-edition:'+original,dict(key=target,lot=lot))
+    remember(c,'manual-edition:'+lot,dict(key=target,lot=lot))
+    return target
+
+
 def within(q,d):
     start=since(q['months'])
     return bool(not start or not d.get('date') or d['date']>=start or
                 (d['status']=='archive' and not d['price']))
 
 
-def transfer(c,kind,query,items,*,semantic=False,live=False):
+def transfer(c,kind,query,items,*,semantic=False,live=False,update_tracked=False):
     """Unrelated items are discarded before any write. Searches store only snapshots."""
     hits={}
     rejected=0
@@ -271,10 +338,11 @@ def transfer(c,kind,query,items,*,semantic=False,live=False):
             rejected+=1
             continue
         edition_checks.resolve(c,d, list(hits.values())+query.get('results',[]) if kind=='searches' else ())
-        rank=score(query,d,semantic)
+        d=preserve_parcel(c,d)
+        rank=score(query,d,semantic and not (item.get('_structured') or item.get('_catalog')))
         if not rank or not accepts(query,d) or not within(query,d):
             # A changed tracked lot must not keep yesterday's lower quote.
-            if live and kind=='interests' and rank and c.execute(
+            if (live or update_tracked) and kind=='interests' and rank and c.execute(
                     'SELECT 1 FROM listings WHERE lot=?',(d['lot'],)).fetchone():
                 store_item(c,d)
                 _unlink(c,query,d)

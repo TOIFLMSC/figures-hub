@@ -136,6 +136,7 @@ class ReleaseTests(TestCase):
               patch.object(worker.tg,'bot_enabled',return_value=True),
               patch.object(worker.tg,'reader_enabled',return_value=True),
               patch.object(worker.tg,'poll',return_value=(posts,100)),
+              patch.object(worker.tg,'recheck',return_value=(posts,[])) as recheck,
               patch.object(worker.tg,'album',return_value=[b'photo',b'angle']),
               patch.object(worker.ai,'enabled',return_value=True),
               patch.object(worker.ai,'run',return_value=dict(items=[item])) as run,
@@ -145,6 +146,7 @@ class ReleaseTests(TestCase):
                 worker.deliver(self.path)
             run.assert_called_once()
             send.assert_called_once()
+            recheck.assert_called_once_with(url, [100])
             self.assertIn(item['url'],send.call_args.args[0])
             self.assertEqual(send.call_args.args[1],[b'photo',b'angle'])
         with s.db(self.path) as c:

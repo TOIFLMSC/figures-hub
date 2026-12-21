@@ -12,7 +12,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, Field
 
 
 def enabled() -> bool:
@@ -65,6 +65,10 @@ class _Item(_Result):
     days: int | None
     evidence: str
     date: str
+    weight_kg: float | None = Field(None,gt=0,le=10000)
+    volume_weight_kg: float | None = Field(None,gt=0,le=10000)
+    dimensions_cm: list[float] | None = Field(None,min_length=3,max_length=3)
+    parcel_evidence: str = ""
 
     @field_validator("date")
     @classmethod
@@ -146,6 +150,9 @@ deadline=YYYY-MM-DD, фактического выпуска released_on=YYYY-MM
 NSFW допустимо только для взрослых персонажей. Для несовершеннолетних оставляй только
 несексуализированные версии в обычной одежде. Для NSFW не передавай фото.
 rate — рублей за единицу, для RUB 1. fee, shipping до Москвы и deposit — отдельно в RUB,
+weight_kg — масса именно с упаковкой, dimensions_cm — габариты коробки в сантиметрах,
+volume_weight_kg — объёмный вес по данным отправителя. Укажи ссылку и условия в parcel_evidence.
+Если параметров упаковки нет, оставь null. Не подменяй размер коробки размером фигурки.
 days — срок доставки в днях. Уже включённые в цену расходы равны нулю. Неизвестные
 числа null, строки пустые. При неизвестной валюте price=null, currency=RUB как технический
 маркер. В evidence приведи основание расчёта и источники. Не подставляй выдуманный курс.
@@ -188,7 +195,7 @@ def _check_url(value):
 
 
 def _validate(kind, raw, payload):
-    result = _SCHEMAS[kind].model_validate_json(raw).model_dump()
+    result = _SCHEMAS[kind].model_validate_json(raw).model_dump(exclude_unset=True)
     for rule in result.get("rules", []):
         _check_url(rule["url"])
         if kind=="shop_local" and rule["url"] not in {p["url"] for p in payload.get("samples",[])}:
@@ -234,7 +241,21 @@ def _usage(stdout):
 
 def _invoke(kind, data, thread_id, cwd):
     schema = cwd / "answer.schema.json"
-    schema.write_text(json.dumps(_SCHEMAS[kind].model_json_schema()), encoding="utf-8")
+    output_schema=_SCHEMAS[kind].model_json_schema()
+    # Codex structured outputs expect all properties to be required, with nullable
+    # properties explicitly returned as null. The decoder still accepts older replies.
+    def strict(node):
+        if isinstance(node,dict):
+            node.pop('default',None)
+            if 'properties' in node:
+                node['required']=list(node['properties'])
+            for value in node.values():
+                strict(value)
+        elif isinstance(node,list):
+            for value in node:
+                strict(value)
+    strict(output_schema)
+    schema.write_text(json.dumps(output_schema), encoding="utf-8")
     web = "disabled" if kind in ("extract","shop_local") else "live"
     cmd = ["codex", "exec", "--ignore-user-config", "--skip-git-repo-check",
            "--no-subagents", "--sandbox", "read-only", "--cd", str(cwd),

@@ -108,6 +108,10 @@ def resolve(c,d,extra=()):
     """A resolved key keeps stable edition links even if sellers spell a name differently."""
     from storage import meta
     original=d['key']
+    manual=meta(c,'manual-edition:'+d['lot'])
+    if manual and c.execute('SELECT 1 FROM editions WHERE key=?',(manual['key'],)).fetchone():
+        d.update(key=manual['key'],lot=manual['lot'],matched_by='Связь подтверждена вручную')
+        return d
     key=meta(c,'edition:'+original) or original
     rows=[json.loads(r[0]) for r in c.execute('SELECT value FROM listings')]
     rows.extend(dict(row) for row in extra)

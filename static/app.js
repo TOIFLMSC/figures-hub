@@ -131,8 +131,10 @@ function interestsPage(){
 const availabilityKey=d=>d.availability?.code||(d.status==='archive'?'check':d.status)
 const badge=d=>'<span class="badge s'+Object.keys(availability).indexOf(availabilityKey(d))+'">'+availability[availabilityKey(d)]+'</span>'
 const facts=d=>[d.maker,d.scale,d.height_cm?d.height_cm+' см':''].filter(Boolean).join(' · ')
-const cost=d=>d.status==='archive'?(d.price?money(d.price,d.currency):'Справочно'):d.total!=null?(d.price_confidence==='confirmed'?'':'≈ ')+money(d.total):d.price?money(d.price,d.currency):'Цена по запросу'
-const detailCost=d=>d.status==='archive'?'цена из публикации':d.total!=null?'до Москвы':'без расчёта доставки'
+const quoteRange=d=>d.total_range||d.costs?.total
+const cost=d=>d.status==='archive'?(d.price?money(d.price,d.currency):'Справочно'):d.total!=null?(d.price_confidence==='confirmed'?'':'≈ ')+money(d.total):
+  quoteRange(d)?'≈ '+money(quoteRange(d)[0])+' – '+money(quoteRange(d)[1]):d.costs?.known_minimum?'от ≈ '+money(d.costs.known_minimum):d.price?money(d.price,d.currency):'Цена по запросу'
+const detailCost=d=>d.status==='archive'?'цена из публикации':d.total!=null||quoteRange(d)?'до Москвы':d.costs?.known_minimum?'ориентир до склада, без прочих расходов':d.reference_fx?'≈ '+money(d.reference_fx.amount)+' по ЦБ, без расходов':'без расчёта доставки'
 function proof(text){
   const links=[]
   const plain=text.replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g,(_,title,url)=>{
@@ -152,7 +154,7 @@ function showEdition(g,d=g.offers[0],selected=''){
     (d.price?'<div class="estimate"><strong>'+esc(d.vendor)+'</strong><p class="price">'+cost(d)+' <small>'+detailCost(d)+'</small></p>'+
     part('Цена товара',money(d.price,d.currency))+(d.currency!=='RUB'?part('Курс за единицу',money(d.rate)):'')+
     part('Комиссия',money(d.fee))+part('Доставка',money(d.shipping))+(d.deposit!=null?part('В том числе аванс',money(d.deposit)):'')+'</div>':'<h3>'+esc(d.vendor||'Справочная карточка')+'</h3>')+
-    tariffBreakdown(d)+quoteInfo(d,existing)+proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+' · '+esc(productionLabels[d.production||'unknown'])+'</p>'+
+    tariffBreakdown(d)+(existing?parcelEditor(d)+listingEditor(d,existing):'')+quoteInfo(d,existing)+proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+' · '+esc(productionLabels[d.production||'unknown'])+'</p>'+
     (!demo?'<a class="btn primary full" href="'+esc(d.url)+'" target="_blank" rel="noopener noreferrer">'+(d.status==='archive'?'Открыть источник':'Перейти к продавцу')+' ↗</a>':'')+
     coverageDetails(existing)+(page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
   photoAlbum($('.photo-column'),d,g,'detail',selected)
@@ -160,7 +162,22 @@ function showEdition(g,d=g.offers[0],selected=''){
   if($('#compare'))$('#compare').onclick=()=>action('compare',{key:g.key})
   if($('#verify'))$('#verify').onclick=()=>action('verify',{lot:d.lot,version:d.version,verified:d.price_confidence!=='confirmed'})
   if($('#save'))$('#save').onclick=()=>action('save',{id:search,key:g.key})
+  if($('#moveListing'))$('#moveListing').onsubmit=e=>{
+    e.preventDefault()
+    const target=$('#moveTarget').value
+    if(!confirm(target?'Перенести предложение в выбранную модель?':'Создать отдельную модель для этого предложения?'))return
+    action('listing/move',{lot:d.lot,target})
+  }
   if($('#notes'))$('#notes').onsubmit=e=>{e.preventDefault();action('edition',{key:g.key,note:$('#notes textarea').value})}
+}
+function listingEditor(d,g){
+  const choices=state.library.filter(v=>v.key!==g.key&&v.matches.some(id=>g.matches.includes(id)))
+  if(g.offers.length<2&&!choices.length)return ''
+  return '<details class="listingDetails"><summary>Исправить связь издания</summary><form id="moveListing" class="stack">'+
+    '<p>Переносится предложение '+esc(d.vendor)+'. Фото и история цены остаются с ним.</p>'+
+    '<label>Модель<select id="moveTarget">'+(g.offers.length>1?'<option value="">Отделить в новую карточку</option>':'')+
+    choices.map(v=>'<option value="'+esc(v.key)+'">'+esc([v.offers[0].name,v.offers[0].maker,v.offers[0].scale].filter(Boolean).join(' · '))+'</option>').join('')+
+    '</select></label><button class="btn">Применить</button></form></details>'
 }
 function results(q){
   const rows=new Map()
@@ -185,7 +202,7 @@ function gallery(){
     page==='archive'?'Модели без активной привязки. Сердце вернёт издание в библиотеку.':
     library?'По вашим интересам и вручную. Цены с доставкой до Москвы отмечены знаком ≈.':'Ваши сохранённые модели.'
   const filters=library?'<select id="interest" aria-label="Интерес"><option value="0">Все интересы</option>'+interestOptions()+'</select>':''
-  app.innerHTML='<div class="line"><h1>'+title+' <span class="number" id="count"></span></h1><div class="tools">'+(library?'<a href="#archive" class="link">Архив</a>':'')+actionBtn+'</div></div>'+
+  app.innerHTML='<div class="line"><h1>'+title+' <span class="number" id="count"></span></h1><div class="tools">'+(library?'<a href="#archive" class="btn">Архив · '+state.library.filter(g=>g.archived).length+'</a>':page==='archive'?'<a href="#library" class="btn">В библиотеку</a>':'')+actionBtn+'</div></div>'+
     '<div class="meta">'+intro+(pending.length?' <a href="#jobs" class="link">Заданий в работе · '+pending.length+'</a>':'')+'</div>'+
     (once&&q?'<div class="line section"><select class="history" id="history" aria-label="История поиска">'+pick(Object.fromEntries(state.searches.map(v=>[v.id,v.query+' · '+stamp(v.created)])),search)+'</select>'+button('Создать интерес','copy')+'</div>'+issues(q.gaps):'')+
     '<div class="toolbar"><label class="field">'+icon('search')+'<input id="phrase" type="search" aria-label="Фильтр по карточкам" placeholder="Название, серия, студия" value="'+esc(phrase)+'"></label>'+filters+
@@ -203,9 +220,10 @@ function gallery(){
   function fill(){
     observer?.disconnect()
     // Rank delivered totals separately from seller quotes. Never compare raw currencies.
-    const priceTier=d=>d.total!=null?0:d.price==null?3:d.currency==='RUB'?1:2
+    const priceTier=d=>d.total!=null||quoteRange(d)?0:d.costs?.known_minimum?1:d.price==null?4:d.currency==='RUB'?2:3
     const byPrice=(a,b)=>priceTier(a)-priceTier(b)||
-      (a.total!=null?a.total-b.total:a.currency==='RUB'&&a.price!=null?a.price-b.price:0)
+      ((a.total??quoteRange(a)?.[1]??a.costs?.known_minimum??(a.currency==='RUB'?a.price:0)??0)-
+       (b.total??quoteRange(b)?.[1]??b.costs?.known_minimum??(b.currency==='RUB'?b.price:0)??0))
     const stock=d=>Object.keys(availability).indexOf(availabilityKey(d))
     const compare=(a,b)=>(a.status==='archive')-(b.status==='archive')||byPrice(a,b)||stock(a)-stock(b)
     const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]

@@ -27,7 +27,11 @@ def parse_list(raw):
             u=urlsplit(line)
             h={'t.me':'t.me','vk.com':'vk.ru','vk.ru':'vk.ru'}.get(u.netloc.lower())
             if not h:
-                raise ValueError('Для магазинов поддерживаются Telegram и ВК.')
+                if u.scheme=='https' and u.hostname==u.netloc and u.path in ('','/') and not u.query and not u.fragment:
+                    url='https://'+u.hostname
+                    addresses[url]=dict(url=url,role='Все данные')
+                    continue
+                raise ValueError('Укажите главную страницу сайта магазина.')
             page=u.path.strip('/').lower()
             url=f'https://{h}/{page}'
             role='Правила' if page.startswith('topic-') else 'Наличие' if page.endswith('instock') else 'Все данные'
@@ -70,8 +74,8 @@ def upsert(c,data,enqueue=True):
 
 
 def prepare(item,shops):
-    from tariffs import apply_tariffs,_sources
-    urls=_sources(item.get('url',''))
+    from tariffs import apply_tariffs,item_sources,describe
+    urls=item_sources(item)
     owners=[shop for shop in shops if any(v['url'].lower() in urls and v['role'] not in ('Правила','Отзывы')
                                            for v in shop['sources'])]
     if len(owners)==1:
@@ -85,7 +89,17 @@ def prepare(item,shops):
     result=apply_tariffs(item,shops)
     if result!=item and not item.get('raw_costs'):
         result=dict(result,raw_costs={k:item.get(k) for k in ('rate','fee','shipping','evidence')})
+    quote=describe(result,shops)
+    result['total_range']=quote['total']
     return result
+
+
+def reprice_item(item,shops):
+    """Recompute tariff-derived amounts from original inputs; keep permanent IDs."""
+    from domain import Item
+    raw=dict(item,**(item.get('raw_costs') or {}),raw_costs=None,shop_id=None,total_range=None)
+    updated=Item.model_validate(prepare(raw,shops)).normalized()
+    return {**item,**updated,'key':item['key'],'lot':item['lot']}
 
 
 def describe_costs(library,shops):
@@ -94,6 +108,7 @@ def describe_costs(library,shops):
         for item in edition['offers']:
             if item.get('price'):
                 item['costs']=describe(item,shops)
+                item['total_range']=item['costs']['total']
     return library
 
 
@@ -120,22 +135,19 @@ def change_rules(c,shop,tariffs):
 
 def _reprice(c,allowed):
     import json
-    from tariffs import _sources
+    from tariffs import item_sources
     from domain import Item
     shops=s.rows(c,'shops')
     changed=0
     for row in c.execute("SELECT value FROM listings").fetchall():
         old=json.loads(row[0])
-        if not _sources(old['url']).intersection(allowed):
+        if not item_sources(old).intersection(allowed):
             continue
-        raw=dict(old,**(old.get('raw_costs') or {}),shop_id=None,raw_costs=None)
-        d=Item.model_validate(prepare(raw,shops)).normalized()
+        d=reprice_item(old,shops)
         if (s.signature(old)!=s.signature(d) or old['evidence']!=d['evidence']
-                or old.get('shop_id')!=d.get('shop_id')):
-            s.store_item(c,{**old,**d,'lot':old['lot'],'key':old['key']})
+                or old.get('shop_id')!=d.get('shop_id') or old.get('total_range')!=d.get('total_range')):
+            revised={**old,**d,'lot':old['lot'],'key':old['key']}
+            s.store_item(c,revised)
+            s.refresh_listing_links(c,revised)
             changed+=1
-    if changed:
-        for q in s.rows(c,'interests'):
-            if not q['paused']:
-                s.refresh_links(c,q)
     return changed

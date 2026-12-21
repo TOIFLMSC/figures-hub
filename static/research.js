@@ -56,16 +56,17 @@ function scheduleDialog(){
   const field=(name,title,min,max)=>'<label>'+title+'<input type="number" min="'+min+'" max="'+max+'" required name="'+name+'" value="'+settings[name]+'"></label>'
   popup('<h2 id="title">Расписание и лимиты</h2><form class="stack" id="hours">'+
     '<label class="choice"><input type="checkbox" name="active" '+(settings.active?'checked':'')+'>Проверять по расписанию</label>'+
+      '<label class="choice"><input type="checkbox" name="monitor" '+(settings.monitor?'checked':'')+'>Собирать новые публикации в библиотеку</label>'+
     '<small>'+(cfg.codex?'При выключении остаются ручные запросы.':'Запуски Codex отключены на сервере. Расписание сохранится для следующего запуска с подключённой моделью.')+'</small>'+
     field('hour','Ежедневная проверка с этого часа по Москве',0,23)+
-    field('interval','Интервал Telegram в секундах',60,3600)+field('store_days','Проверять правила каждые N дней, 0 — вручную',0,365)+
+      field('interval','Интервал Telegram в секундах',60,3600)+field('vk_interval','Интервал VK в секундах',900,86400)+field('store_days','Проверять правила каждые N дней, 0 — вручную',0,365)+
     field('daily_limit','Вызовов Codex за сутки, не более '+cfg.ceiling,0,cfg.ceiling)+
     '<small>Общий лимит базы — '+cfg.stats.cap+' вызовов. Кешированные ответы и ошибки тоже расходуют попытку. Настройки вступят в силу со следующего цикла.</small>'+
     '<p class="red" role="alert"></p><button class="btn primary">Сохранить</button></form>')
   $('#hours').onsubmit=async e=>{
     e.preventDefault()
     const form=new FormData(e.currentTarget)
-    const data=Object.fromEntries(['hour','interval','store_days','daily_limit'].map(k=>[k,Number(form.get(k))]))
-    try{await change('schedule',{...data,active:form.has('active')})}catch(err){$('#hours [role=alert]').textContent=err.message}
+      const data=Object.fromEntries(['hour','interval','vk_interval','store_days','daily_limit'].map(k=>[k,Number(form.get(k))]))
+      try{await change('schedule',{...data,active:form.has('active'),monitor:form.has('monitor')})}catch(err){$('#hours [role=alert]').textContent=err.message}
   }
 }

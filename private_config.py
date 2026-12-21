@@ -27,6 +27,12 @@ def write(name,values):
 
 
 def load():
+    service=read('service.json')
+    os.environ.setdefault('TIRAZH_CODEX','1' if service.get('codex') is True else '0')
+    os.environ.setdefault('FIGURES_HUB_ALERTS','1' if service.get('alerts') is True else '0')
+    cap=service.get('call_cap',25)
+    if type(cap) is int and 0<=cap<=10000:
+        os.environ.setdefault('FIGURES_HUB_CALL_CAP',str(cap))
     values=read('application.json')
     for key in ('API_ID','API_HASH'):
         if values.get(key):

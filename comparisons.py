@@ -3,6 +3,8 @@ import json
 import discovery
 import re
 import time
+import vk_bridge
+import catalog_bridge
 from uuid import uuid4
 
 import storage as s
@@ -10,7 +12,7 @@ import telegram_bridge as tg
 from domain import Item, now, norm, since, canonical_scale, score
 from edition_checks import barcode, jan, availability
 from stores import prepare
-from tariffs import _sources
+from tariffs import _sources,item_sources
 
 PREFIX='compare:'
 
@@ -48,7 +50,7 @@ def describe(c,groups):
         job=s.meta(c,PREFIX+group['key'],{})
         report=[]
         for url,shop in shops.items():
-            known=[d['url'] for d in group['offers'] if url.lower() in _sources(d['url'])]
+            known=[d['url'] for d in group['offers'] if url.lower() in item_sources(d)]
             check=job.get('checks',{}).get(url,{}).copy()
             if url in job.get('pending',[]):
                 check.update(state='pending',detail='Проверка в очереди')
@@ -126,7 +128,7 @@ def quote(d,post,reason,shop):
     if day<since(1):
         status='archive'
     fields={k:d[k] for k in ('name','character','maker','franchise','scale','height_cm','nsfw')}
-    return Item(**fields,jan=barcode(d) if reason=='JAN' else '',date=day,vendor=shop.get('name','Магазин'),url=post['url'],status=status,
+    return Item(**fields,jan=barcode(d) if reason=='JAN' else '',date=day,vendor=shop.get('name','Магазин'),url=post['url'],source_url=post.get('source',''),status=status,
                 price=number(raw),deposit=dep,currency=currency,
                 evidence='Цена на дату публикации. Сопоставление по признакам издания. '+t[:850]).model_dump()
 
@@ -137,8 +139,17 @@ def add(c,group,raw,shops,reason,post=None):
     if not item.get('shop_id') or not group['favorite']:
         raise ValueError('Нужен подключённый магазин и избранная модель')
     from domain import digest
+    intended_lot=digest(group['key'],item['url'],norm(item['vendor']))
+    manual=s.meta(c,'manual-edition:'+item['lot']) or s.meta(c,'manual-edition:'+intended_lot)
+    if not manual:
+        for row in c.execute("SELECT lot FROM listings WHERE json_extract(value,'$.url')=?",(item['url'],)):
+            manual=s.meta(c,'manual-edition:'+row[0])
+            if manual:
+                break
+    if manual and manual['key']!=group['key']:
+        raise ValueError('Предложение уже привязано вручную. Требуется сверка.')
     item.update(key=group['key'],matched_by=reason,
-                lot=digest(group['key'],item['url'],norm(item['vendor'])))
+                lot=intended_lot)
     s.store_item(c,item)
     for ident in group['matches']:
         q=s.get(c,'interests',ident)
@@ -165,23 +176,47 @@ def process(path):
         if not group:
             cancel(c,key)
             return
-        if not shop or not url.startswith('https://t.me/') or not tg.reader_enabled():
+        is_vk=url.startswith('https://vk.ru/')
+        is_tg=url.startswith('https://t.me/')
+        is_yume=url==catalog_bridge.YUME
+        if not shop or not ((is_tg and tg.reader_enabled()) or (is_vk and vk_bridge.enabled()) or is_yume):
             reason='Для ВК нужен отдельный веб-поиск' if url.startswith('https://vk.') else 'Источник не подключён'
             record(c,key,url,'blocked',reason)
             return
         d=max(group['offers'],key=lambda v:(bool(barcode(v)),bool(v.get('scale')),bool(v.get('height_cm'))))
         known={item['url'] for item in group['offers']}
-        ids=[int(link.rsplit('/',1)[1]) for link in known if url.lower() in _sources(link)]
+        links=[v['url'] for v in group['offers'] if url.lower() in item_sources(v)]
+        ids=[int(link.rsplit('/',1)[1]) for link in links if is_tg and link.rsplit('/',1)[1].isdecimal()]
+    if is_yume:
+        try:
+            cards,issues=catalog_bridge.search(shop,terms(d))
+        except catalog_bridge.CatalogError as exc:
+            cards,issues=[],[str(exc)]
+        with s.db(path) as c:
+            if s.meta(c,PREFIX+key,{}).get('run')!=entry['run'] or sources(c).get(url)!=shop:
+                return
+            choices=[v['url'] for v in cards if norm(v['maker'])==norm(d['maker']) and
+                     norm(v['character']) in {norm(x) for x in d['character'].split(' / ')}]
+            record(c,key,url,'review' if choices else 'partial' if issues else 'empty',
+                   'Каталог магазина: сверить комплектации. '+(' '.join(issues) if issues else ''),choices[:10])
+        return
     try:
-        current,gone=tg.recheck(url,ids[:50]) if ids else ([],[])
-        posts=tg.search(url,terms(d),since(12),limit=100)
+        if is_vk:
+            current=vk_bridge.recheck(url,links)
+            gone=[]
+            posts,more,bounded=vk_bridge.search(url,terms(d),since(12))
+        else:
+            current,gone=tg.recheck(url,ids[:50]) if ids else ([],[])
+            posts=tg.search(url,terms(d),since(12),limit=100)
+            more=len(posts)>=100
+            bounded=False
         candidates=[(p,assess(d,p['text'])) for p in posts if p['url'] not in known]
         choices=[(p,r) for p,r in candidates if r]
-    except tg.TelegramError as e:
+    except (tg.TelegramError,vk_bridge.VKError) as e:
         with s.db(path) as c:
             active=s.meta(c,PREFIX+key,{})
             if active.get('run')==entry['run']:
-                if e.retry_after:
+                if getattr(e,'retry_after',None):
                     active['retry']=time.time()+e.retry_after+1
                     s.remember(c,PREFIX+key,active)
                 else:
@@ -209,12 +244,12 @@ def process(path):
         live={p['url']:p for p in current}
         for item in group['offers']:
             link=item['url']
-            if url.lower() not in _sources(link):
+            if url.lower() not in item_sources(item):
                 continue
             stored=json.loads(c.execute('SELECT value FROM listings WHERE lot=?',(item['lot'],)).fetchone()[0])
             post=live.get(link)
             if not post:
-                if int(link.rsplit('/',1)[1]) in gone:
+                if is_tg and link.rsplit('/',1)[1].isdecimal() and int(link.rsplit('/',1)[1]) in gone:
                     stored.update(status='archive',evidence='Публикация больше недоступна. '+stored['evidence'])
                     if 'публикация больше недоступна' not in item['evidence'].lower():
                         s.store_item(c,stored)
@@ -234,7 +269,7 @@ def process(path):
                         stored.update(status='archive',evidence='Цена в публикации изменилась. Сверьте комплектацию. '+stored['evidence'])
                         s.store_item(c,stored)
         found=added or bool(current)
-        outcome='review' if choices or corrections else 'partial' if len(posts)>=100 or len(ids)>50 else 'found' if found else 'empty'
+        outcome='review' if choices or corrections else 'partial' if more or bounded or len(ids)>50 else 'found' if found else 'empty'
         note='Изменились цена или доступность. ' if corrections else ''
         record(c,key,url,outcome,note+'За 12 месяцев просмотрено публикаций — '+str(len(posts)),
                (corrections+[p['url'] for p,_ in choices])[:10])
