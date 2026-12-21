@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import sqlite3
+import albums
 
 from domain import now, accepts, score, Item, digest, since, edition_key, norm, price_fields
 
@@ -16,6 +17,9 @@ CREATE TABLE IF NOT EXISTS editions(
 CREATE TABLE IF NOT EXISTS listings(
  lot TEXT PRIMARY KEY, edition TEXT, value TEXT, checked TEXT);
 CREATE INDEX IF NOT EXISTS by_edition ON listings(edition);
+CREATE TABLE IF NOT EXISTS albums(
+ lot TEXT PRIMARY KEY, files TEXT DEFAULT '[]', caption TEXT DEFAULT '', retry REAL);
+CREATE INDEX IF NOT EXISTS by_album_retry ON albums(retry);
 CREATE TABLE IF NOT EXISTS price_events(
  id INTEGER PRIMARY KEY, lot TEXT NOT NULL, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS changes_by_lot ON price_events(lot,id DESC);
@@ -49,6 +53,11 @@ def setup(path):
         c.executescript(SCHEMA)
         c.execute("BEGIN IMMEDIATE")
         _upgrade_listings(c)
+        if not meta(c,'photo-queue-v1'):
+            for row in c.execute("SELECT lot,json_extract(value,'$.url') FROM listings").fetchall():
+                if albums.POST.fullmatch(row[1] or ''):
+                    c.execute('INSERT OR IGNORE INTO albums(lot,retry) VALUES(?,0)',(row[0],))
+            remember(c,'photo-queue-v1',True)
         c.execute("UPDATE notices SET status='Исход неизвестен' WHERE status='Отправка'")
         for job in rows(c,"jobs"):
             if job['state']=='В работе':
@@ -193,6 +202,8 @@ def store_item(c,d):
         _update_confidence(c,d['lot'],d['price_confidence'])
     c.execute("INSERT OR IGNORE INTO editions(key,created) VALUES(?,?)",(d['key'],checked))
     c.execute("INSERT OR REPLACE INTO listings VALUES(?,?,?,?)",(d['lot'],d['key'],dump(d),checked))
+    if albums.POST.fullmatch(d['url']):
+        c.execute("INSERT OR IGNORE INTO albums(lot,retry) VALUES(?,0)",(d['lot'],))
 
 
 def remember_interest(c,q,d,rank,live=False,*,local=False):
@@ -282,11 +293,13 @@ def library(c):
     for m in c.execute('SELECT * FROM matches'):
         links.setdefault(m['lot'],{})[m['interest']]=m['rank']
     grouped={}
-    for r in c.execute("""SELECT e.*,l.value,l.checked FROM listings l
-              JOIN editions e ON e.key=l.edition ORDER BY e.rowid DESC"""):
+    for r in c.execute("""SELECT e.*,l.value,l.checked,a.files,a.caption FROM listings l
+            JOIN editions e ON e.key=l.edition LEFT JOIN albums a ON a.lot=l.lot ORDER BY e.rowid DESC"""):
         group=grouped.setdefault(r['key'],dict(key=r['key'],favorite=bool(r['favorite']),
           manual=bool(r['manual']),note=r['note'],all=[],matches=set(),offers=[],rank=0))
         d=dict(json.loads(r['value']),checked=r['checked'])
+        d['photos']=['/api/media/'+name for name in json.loads(r['files'] or '[]')]
+        d['photo_caption']=r['caption'] or ''
         d['version']=digest(signature(d),d['evidence'])
         d['history']=history(c,d['lot'],limit=10)
         d['history_count']=len(d['history']) if len(d['history'])<10 else c.execute(

@@ -50,3 +50,72 @@ button:disabled{opacity:.6}
 
 .purchase{font-size:15px;line-height:1.4;margin-top:8px}.imprint{justify-items:center;font:600 15px 'Segoe UI',sans-serif;gap:12px}.imprint svg{color:#a09b93}.shopState{align-self:center}.stats .grow{overflow-wrap:anywhere}.seller{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}.seller b{white-space:normal}
 @media(max-width:580px){.purchase{font-size:14px}.stores .row .grow{flex-basis:100%}.shopState{display:flex;align-items:center;justify-content:space-between;width:100%}.shopState br{display:none}.shopState small{font-size:13px}.controls{flex-wrap:wrap}}
+
+/* The controls sit outside the card button, so switching photos never opens a lot. */
+.photo-stage,.photo-thumbs{position:relative;min-width:0}
+.art:has(img){touch-action:pan-y pinch-zoom}
+.photo-nav,.photo-expand,.photo-close,.photo-caption{
+  position:absolute;display:flex;align-items:center;justify-content:center;
+  color:white;background:#191816dc;border-radius:24px;z-index:1
+}
+.photo-nav{bottom:12px;left:50%;transform:translateX(-50%);font-size:13px;font-variant-numeric:tabular-nums}
+.photo-nav span{min-width:39px;white-space:nowrap;text-align:center}
+.photo-nav button,.photo-close,.photo-expand{display:grid;place-items:center;width:42px;height:42px;border-radius:50%;color:white}
+.photo-nav button:hover,.photo-expand:hover,.photo-close:hover{color:white;background:#000d}
+.card .photo-nav{top:11px;left:11px;bottom:auto;transform:none;font-size:12px}
+.card .photo-nav button{width:38px;height:38px}
+.card .photo-nav span{min-width:31px}
+.card .photo-nav svg{width:17px}
+.photo-column .art:has(img){cursor:zoom-in}
+.photo-info{display:flex;align-items:center;justify-content:center;gap:12px}
+.photo-info .photo-nav{position:static;transform:none;color:var(--ink);background:none}
+.photo-info .photo-nav button{color:inherit}
+.photo-info .photo-nav button:hover{color:var(--red);background:#edeae5}
+.photo-info .photo-source{min-width:0;overflow-wrap:anywhere}
+.card .item{display:flex;flex-direction:column;align-items:flex-start;height:100%}
+.card .item .price{margin-top:auto;padding-top:6px}
+.card .item>small:last-child{min-height:2lh}
+.photo-expand{right:12px;top:12px}
+.photo-close{right:16px;top:16px}
+.photo-caption{left:10px;top:10px;max-width:70%;font-size:12px;padding:5px 10px}
+.photo-caption[hidden]{display:none}
+.card .photo-caption{top:auto;bottom:10px}
+.photo-thumbs{display:flex;gap:6px;overflow-x:auto;padding:5px 3px;margin-top:6px;scrollbar-width:thin}
+.photo-thumbs button{width:56px;height:62px;flex:0 0 auto;overflow:hidden;border-radius:7px;background:#edeae5}
+.photo-thumbs img{width:100%;height:100%;object-fit:contain}
+.photo-thumbs button[aria-pressed=true]{outline:2px solid var(--red);outline-offset:1px}
+.photo-thumbs button:focus-visible{box-shadow:inset 0 0 0 4px #2265b1;outline-color:#2265b1}
+.photo-source{font-size:13px;color:var(--mute);text-align:center;margin:6px 0}
+.photo-source:empty{display:none}
+.photo-viewer{max-height:100dvh;width:100vw;max-width:none;height:100dvh;border-radius:0;background:#141412;color:white}
+.photo-viewer::backdrop{background:#141412}
+.photo-viewer .art,.photo-viewer .art img{height:100dvh;max-height:none;aspect-ratio:auto;border-radius:0;background:#141412;object-fit:contain}
+.photo-viewer .photo-nav{bottom:max(16px,env(safe-area-inset-bottom));border:1px solid #ffffff70}
+.photo-viewer .photo-source{position:absolute;top:15px;left:50%;transform:translateX(-50%);color:white;background:#141412c9;padding:4px 12px;border-radius:14px}
+.photo-viewer .photo-caption{top:auto;bottom:76px}
+@media(max-width:850px){
+  .details .photo-column{display:contents}
+  .details{row-gap:6px}
+  .photo-extra{order:1}
+  .photo-expand{right:52px;top:6px}
+  .photo-column .photo-caption{max-width:calc(100% - 114px)}
+  .photo-thumbs{margin-top:0}
+}
+@media(hover:none){
+  .card:not(:focus-within) .photo-nav{padding:5px 8px;pointer-events:none}
+  .card:not(:focus-within) .photo-nav button{position:absolute;opacity:0}
+}
+@media(hover:hover) and (pointer:fine){
+  .card:not(:hover):not(:focus-within) .photo-nav{padding:5px 9px;pointer-events:none}
+  .card:not(:hover):not(:focus-within) .photo-nav button{position:absolute;opacity:0}
+}
+@media(max-width:650px){
+  .card .photo-nav{top:7px;left:7px}
+  .card .photo-nav button{width:34px;height:36px}
+  .card .heart{top:7px;right:7px;width:36px;height:36px}
+  .card .photo-nav span{font-size:12px;min-width:30px}
+}
+@media(max-width:355px){
+  .card .photo-nav{top:7px;left:5px;right:46px;max-width:100px}
+  .card .photo-nav button{flex:1;min-width:24px}
+}

@@ -13,6 +13,7 @@ import stores
 import discovery
 import markets
 import schedule
+import albums
 from domain import now, MOSCOW, since, match_score, accepts, score
 from sample import fixtures
 
@@ -279,6 +280,7 @@ class Worker:
 
     def loop(self):
         next_check=0
+        next_album=0
         while not self.stop.is_set():
             if not self.demo and time.monotonic()>=next_check:
                 with s.db(self.path) as c:
@@ -293,6 +295,9 @@ class Worker:
                 next_check=time.monotonic()+preferences['interval']
             if not self.demo:
                 deliver(self.path)
+                if tg.reader_enabled() and time.monotonic()>=next_album:
+                    albums.process(self.path)
+                    next_album=time.monotonic()+5
             if not run_job(self.path,self.demo):
                 self.stop.wait(0.8)
 

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from domain import Settings, Shop, now, norm, accepts, score, digest
 from worker import Worker, config
 import storage as s
+import albums
 import qr_auth
 import budget
 import stores
@@ -84,7 +85,8 @@ def create_app(folder=DATA,background=True):
             if request.headers.get('origin') not in (None, str(request.base_url).rstrip('/')):
                 return JSONResponse({'detail':'Проверьте адрес приложения'},403)
         response=await call_next(request)
-        response.headers['Cache-Control']='no-store'
+        response.headers['Cache-Control']='private, max-age=86400, immutable' if (
+            request.url.path.startswith('/api/media/') and response.status_code==200) else 'no-store'
         response.headers['Referrer-Policy']='no-referrer'
         response.headers['Content-Security-Policy']="default-src 'self'; img-src 'self' https: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
         return response
@@ -103,6 +105,17 @@ def create_app(folder=DATA,background=True):
         if not image.is_file():
             raise HTTPException(404)
         return FileResponse(image,media_type="image/jpeg")
+
+    @app.get('/api/media/{name}')
+    def gallery_photo(name:str):
+        if not albums.FILE.fullmatch(name):
+            raise HTTPException(404)
+        image=folder/'media'/name
+        if (not image.is_file() or image.is_symlink()
+                or image.resolve().parent!=folder.resolve()/'media'):
+            raise HTTPException(404)
+        return FileResponse(image,headers={'X-Content-Type-Options':'nosniff',
+                                           'Cross-Origin-Resource-Policy':'same-origin'})
 
     @app.get('/api/state')
     def state(demo:bool=False):

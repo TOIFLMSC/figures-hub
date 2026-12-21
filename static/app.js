@@ -20,6 +20,7 @@ function tell(message){
   timer=setTimeout(()=>$('#status').textContent='',3800)
 }
 function popup(html,big=false){
+  panel.onkeydown=null
   panel.className=big?'':'small'
   panel.innerHTML='<div class="panel"><button class="close" aria-label="Закрыть">'+icon('x')+'</button>'+html+'</div>'
   $('.close').onclick=()=>panel.close()
@@ -136,21 +137,6 @@ function jobsPage(){
     usagePanel(c.stats)+'<h3>Уведомления</h3>'+(state.notices.map(n=>'<p class="row">'+esc(n.item.name+' · '+n.item.vendor)+' · '+esc(n.status)+' · '+stamp(n.created)+'</p>').join('')||'<p class="sub">Новых предложений пока нет.</p>')+
     '<h3 class="section">Задания</h3>'+state.jobs.map(j=>'<div class="row"><div class="grow"><strong>'+esc(j.label)+'</strong> · '+esc(({pilot:'Первый поиск',daily:'Ежедневная проверка',feed:'Telegram',refresh:'Обновление'})[j.mode]||({interests:'Интерес',shops:'Условия магазина',searches:'Поиск'})[j.kind])+'<br><small>'+stamp(j.created)+(j.count!=null&&j.kind!=='shops'?' · Получено предложений извне — '+j.count:'')+'</small>'+issues(j.gaps)+'</div><b>'+esc(j.state)+'</b></div>').join('')+'</section>'
 }
-function art(d,g){
-  if(!d.image&&d.cover==null&&!d.nsfw&&g){
-    const other=g.offers.find(v=>!v.nsfw&&(v.cover!=null||v.image))
-    if(other)d=other
-  }
-  let content='<span class="imprint"><svg width="54" height="54" viewBox="0 0 52 52" aria-hidden="true" fill="currentColor"><circle cx="26" cy="12" r="9"/><path d="M18 22Q26 24 34 22L39 34H33L31 42H21L19 34H13Z M12 44H40V48H12Z"/></svg>'+esc(d.nsfw?'NSFW · 18+':'Нет фото')+'</span>'
-  if(!d.nsfw&&(d.image||d.cover!=null)){
-    const src=d.cover!=null?'/cover/'+d.cover:d.image
-    content+='<img loading="lazy" referrerpolicy="no-referrer" src="'+esc(src)+'" alt="">'
-  }else if(demo && d.art!=null){
-    const i=d.art,j=Math.floor(i/3)
-    content+='<span class="paint" style="--x:'+['0.15%','50%','99.85%'][i%3]+';--height:'+['323%','314%','274%'][j]+';--y:'+['0.23%','45.85%','99.8%'][j]+'"></span>'
-  }
-  return '<span class="art">'+content+'</span>'
-}
 const badge=d=>'<span class="badge s'+Object.keys(availability).indexOf(d.status)+'">'+availability[d.status]+'</span>'
 const facts=d=>[d.maker,d.scale,d.height_cm?d.height_cm+' см':''].filter(Boolean).join(' · ')
 const cost=d=>d.status==='archive'?(d.price?money(d.price,d.currency):'Справочно'):d.total!=null?(d.price_confidence==='confirmed'?'':'≈ ')+money(d.total):d.price?money(d.price,d.currency):'Цена по запросу'
@@ -163,12 +149,12 @@ function proof(text){
   })
   return '<p class="sub">'+esc(plain)+'</p>'+links.join(' · ')
 }
-function showEdition(g,d=g.offers[0]){
+function showEdition(g,d=g.offers[0],selected=''){
   const part=(label,value)=>'<div class="pair"><span>'+label+'</span><b>'+esc(value)+'</b></div>'
   const existing=state.library.find(v=>v.key===g.key)
-  popup('<div class="details"><div>'+art(d,g)+'<p class="meta">'+esc(d.franchise)+'</p>'+
+  popup('<div class="details"><div class="photo-column"><div class="photo-stage">'+art(d,g)+'</div><div class="photo-info"><div class="photo-source"></div></div><div class="photo-extra"><p class="meta">'+esc(d.franchise)+'</p>'+
     (existing?'<form id="notes"><label>Заметка<textarea class="text" maxlength="1200" rows="2">'+esc(existing.note)+'</textarea></label><button class="link">Сохранить заметку</button></form>':'')+
-    '</div><section>'+badge(d)+'<h2 id="title">'+esc(d.name)+'</h2><div class="sub">'+esc(facts(d))+'</div>'+
+    '</div></div><section>'+badge(d)+'<h2 id="title">'+esc(d.name)+'</h2><div class="sub">'+esc(facts(d))+'</div>'+
     '<p class="meta">'+esc([conditions[d.condition],d.defects,d.days!=null?d.days+' дн. до Москвы':''].filter(Boolean).join(' · '))+'</p>'+
     (g.offers.length>1?'<h3>Предложения и источники · '+g.offers.length+'</h3>'+g.offers.map((v,i)=>'<button data-lot="'+i+'" class="seller pair '+(v===d?'active':'')+'"><span>'+esc(v.vendor||v.maker)+' · '+availability[v.status]+'</span><b>'+cost(v)+'</b></button>').join(''):'')+
     (d.price?'<div class="estimate"><strong>'+esc(d.vendor)+'</strong><p class="price">'+cost(d)+' <small>'+detailCost(d)+'</small></p>'+
@@ -177,6 +163,7 @@ function showEdition(g,d=g.offers[0]){
     quoteInfo(d,existing)+proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+' · '+esc(productionLabels[d.production||'unknown'])+'</p>'+
     (!demo?'<a class="btn primary full" href="'+esc(d.url)+'" target="_blank" rel="noopener noreferrer">'+(d.status==='archive'?'Открыть источник':'Перейти к продавцу')+' ↗</a>':'')+
     (page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
+  photoAlbum($('.photo-column'),d,g,'detail',selected)
   qa('[data-lot]',b=>b.onclick=()=>showEdition(g,g.offers[b.dataset.lot]))
   if($('#verify'))$('#verify').onclick=()=>action('verify',{lot:d.lot,version:d.version,verified:d.price_confidence!=='confirmed'})
   if($('#save'))$('#save').onclick=()=>action('save',{id:search,key:g.key})
@@ -230,8 +217,8 @@ function gallery(){
     const compare=(a,b)=>(a.status==='archive')-(b.status==='archive')||byPrice(a,b)||stock(a)-stock(b)
     const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]
     const byOrder=(a,b)=>order==='price'?byPrice(a.offers[0],b.offers[0]):score(a)-score(b)
-    const hasPhoto=g=>g.offers.some(d=>d.image||d.cover!=null||d.art!=null)
-    const matches=sources.map(g=>({...g,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===d.status)&&
+    const hasPhoto=g=>g.offers.some(d=>d.photos?.length||d.image||d.cover!=null||d.art!=null)
+    const matches=sources.map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===d.status)&&
       [d.name,d.character,d.maker,d.franchise,d.vendor,...d.tags].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())).sort(compare)}))
       .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
     $('.grid').innerHTML=''
@@ -249,7 +236,8 @@ function gallery(){
           (d.status==='archive'&&!d.price?'':'<span class="price">'+cost(d)+'<small>'+detailCost(d)+'</small></span>')+
           '<small>'+esc([d.vendor,g.offers.length>1?'Источников · '+g.offers.length:'',d.condition==='used'?'Б/у':d.condition==='open'?'Распакована':'',d.defects?'См. состояние':''].filter(Boolean).join(' · '))+'</small></button>'+
           (once?'':'<button class="heart" aria-pressed="'+g.favorite+'" aria-label="Избранное · '+esc([d.name,d.maker,d.scale].filter(Boolean).join(' · '))+'">'+icon('heart')+'</button>')
-        node.querySelector('.item').onclick=()=>showEdition(g)
+        const current=photoAlbum(node,d,g)
+        node.querySelector('.item').onclick=()=>showEdition(g,d,current?.())
         if(!once)node.querySelector('.heart').onclick=()=>action('edition',{key:g.key})
         $('.grid').append(node)
       }

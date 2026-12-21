@@ -314,6 +314,35 @@ def poll(source: str, cursor: int | None, limit=30) -> tuple[list[dict], int]:
     return _read(name, fetch)
 
 
+def album(source: str, post_id: int) -> list[bytes]:
+    """Fetch one post and related photos, never expanding a single-post permission."""
+    name, fixed = _source(source)
+    if type(post_id) is not int or not 0 < post_id < 2**31 or (fixed and fixed != post_id):
+        raise TelegramError("Неверный номер публикации Telegram.")
+
+    async def fetch(client, peer):
+        if peer.noforwards:
+            return []
+        post = await client.get_messages(peer, ids=post_id)
+        if not post or post.id != post_id or post.noforwards:
+            return []
+        messages = [post]
+        if post.grouped_id and not fixed:
+            messages.extend(await _album_siblings(client, peer, [post]))
+        images = []
+        for msg in sorted(messages, key=lambda m: m.id):
+            if not msg.photo or msg.noforwards:
+                continue
+            blob = await client.download_media(msg.photo, file=bytes)
+            if not blob:
+                raise TelegramError("Не удалось загрузить все снимки альбома.")
+            if len(blob) <= 10_000_000:
+                images.append(blob)
+        return images
+
+    return _read(name, fetch)
+
+
 def photo(source: str, post_id: int) -> bytes | None:
     name, fixed = _source(source)
     if type(post_id) is not int or post_id < 1 or (fixed and fixed != post_id):
