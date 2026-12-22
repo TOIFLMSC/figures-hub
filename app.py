@@ -102,6 +102,8 @@ class VKHistoryScroll(BaseModel):
     viewport:int=Field(ge=0,le=10**6)
     target:Literal['document','element']
     rendered:int=Field(ge=0,le=100000)
+    page:Literal['wall','profile']|None=None
+    visibility:Literal['visible','hidden']|None=None
 
 
 class VKHistoryBatch(BaseModel):
@@ -220,7 +222,9 @@ def create_app(folder=DATA,background=True):
             return {'sources':vk_wall_sources(c),'monitorAllowed':vk_monitor_allowed(c),
                     'history':vk_dataset.history_status(c,vk_wall_sources(c)),
                     'historyPaused':vk_dataset.history_paused(c),
-                    'historyReady':[source for source in vk_wall_sources(c) if s.meta(c,'vk:browser-cursor:'+source)]}
+                    'historyReady':[source for source in vk_wall_sources(c) if vk_dataset.history_owner(c,source)],
+                    'historyOwners':{source:owner for source in vk_wall_sources(c)
+                        if (owner:=vk_dataset.history_owner(c,source))}}
 
     @app.post('/api/vk/history/start')
     def start_vk_history(demo:bool=False):

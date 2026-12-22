@@ -14,7 +14,7 @@ const {createHistoryMonitor,historyProgress}=require('../extensions/vk-reader/hi
         get:async id=>{if(!tabs.has(id))throw Error('closed');return tabs.get(id)},
         remove:async id=>{closed.push(id);tabs.delete(id)}}
  }
- const make=()=>createHistoryMonitor({chrome,clock:()=>time,listSources:async()=>({sources,monitorAllowed:true,historyReady:sources,historyPaused:paused,history:plan}),
+ const make=()=>createHistoryMonitor({chrome,clock:()=>time,listSources:async()=>({sources,monitorAllowed:true,historyReady:sources,historyOwners:{[sources[0]]:'-99',[sources[1]]:'-98'},historyPaused:paused,history:plan}),
    collect:async(tab,entry,job,guard)=>{
       if(job.source===sources[0])throw Error('wall unavailable')
       assert(await guard())
@@ -23,9 +23,9 @@ const {createHistoryMonitor,historyProgress}=require('../extensions/vk-reader/hi
    fail:async job=>{failed.push(job.source);plan.sources[job.source].state='stalled'}
  })
  let monitor=make()
- await monitor.resume();await monitor.tick();assert.equal(opened.at(-1).url,sources[0])
+ await monitor.resume();await monitor.tick();assert.equal(opened.at(-1).url,'https://vk.ru/wall-99')
  await monitor.tick();monitor=make()
- await monitor.tick();assert.equal(opened.at(-1).url,sources[1])
+ await monitor.tick();assert.equal(opened.at(-1).url,'https://vk.ru/wall-98')
  await monitor.tick()
  const tab=opened.at(-1)
  paused=true;await monitor.tick();assert(tabs.has(tab.id))
@@ -47,5 +47,8 @@ const {createHistoryMonitor,historyProgress}=require('../extensions/vk-reader/hi
  progress=historyProgress({},same,'2026-01-01')
  progress=historyProgress(progress,{...same,candidateIds:['c','d'],records:same.records.map((v,i)=>({...v,url:['c','d'][i]}))},'2026-01-01')
  assert.equal(progress.state,'boundary')
- console.log('VK history: durable retries, separate sources, backpressure and ownership OK')
+ progress={}
+ for(let i=0;i<8;i++)progress=historyProgress(progress,{scroll:{position:i*120,viewport:1,visibility:'hidden'},candidateIds:[],records:[]},null)
+ assert.equal(progress.state,'stalled')
+ console.log('VK history: bound canonical wall, durable retries, separate sources, backpressure and ownership OK')
 })().catch(err=>{console.error(err);process.exitCode=1})

@@ -24,10 +24,11 @@
       return wallId(url.pathname.replace(/^\//,''))||wallId(url.searchParams.get('w'))||wallId(url.searchParams.get('z'))
     }catch{return null}
   }
-  function wallMatches(source){
+  function wallMatches(source,owner=''){
     const page=new URL(location.href),selected=new URL(source)
+    const path=page.pathname.replace(/\/$/,'').toLowerCase()
     return ['https://vk.ru','https://vk.com'].includes(page.origin)&&
-      page.pathname.replace(/\/$/,'').toLowerCase()===selected.pathname.replace(/\/$/,'').toLowerCase()
+      (path===selected.pathname.replace(/\/$/,'').toLowerCase()||(/^-[1-9]\d*$/.test(owner)&&path==='/wall'+owner))
   }
   function closedWall(){
     return [...document.querySelectorAll('header,[data-testid*="group-header"],[data-testid*="community-header"],.page_top')]
@@ -147,11 +148,11 @@
     const target=wallScroller(cards)
     return {position:Math.round(target.scrollTop),extent:Math.round(target.scrollHeight),
       viewport:Math.round(target.clientHeight),target:target===document.scrollingElement?'document':'element',
-      rendered:cards.length}
+      rendered:cards.length,page:/^\/wall-[1-9]\d*\/?$/.test(location.pathname)?'wall':'profile',visibility:document.visibilityState==='visible'?'visible':'hidden'}
   }
-  function historyStep(source){
-    if(!wallMatches(source)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
-    const {cards}=candidateCards()
+  function historyStep(source,owner=''){
+    if(!wallMatches(source,owner)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
+    const cards=candidateCards().cards.filter(v=>!owner||String(v.id.owner)===owner)
     const target=wallScroller(cards)
     target.scrollBy({top:Math.max(120,target.clientHeight*.8),behavior:'instant'})
     return historyMetrics(cards)
@@ -162,10 +163,10 @@
     const viewport=target.getBoundingClientRect(),height=target.clientHeight
     return r.bottom>=viewport.top-height&&r.top<=viewport.bottom+height
   }
-  function expand(source,history=false){
-    if(!wallMatches(source)||closedWall()||location.search||location.hash)return 0
+  function expand(source,history=false,owner=''){
+    if(!wallMatches(source,history?owner:'')||closedWall()||location.search||location.hash)return 0
     let count=0
-    const {cards}=candidateCards()
+    const cards=candidateCards().cards.filter(v=>!history||!owner||String(v.id.owner)===owner)
     const target=history?wallScroller(cards):null
     for(const {root,id} of cards){
       if(history&&!nearViewport(root,target))continue
@@ -288,11 +289,14 @@
       .slice(0,3).map(label).join(', '):hints
     return 'Контейнеры '+roots.length+'; ID '+stats.ids+'; без текста '+stats.noText+'; свёрнуто '+stats.collapsed+'; фото '+stats.lazy+'; '+shape
   }
-  function collect(source,history=false){
-    if(!wallMatches(source))return {error:'Откройте выбранное сообщество VK.'}
+  function collect(source,history=false,owner=''){
+    if(!wallMatches(source,history?owner:''))return {error:'Откройте выбранное сообщество VK.'}
     if(closedWall())return {error:'Закрытое сообщество пропущено.'}
     const slug=new URL(source).pathname.replace(/\/$/,'').toLowerCase()
-    const {roots,cards}=candidateCards()
+    const {roots,cards:foundCards}=candidateCards()
+    if(!history&&new Set(foundCards.filter(v=>!v.root.querySelector('[data-testid="ad-label"]')).map(v=>v.id.owner)).size>1)
+      return {error:'На странице обнаружены записи разных стен.'}
+    const cards=foundCards.filter(v=>!history||!owner||String(v.id.owner)===owner)
     const records=[],stats={ids:cards.length,noText:0,collapsed:0,lazy:0,other:0}
     const dateHints=new Set()
     const target=history?wallScroller(cards):null

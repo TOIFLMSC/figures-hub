@@ -63,7 +63,7 @@ function mountConnections(){
       entries.map(([source,v])=>'<div class="pair"><span><b>'+esc(source.split('/').at(-1))+'</b><br>'+esc(v.interests)+' интересов · '+(v.cutoff?'с '+esc(v.cutoff):'вся история')+
         '<br>'+esc(v.state==='waiting'&&!c.vkHistoryReady?.includes(source)?'Ожидается первый автосбор':states[v.state]||'Ожидает запуска')+' · '+esc(v.posts||0)+' записей, '+esc(v.dated||0)+' с датой · '+esc(v.jobs||0)+' заданий'+
         (v.oldest?'<br>Самая ранняя дата '+esc(v.oldest):'')+(v.scroll?'<br>Прокрутка '+esc(v.scroll.position)+' / '+esc(Math.max(0,v.scroll.extent-v.scroll.viewport))+' px · карточек на стене '+esc(v.scroll.rendered):'')+(v.missing?'<br>Непрочитанные карточки за пакет (макс.) '+esc(v.missing):'')+'</span></div>').join('')+
-      '<p class="meta">Для работы нужен открытый браузер с обновлённым расширением VK Reader 1.2.1. Пропуски и записи без даты учитываются отдельно. Лимиты Codex действуют и для исторических заданий.</p>'+
+      '<p class="meta">Для работы нужен открытый браузер с обновлённым расширением VK Reader 1.2.5. Пропуски и записи без даты учитываются отдельно. Лимиты Codex действуют и для исторических заданий.</p>'+
       button(history.active?'Остановить сбор':'Начать сбор','historyRun','btn primary')+button('Обновить','historyRefresh','btn')+(entries.some(([,v])=>v.state==='stalled')?button('Повторить неполный сбор','historyRetry','btn'):'')+'<p id="historyStatus" role="status"></p>')
     $('#historyRefresh').onclick=async()=>{
       await reload()

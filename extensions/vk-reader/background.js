@@ -83,18 +83,20 @@ const history=createHistoryMonitor({
   listSources:async()=>request('sources',await connected()),
   fail:async job=>request('history',await connected(),{source:job.source,run:job.run,records:[],state:'stalled',missing:0}),
   collect:async(tab,entry,job,guard)=>{
-    const {source,token,monitorAllowed}=await sourceFor(tab)
-    if(source!==job.source||!monitorAllowed)throw Error('Исторический сбор приостановлен.')
+    const token=await connected(),remote=await request('sources',token),source=job.source
+    const owner=String(remote.historyOwners?.[source]||'')
+    if(!remote.sources.includes(source)||!remote.monitorAllowed||job.owner!==owner||!/^-[1-9]\d*$/.test(owner)||!await guard())
+      throw Error('Исторический сбор приостановлен или адрес стены изменился.')
     const records=new Map(), candidates=new Set()
     let progress=job,scroll={}
     for(let step=0;step<8;step++){
       if(!await guard())throw Error('Исторический сбор отменён.')
       await chrome.scripting.executeScript({target:{tabId:tab.id},files:['capture.js']})
       await chrome.scripting.executeScript({target:{tabId:tab.id},
-        func:value=>globalThis.figuresHubExpand(value,true),args:[source]})
+        func:(value,id)=>globalThis.figuresHubExpand(value,true,id),args:[source,owner]})
       await new Promise(resolve=>setTimeout(resolve,1600))
       if(!await guard())throw Error('Исторический сбор отменён.')
-      const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:value=>globalThis.figuresHubCollect(value,true),args:[source]})
+      const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:(value,id)=>globalThis.figuresHubCollect(value,true,id),args:[source,owner]})
       if(result.error)throw Error(result.error)
       for(const url of result.candidateIds||[])candidates.add(url)
       for(const post of result.records||[])records.set(post.url,post)
@@ -102,7 +104,7 @@ const history=createHistoryMonitor({
       progress=historyProgress(progress,result,entry.cutoff)
       if(progress.state!=='scanning')break
       const [{result:stepResult}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
-        func:value=>globalThis.figuresHubHistoryStep(value),args:[source]})
+        func:(value,id)=>globalThis.figuresHubHistoryStep(value,id),args:[source,owner]})
       if(stepResult?.error)throw Error(stepResult.error)
       if(records.size>=140)break
     }

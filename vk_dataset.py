@@ -44,6 +44,23 @@ def normalize(row,source):
                 edited=row.get('editedAt'),album=None,photo=bool(images),images=list(dict.fromkeys(images)))
 
 
+def confirmed_owner(c,source):
+    return next((str(v['owner_id']) for v in s.meta(c,'vk:checks',[])
+                 if v.get('source')==source and v.get('state')=='Доступно' and
+                 re.fullmatch(r'-[1-9]\d*',str(v.get('owner_id','')))),None)
+
+
+def history_owner(c,source):
+    cursor=s.meta(c,'vk:browser-cursor:'+source)
+    if not cursor:
+        return None
+    owner=str(cursor.get('owner',''))
+    if (not re.fullmatch(r'-[1-9]\d*',owner) or confirmed_owner(c,source) not in (None,owner) or
+            s.meta(c,'vk:browser-owner:'+source) not in (None,owner)):
+        return None
+    return owner
+
+
 def enqueue(c,source,records,watch=False,baseline=False,*,history=False):
     shop=next((v for v in s.rows(c,'shops') if source in {r['url'] for r in v['sources']
                if r['role'] not in ('Правила','Отзывы')}),None)
@@ -63,7 +80,7 @@ def enqueue(c,source,records,watch=False,baseline=False,*,history=False):
     binding='vk:browser-owner:'+source
     if owners:
         owner=next(iter(owners))
-        if s.meta(c,binding) not in (None,owner):
+        if s.meta(c,binding) not in (None,owner) or confirmed_owner(c,source) not in (None,owner):
             raise ValueError('ID стены изменился. Проверьте адрес магазина.')
         s.remember(c,binding,owner)
     previous=s.meta(c,'vk:browser-cursor:'+source) if watch and not baseline else None
@@ -191,23 +208,22 @@ def history_batch(c,source,run,records,state,missing,*,scroll=None,stagnant=0):
     key='vk:history-seen:'+run+':'+source
     seen=set(s.meta(c,key,[]))
     fresh={}
+    cursor=s.meta(c,'vk:browser-cursor:'+source)
+    if not cursor or not history_owner(c,source):
+        raise ValueError('Ожидается подтверждённый владелец стены.')
     for row in records:
         try:
             post=normalize(row,source)
         except (ValueError,TypeError,OverflowError):
             continue
-        if post['url'] not in seen:
+        if post['url'].split('wall')[1].split('_')[0]==str(cursor['owner']) and post['url'] not in seen:
             fresh[post['url']]=(row,post)
-    cursor=s.meta(c,'vk:browser-cursor:'+source)
     # History must not claim a post which the independent live monitor has
     # not yet had the chance to notify about.
     def live_candidate(post):
         return bool(cursor and post['id']>cursor['id'] and post['date'] and
                     datetime.fromisoformat(post['date'])>datetime.fromisoformat(cursor.get('started',cursor['checked'])))
     eligible=[v[0] for v in fresh.values() if cursor and not live_candidate(v[1])]
-    # A fresh monitor baseline is a prerequisite for historical ingestion.
-    if not cursor:
-        raise ValueError('Ожидается первая свежая проверка стены.')
     result=enqueue(c,source,eligible,history=True) if eligible else {'posts':0,'jobs':0,'rejected':0}
     seen.update(fresh)
     if fresh:

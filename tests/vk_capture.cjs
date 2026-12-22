@@ -37,6 +37,13 @@ const {chromium}=require('playwright'), assert=require('node:assert/strict')
   assert.equal(modern.records[0].text,'Expanded modern text')
   assert.deepEqual(modern.candidateIds,['https://vk.ru/wall-99_222'])
   await p.evaluate(()=>{
+    const ad=document.createElement('article')
+    ad.id='post-88_900'
+    ad.innerHTML='<div data-testid="ad-label">Реклама</div><div class="wall_post_text">Other store</div>'
+    document.body.append(ad)
+  })
+  assert.equal((await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))).records.length,1)
+  await p.evaluate(()=>{
     document.body.innerHTML='<article><a class="post_link" href="/wall-99_200">сегодня в 10:00</a><div class="wall_post_text">Outer</div><article id="post-333_77"><div class="wall_post_text">Nested</div></article></article>'
   })
   const outer=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))
