@@ -119,7 +119,7 @@ def run_job(path,demo=False,feed=None):
     with s.db(path) as c:
         prune_feed(c)
         prefs=schedule.read(c)
-        pending=feed[0] if feed else next((j for j in reversed(s.rows(c,'jobs')) if j['state']=='В очереди'
+        pending=feed[0] if feed else next((j for j in sorted(reversed(s.rows(c,'jobs')),key=lambda v:bool(v.get('historical'))) if j['state']=='В очереди'
             and j.get('retry',0)<=time.time() and (j['mode']!='feed' or j.get('historical') or prefs['active'] and prefs['monitor'])
                     and (j['mode']!='feed' or not j.get('needs_model')
                          or (ai.enabled() and budget.remaining(c)>0))),None)
@@ -327,6 +327,7 @@ def run_job(path,demo=False,feed=None):
                     for d in hits:
                         if attachments.get(d['url']):
                             d['photos']=['/api/media/'+f for f in attachments[d['url']]]
+                s.annotate_source_photos(hits)
                 if mode=='feed':
                     accepted={d['url'] for d in hits}
                     job['decisions']=[dict(url=p['url'],state='Добавлено' if p['url'] in accepted else
@@ -457,6 +458,8 @@ def deliver(path):
     text=(f"{d['name']} · {d['franchise']}\n{d['maker']} · {d['scale']} · {d['height_cm'] or '—'} см\n"
           f"{d['vendor']} · {label[d['status']]} · {condition[d['condition']]} {d['defects']}\n"
           f"У продавца — {base} · До Москвы — {price}\nЗаказать у продавца — {d['url']}")
+    if d.get('photo_scope')=='shared':
+        text+="\nФото относятся к общему объявлению; принадлежность конкретной позиции требует сверки."
     try:
         media=d['image'] or None
         if d['url'].startswith('https://t.me/'):

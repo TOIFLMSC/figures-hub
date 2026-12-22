@@ -1,5 +1,5 @@
 'use strict'
-importScripts('auto.js')
+importScripts('auto.js','history.js')
 const BASE='http://127.0.0.1:8787/api/vk/extension/'
 const INTERVAL=15*60*1000
 async function request(path,token,body){
@@ -77,11 +77,57 @@ const auto=createAutoMonitor({
   },
   report:async data=>request('report',await connected(),data)
 })
-function wakeAuto(){auto.resume().then(()=>auto.tick()).catch(()=>{})}
+
+const history=createHistoryMonitor({
+  chrome,
+  listSources:async()=>request('sources',await connected()),
+  fail:async job=>request('history',await connected(),{source:job.source,run:job.run,records:[],state:'stalled',missing:0}),
+  collect:async(tab,entry,job,guard)=>{
+    const {source,token,monitorAllowed}=await sourceFor(tab)
+    if(source!==job.source||!monitorAllowed)throw Error('Исторический сбор приостановлен.')
+    const records=new Map(), candidates=new Set()
+    let stagnant=job.stagnant||0,position=job.position??-1, boundary=0
+    let state='scanning'
+    for(let step=0;step<8;step++){
+      if(!await guard())throw Error('Исторический сбор отменён.')
+      await chrome.scripting.executeScript({target:{tabId:tab.id},files:['capture.js']})
+      await chrome.scripting.executeScript({target:{tabId:tab.id},
+        func:value=>globalThis.figuresHubExpand(value,true),args:[source]})
+      await new Promise(resolve=>setTimeout(resolve,1600))
+      if(!await guard())throw Error('Исторический сбор отменён.')
+      const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:value=>({
+        ...globalThis.figuresHubCollect(value,true),position:Math.round(scrollY)
+      }),args:[source]})
+      if(result.error)throw Error(result.error)
+      for(const url of result.candidateIds||[])candidates.add(url)
+      for(const post of result.records||[])records.set(post.url,post)
+      const dated=(result.records||[]).filter(v=>v.date)
+      // A single old pinned record is not a reliable chronological boundary.
+      const newPosition=result.position!==position
+      if(newPosition&&entry.cutoff&&dated.length>=2&&dated.every(v=>new Date(v.date).toLocaleDateString('sv-SE',{timeZone:'Europe/Moscow'})<entry.cutoff))boundary++
+      else if(newPosition)boundary=0
+      if(boundary>=2){state='boundary';break}
+      stagnant=newPosition?0:stagnant+1
+      position=result.position
+      if(stagnant>=8){state='stalled';break}
+      await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>window.scrollBy({top:Math.max(600,innerHeight*.85),behavior:'instant'})})
+      if(records.size>=140)break
+    }
+    if(!await guard())throw Error('Исторический сбор отменён.')
+    const missing=[...candidates].filter(url=>!records.has(url)).length
+    const result=await request('history',token,{source,run:job.run,records:[...records.values()].slice(0,200),state,missing})
+    return {state:result.progress.state,position,stagnant}
+  }
+})
+function wakeAuto(){
+  auto.resume().then(()=>auto.tick()).catch(()=>{})
+  history.resume().then(()=>history.tick()).catch(()=>{})
+}
 chrome.runtime.onStartup.addListener(wakeAuto)
 chrome.runtime.onInstalled.addListener(wakeAuto)
 chrome.storage.local.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'}).catch(()=>{})
 auto.resume().catch(()=>{})
+history.resume().catch(()=>{})
 async function watches(){
   return (await chrome.storage.session.get('watches')).watches||{}
 }
@@ -147,6 +193,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   return true
 })
 chrome.alarms.onAlarm.addListener(async alarm=>{
+  if(alarm.name==='vk-history'){await history.tick();return}
   if(alarm.name==='vk-auto'){await auto.tick();return}
   if(alarm.name!=='monitor')return
   const map=await watches()
@@ -199,5 +246,5 @@ chrome.tabs.onUpdated.addListener(async (id,change,tab)=>{
     },1500)
   }
 })
-chrome.tabs.onRemoved.addListener(id=>{auto.removed(id).catch(()=>{});stop(id).catch(()=>{})})
-chrome.tabs.onActivated.addListener(info=>auto.activated(info.tabId).catch(()=>{}))
+chrome.tabs.onRemoved.addListener(id=>{history.removed(id).catch(()=>{});auto.removed(id).catch(()=>{});stop(id).catch(()=>{})})
+chrome.tabs.onActivated.addListener(info=>{history.activated(info.tabId).catch(()=>{});auto.activated(info.tabId).catch(()=>{})})

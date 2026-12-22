@@ -12,7 +12,7 @@ function mountConnections(){
     button(c.vk?'Настройки VK':'Подключить VK','vkConnect','btn')+button('Импорт JSON','vkImport','link')+'</div>'+
     '<div><span><b>VK через браузер</b><br>'+(c.vkBrowserMonitor?.enabled?
       (Date.now()-Date.parse(c.vkBrowserMonitor.heartbeat)<180000?'Автосбор · '+c.vkBrowserMonitor.sources.length+' сообществ':'Автосбор · браузер не на связи'):c.vkBrowser?'Код подключения создан · включите автосбор в расширении':'Подключите расширение')+'</span>'+
-    button('Связать расширение','vkPair','btn')+'</div>'+
+    button('Связать расширение','vkPair','btn')+button('История VK','vkHistory','link')+'</div>'+
     '<div><span><b>Веб-поиск</b><br>'+(c.codex?'Codex включён':'Codex выключен')+'</span><a class="link" href="#jobs">Журнал →</a></div>'
   if($('#login'))$('#login').onclick=loginDialog
   $('#bot').onclick=botDialog
@@ -53,6 +53,24 @@ function mountConnections(){
         output.textContent='Публикаций '+result.posts+' · Заданий '+result.jobs+' · Отклонено '+result.rejected
       }catch(err){output.textContent=err.message}
       finally{button.disabled=false}
+    }
+  }
+  $('#vkHistory').onclick=()=>{
+    const history=c.vkHistory||{}, entries=Object.entries(history.sources||c.vkHistoryPlan||{})
+    const states={waiting:'Ожидает браузер',scanning:'Собирается',boundary:'Граница периода достигнута',stalled:'Сбор неполный',removed:'Источник отключён'}
+    popup('<h2 id="title">Исторический сбор VK</h2><p>Сбор по активным интересам с их глубиной. Старые предложения попадают в библиотеку без рассылки. Автосбор свежих публикаций продолжается.</p>'+
+      (c.vkHistoryPaused?'<p class="meta">Сбор приостановлен до разбора очереди. Свежие публикации имеют приоритет.</p>':'')+
+      entries.map(([source,v])=>'<div class="pair"><span><b>'+esc(source.split('/').at(-1))+'</b><br>'+esc(v.interests)+' интересов · '+(v.cutoff?'с '+esc(v.cutoff):'вся история')+
+        '<br>'+esc(v.state==='waiting'&&!c.vkHistoryReady?.includes(source)?'Ожидается первый автосбор':states[v.state]||'Ожидает запуска')+' · '+esc(v.posts||0)+' записей, '+esc(v.dated||0)+' с датой · '+esc(v.jobs||0)+' заданий'+
+        (v.oldest?'<br>Самая ранняя дата '+esc(v.oldest):'')+(v.missing?'<br>Непрочитанные карточки за пакет (макс.) '+esc(v.missing):'')+'</span></div>').join('')+
+      '<p class="meta">Для работы нужен открытый браузер с обновлённым расширением VK Reader 1.2.0. Пропуски и записи без даты учитываются отдельно. Лимиты Codex действуют и для исторических заданий.</p>'+
+      button(history.active?'Остановить сбор':'Начать сбор','historyRun','btn primary')+'<p id="historyStatus" role="status"></p>')
+    $('#historyRun').onclick=async()=>{
+      $('#historyRun').disabled=true
+      try{
+        await api('vk/history/'+(history.active?'stop':'start'),{})
+        $('#historyStatus').textContent=history.active?'Сбор остановлен.':'Исторический сбор поставлен в очередь браузера.'
+      }catch(error){$('#historyStatus').textContent=error.message}
     }
   }
   $('#vkPair').onclick=()=>{

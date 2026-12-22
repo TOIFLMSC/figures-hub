@@ -131,6 +131,8 @@ class Item(BaseModel):
     height_cm: float | None = Field(None, gt=0, le=3000)
     jan: str = ""
     variant: str = Field(default="",max_length=150)
+    model_family: str = Field(default="",max_length=260)
+    photo_scope: Literal["","shared"] = ""
     deadline: str = ""
     released_on: str = ""
     expected_by: str = ""

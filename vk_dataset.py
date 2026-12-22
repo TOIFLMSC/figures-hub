@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 import storage as s
 import discovery
 import watchpilot
-from domain import now
+from domain import now, since, MOSCOW
 
 
 def normalize(row,source):
@@ -28,6 +28,7 @@ def normalize(row,source):
         date=datetime.fromisoformat(str(row['date']).replace('Z','+00:00'))
         if not date.tzinfo:
             raise ValueError('Дата публикации должна содержать часовой пояс.')
+        date=date.astimezone(MOSCOW)
     elif row.get('origin')!='browser-visible':
         raise ValueError('Не указана дата публикации.')
     text=row.get('text')
@@ -43,7 +44,7 @@ def normalize(row,source):
                 edited=row.get('editedAt'),album=None,photo=bool(images),images=list(dict.fromkeys(images)))
 
 
-def enqueue(c,source,records,watch=False,baseline=False):
+def enqueue(c,source,records,watch=False,baseline=False,*,history=False):
     shop=next((v for v in s.rows(c,'shops') if source in {r['url'] for r in v['sources']
                if r['role'] not in ('Правила','Отзывы')}),None)
     if not shop or not source.startswith('https://vk.ru/'):
@@ -92,7 +93,8 @@ def enqueue(c,source,records,watch=False,baseline=False):
             if s.meta(c,key) or s.meta(c,discovery.seen_key(q,p)):
                 continue
             historical=p['historical']
-            if historical and q['months']==0:
+            if historical and (q['months']==0 or
+                    q['months'] is not None and p['date'] and p['date'][:10]<since(q['months'])):
                 continue
             s.remember(c,key,True)
             groups[historical].append(p)
@@ -102,7 +104,7 @@ def enqueue(c,source,records,watch=False,baseline=False):
                      revision=q['revision'],mode='feed',historical=historical,state='В очереди',
                      created=captured_at,gaps=[],posts=candidates))
                 queued+=1
-    if posts:
+    if posts and not history:
         s.remember(c,'vk:browser-state:'+source,dict(checked=captured_at,posts=len(posts),jobs=queued,
                                                  dated=sum(bool(p['date']) for p in posts.values()),
                                                  with_photos=sum(bool(p['images']) for p in posts.values()),
@@ -111,3 +113,95 @@ def enqueue(c,source,records,watch=False,baseline=False):
         watchpilot.record_live(c,source,shop,list(posts.values()),max(p['id'] for p in posts.values()),
                               sample=not watch or not previous)
     return {'posts':len(posts),'rejected':rejected,'jobs':queued}
+
+
+HISTORY='vk:history-plan'
+
+
+def history_paused(c):
+    jobs=[j for j in s.rows(c,'jobs') if j.get('posts') and j['state'] in ('В очереди','В работе')]
+    return len(jobs)>=150 or sum(bool(j.get('historical')) for j in jobs)>=60
+
+
+def history_plan(c, sources):
+    plan={}
+    for source in sources:
+        shop=next((v for v in s.rows(c,'shops') if source in {r['url'] for r in v['sources']}),None)
+        if not shop:
+            continue
+        interests=[q for q in s.rows(c,'interests') if not q.get('paused') and q['months']!=0
+                   and (not q.get('shop_ids') or shop['id'] in q['shop_ids'])]
+        if interests:
+            months=None if any(q['months'] is None for q in interests) else max(q['months'] for q in interests)
+            plan[source]=dict(cutoff=since(months),interests=len(interests),state='waiting',posts=0,
+                              dated=0,oldest='',jobs=0,missing=0)
+    return plan
+
+
+def history_status(c,sources):
+    plan=s.meta(c,HISTORY,{})
+    if not plan.get('active'):
+        return plan
+    changed=False
+    for source,entry in plan.get('sources',{}).items():
+        if source not in sources and entry['state'] in ('waiting','scanning'):
+            entry['state']='removed'
+            changed=True
+    if changed:
+        plan['active']=any(v['state'] in ('waiting','scanning') for v in plan['sources'].values())
+        s.remember(c,HISTORY,plan)
+    return plan
+
+
+def history_start(c,sources,run):
+    current=s.meta(c,HISTORY,{})
+    if current.get('active'):
+        return current
+    entries=history_plan(c,sources)
+    if not entries:
+        raise ValueError('Нет активных интересов с историей.')
+    result=dict(run=run,active=True,started=now(),sources=entries)
+    s.remember(c,HISTORY,result)
+    return result
+
+
+def history_batch(c,source,run,records,state,missing):
+    plan=s.meta(c,HISTORY,{})
+    entry=plan.get('sources',{}).get(source)
+    if not plan.get('active') or plan.get('run')!=run or not entry or entry['state'] in ('boundary','stalled'):
+        raise ValueError('Исторический сбор отменён или уже завершён для этой стены.')
+    if records and history_paused(c):
+        raise ValueError('Ожидается разбор исторической очереди.')
+    key='vk:history-seen:'+run+':'+source
+    seen=set(s.meta(c,key,[]))
+    fresh={}
+    for row in records:
+        try:
+            post=normalize(row,source)
+        except (ValueError,TypeError,OverflowError):
+            continue
+        if post['url'] not in seen:
+            fresh[post['url']]=(row,post)
+    cursor=s.meta(c,'vk:browser-cursor:'+source)
+    # History must not claim a post which the independent live monitor has
+    # not yet had the chance to notify about.
+    def live_candidate(post):
+        return bool(cursor and post['id']>cursor['id'] and post['date'] and
+                    datetime.fromisoformat(post['date'])>datetime.fromisoformat(cursor.get('started',cursor['checked'])))
+    eligible=[v[0] for v in fresh.values() if cursor and not live_candidate(v[1])]
+    # A fresh monitor baseline is a prerequisite for historical ingestion.
+    if not cursor:
+        raise ValueError('Ожидается первая свежая проверка стены.')
+    result=enqueue(c,source,eligible,history=True) if eligible else {'posts':0,'jobs':0,'rejected':0}
+    seen.update(fresh)
+    if fresh:
+        s.remember(c,key,sorted(seen))
+    dates=[v[1]['date'][:10] for v in fresh.values() if v[1]['date']]
+    entry.update(state=state,posts=len(seen),dated=entry['dated']+len(dates),
+                 oldest=min([v for v in [entry['oldest'],*dates] if v],default=''),
+                 jobs=entry['jobs']+result['jobs'],missing=max(entry['missing'],missing),checked=now())
+    if state=='boundary' and (not entry['cutoff'] or not entry['oldest'] or entry['oldest']>entry['cutoff']):
+        entry['state']='stalled'
+    plan['active']=any(v['state'] in ('waiting','scanning') for v in plan['sources'].values())
+    s.remember(c,HISTORY,plan)
+    return dict(result,progress=entry,active=plan['active'])

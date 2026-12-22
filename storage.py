@@ -205,6 +205,10 @@ def store_item(c,d):
     previous=c.execute("SELECT value FROM listings WHERE lot=?",(d['lot'],)).fetchone()
     old=json.loads(previous[0]) if previous else {}
     d=preserve_parcel(c,d,old)
+    if old.get('model_family') and not d.get('model_family'):
+        d=dict(d,model_family=old['model_family'])
+    if old.get('photo_scope')=='shared':
+        d=dict(d,photo_scope='shared')
     changed=not old or signature(old)!=signature(d)
     verified=(not changed and old.get('price_confidence')=='confirmed'
               and d.get('evidence')==old.get('evidence'))
@@ -331,12 +335,16 @@ def transfer(c,kind,query,items,*,semantic=False,live=False,update_tracked=False
     """Unrelated items are discarded before any write. Searches store only snapshots."""
     hits={}
     rejected=0
+    normalized=[]
     for item in items:
         try:
             d=Item.model_validate(item).normalized()
         except ValueError:
             rejected+=1
             continue
+        normalized.append((item,d))
+    annotate_source_photos([d for _,d in normalized])
+    for item,d in normalized:
         edition_checks.resolve(c,d, list(hits.values())+query.get('results',[]) if kind=='searches' else ())
         d=preserve_parcel(c,d)
         rank=score(query,d,semantic and not (item.get('_structured') or item.get('_catalog')))
@@ -352,6 +360,20 @@ def transfer(c,kind,query,items,*,semantic=False,live=False,update_tracked=False
         if kind=='interests':
             remember_interest(c,query,d,rank,live)
     return list(hits.values()),rejected
+
+
+def annotate_source_photos(items):
+    """A multi-edition publication's album is shared until attribution is confirmed."""
+    publications={}
+    for d in items:
+        if d.get('url'):
+            publications.setdefault(d['url'],set()).add((d['key'],d.get('variant'),d.get('jan'),d.get('height_cm')))
+    for d in items:
+        if len(publications.get(d.get('url'),()))>1:
+            d['photo_scope']='shared'
+        if d.get('photo_scope')=='shared':
+            d['shared_photo_count']=len(d.get('photos',[])) or d.get('source_photo_count',0)
+    return items
 
 
 def library(c):
@@ -379,6 +401,22 @@ def library(c):
         if matched or group['manual'] or group['favorite']:
             group['offers'].append(d)
             group['rank']=max(group['rank'],max(matched.values(),default=0))
+    annotate_source_photos([d for g in grouped.values() for d in g['all']])
+    for g in grouped.values():
+        for d in g['all']:
+            if d.get('photo_scope')!='shared':
+                continue
+            files=d['photos']
+            if not files:
+                continue
+            d['album_version']=digest(*files)
+            selected=meta(c,'photo-assignment:'+d['lot'],[])
+            if selected:
+                confirmed=[v for v in files if v in selected]
+                if confirmed:
+                    d['photo_scope']='assigned'
+                    d['shared_photos']=files
+                    d['photos']=confirmed
     for g in grouped.values():
         g['archived']=not (g['favorite'] or g['manual'] or g['matches'])
         if not g['offers']:
@@ -386,3 +424,15 @@ def library(c):
         del g['all']
         g['matches']=sorted(g['matches'])
     return list(grouped.values())
+
+
+def assign_photos(c,lot,version,positions):
+    row=c.execute('SELECT files FROM albums WHERE lot=?',(lot,)).fetchone()
+    if not row:
+        raise ValueError('Альбом отсутствует.')
+    photos=['/api/media/'+v for v in json.loads(row['files'])]
+    if version!=digest(*photos):
+        raise ValueError('Альбом изменился. Откройте карточку заново.')
+    if any(n<1 or n>len(photos) for n in positions):
+        raise ValueError('Номер снимка вне альбома.')
+    remember(c,'photo-assignment:'+lot,[photos[n-1] for n in sorted(set(positions))])

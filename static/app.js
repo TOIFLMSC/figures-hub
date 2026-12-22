@@ -143,12 +143,19 @@ function proof(text){
   })
   return '<p class="sub">'+esc(plain)+'</p>'+links.join(' · ')
 }
-function showEdition(g,d=g.offers[0],selected=''){
+function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g]){
+  const optionPicker=variants.length>1?'<fieldset class="configuration"><legend>Комплектация</legend>'+variants.map((v,i)=>{
+    const offer=v.offers[0]
+    const label=[offer.variant,offer.scale,offer.height_cm?offer.height_cm+' см':''].filter(Boolean).join(' · ')||offer.name
+    return '<label><input type="radio" name="configuration" value="'+i+'" '+(v.key===g.key?'checked':'')+'><span>'+esc(label)+'<small>'+esc(cost(offer))+' · '+esc(availability[availabilityKey(offer)])+'</small></span></label>'
+  }).join('')+'</fieldset>':''
   const part=(label,value)=>'<div class="pair"><span>'+label+'</span><b>'+esc(value)+'</b></div>'
   const existing=state.library.find(v=>v.key===g.key)
   popup('<div class="details"><div class="photo-column"><div class="photo-stage">'+art(d,g)+'</div><div class="photo-info"><div class="photo-source"></div></div><div class="photo-extra"><p class="meta">'+esc(d.franchise)+'</p>'+
+    (d.photo_scope==='shared'?'<p class="meta">Фото из общего объявления · принадлежность отдельной позиции не подтверждена. <a class="link" href="'+esc(d.url)+'" target="_blank" rel="noopener noreferrer">Исходный пост ↗</a></p>':'')+
+    (existing?photoAssignment(d):'')+
     (existing?'<form id="notes"><label>Заметка<textarea class="text" maxlength="1200" rows="2">'+esc(existing.note)+'</textarea></label><button class="link">Сохранить заметку</button></form>':'')+
-    '</div></div><section>'+badge(d)+'<h2 id="title">'+esc(d.name)+'</h2><div class="sub">'+esc(facts(d))+'</div>'+
+    '</div></div><section>'+badge(d)+'<h2 id="title">'+esc(d.name)+'</h2><div class="sub">'+esc(facts(d))+'</div>'+optionPicker+
     '<p class="meta">'+esc(d.availability?.reason)+'</p><p class="meta">'+esc([d.jan?'JAN '+d.jan:'',d.matched_by,conditions[d.condition],d.defects,d.days!=null?d.days+' дн. до Москвы':''].filter(Boolean).join(' · '))+'</p>'+
     (g.offers.length>1?'<h3>Предложения и источники · '+g.offers.length+'</h3>'+g.offers.map((v,i)=>'<button data-lot="'+i+'" class="seller pair '+(v===d?'active':'')+'"><span>'+esc(v.vendor||v.maker)+' · '+availability[availabilityKey(v)]+'</span><b>'+cost(v)+'</b></button>').join(''):'')+
     (d.price?'<div class="estimate"><strong>'+esc(d.vendor)+'</strong><p class="price">'+cost(d)+' <small>'+detailCost(d)+'</small></p>'+
@@ -156,9 +163,21 @@ function showEdition(g,d=g.offers[0],selected=''){
     part('Комиссия',money(d.fee))+part('Доставка',money(d.shipping))+(d.deposit!=null?part('В том числе аванс',money(d.deposit)):'')+'</div>':'<h3>'+esc(d.vendor||'Справочная карточка')+'</h3>')+
     tariffBreakdown(d)+(existing?parcelEditor(d)+listingEditor(d,existing):'')+quoteInfo(d,existing)+proof(d.evidence)+'<p class="meta">'+(d.checked?'Проверка · '+stamp(d.checked):'Снимок поиска')+' · '+esc(productionLabels[d.production||'unknown'])+'</p>'+
     (!demo?'<a class="btn primary full" href="'+esc(d.url)+'" target="_blank" rel="noopener noreferrer">'+(d.status==='archive'?'Открыть источник':'Перейти к продавцу')+' ↗</a>':'')+
+    (existing&&variants.length>1?button(existing.favorite?'Убрать выбранную комплектацию из избранного':'В избранное выбранную комплектацию','favoriteOption','btn full'):'')+
     coverageDetails(existing)+(page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
   photoAlbum($('.photo-column'),d,g,'detail',selected)
-  qa('[data-lot]',b=>b.onclick=()=>showEdition(g,g.offers[b.dataset.lot]))
+  qa('[data-lot]',b=>b.onclick=()=>showEdition(g,g.offers[b.dataset.lot],'',variants))
+  qa('input[name="configuration"]',input=>input.onchange=()=>{
+    const index=Number(input.value),next=variants[index]
+    showEdition(next,next.offers[0],'',variants)
+    document.querySelector('input[name="configuration"][value="'+index+'"]').focus()
+  })
+  if($('#favoriteOption'))$('#favoriteOption').onclick=()=>action('edition',{key:g.key})
+  if($('#assignPhotos'))$('#assignPhotos').onsubmit=e=>{
+    e.preventDefault()
+    const positions=[...e.currentTarget.querySelectorAll('input:checked')].map(input=>Number(input.value))
+    action('listing/photos',{lot:d.lot,version:d.album_version,positions})
+  }
   if($('#compare'))$('#compare').onclick=()=>action('compare',{key:g.key})
   if($('#verify'))$('#verify').onclick=()=>action('verify',{lot:d.lot,version:d.version,verified:d.price_confidence!=='confirmed'})
   if($('#save'))$('#save').onclick=()=>action('save',{id:search,key:g.key})
@@ -169,6 +188,15 @@ function showEdition(g,d=g.offers[0],selected=''){
     action('listing/move',{lot:d.lot,target})
   }
   if($('#notes'))$('#notes').onsubmit=e=>{e.preventDefault();action('edition',{key:g.key,note:$('#notes textarea').value})}
+}
+function photoAssignment(d){
+  if(!d.album_version)return ''
+  const all=d.shared_photos||d.photos||[]
+  const confirmed=new Set(d.photo_scope==='assigned'?d.photos:[])
+  return '<details class="listingDetails"><summary>Уточнить принадлежность фото · '+all.length+'</summary>'+
+    '<form id="assignPhotos" class="stack"><p>Общий альбом источника. Выберите только снимки, которые относятся к выбранной позиции. Снимите все отметки, чтобы отменить привязку.</p>'+
+    '<div class="photo-assignment">'+all.map((url,i)=>'<label><img loading="lazy" alt="" src="'+esc(url)+'"><span><input type="checkbox" value="'+(i+1)+'" '+(confirmed.has(url)?'checked':'')+'> Фото '+(i+1)+'</span></label>').join('')+'</div>'+
+    '<button class="btn">Сохранить привязку</button></form></details>'
 }
 function listingEditor(d,g){
   const choices=state.library.filter(v=>v.key!==g.key&&v.matches.some(id=>g.matches.includes(id)))
@@ -228,10 +256,15 @@ function gallery(){
     const compare=(a,b)=>(a.status==='archive')-(b.status==='archive')||byPrice(a,b)||stock(a)-stock(b)
     const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]
     const byOrder=(a,b)=>order==='price'?byPrice(a.offers[0],b.offers[0]):score(a)-score(b)
-    const hasPhoto=g=>g.offers.some(d=>d.photos?.length||d.image||d.cover!=null||d.art!=null)
-    const matches=sources.map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===availabilityKey(d))&&
+    const hasPhoto=g=>g.offers.some(d=>d.photo_scope!=='shared'&&(d.photos?.length||d.image||d.cover!=null||d.art!=null))
+    const editions=sources.map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===availabilityKey(d))&&
       [d.name,d.character,d.maker,d.franchise,d.vendor,d.jan,...d.tags].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())).sort(compare)}))
       .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
+    const matches=modelOptions(editions).map(g=>{
+      if(!g.options)return g
+      const best=[...g.options].sort((a,b)=>compare(a.offers[0],b.offers[0]))[0]
+      return {...best,options:g.options}
+    }).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||compare(a.offers[0],b.offers[0]))
     $('.grid').innerHTML=''
     $('#count').textContent=matches.length
     $('#end').innerHTML=matches.length?'':'<div class="inset">'+(phrase||statusFilter?button('Сбросить фильтры','reset','link'):once&&!q?'Запустите первый разовый поиск.':pending.length?'Идёт проверка источников…':library&&!interest?'Добавьте интерес или откройте <a class="link" href="#search">поиск</a>.':'Подходящих карточек пока нет.')+'</div>'
@@ -244,6 +277,7 @@ function gallery(){
         const node=document.createElement('article')
         node.className='card'
         node.innerHTML='<button class="item">'+art(d,g)+badge(d)+'<span class="name">'+esc(d.name)+'</span><small>'+esc(facts(d))+'</small>'+
+          (g.options?'<small class="configuration-count">Комплектаций · '+g.options.length+'</small>':'')+
           (d.status==='archive'&&!d.price?'':'<span class="price">'+cost(d)+'<small>'+detailCost(d)+'</small></span>')+
           '<small>'+esc([d.vendor,g.offers.length>1?'Источников · '+g.offers.length:'',d.condition==='used'?'Б/у':d.condition==='open'?'Распакована':'',d.defects?'См. состояние':''].filter(Boolean).join(' · '))+'</small></button>'+
           (once?'':'<button class="heart" aria-pressed="'+g.favorite+'" aria-label="Избранное · '+esc([d.name,d.maker,d.scale].filter(Boolean).join(' · '))+'">'+icon('heart')+'</button>')

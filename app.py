@@ -82,12 +82,26 @@ class MoveListing(BaseModel):
     target:str=''
 
 
+class PhotoAssignment(BaseModel):
+    lot:str
+    version:str
+    positions:list[int]=Field(max_length=100)
+
+
 class VKImport(BaseModel):
     source:str=Field(max_length=250)
     records:list[dict]=Field(min_length=1,max_length=200)
     watch:bool=False
     baseline:bool=False
     automatic_run:str=Field(default='',max_length=64,pattern=r'^[a-zA-Z0-9-]*$')
+
+
+class VKHistoryBatch(BaseModel):
+    source:str=Field(max_length=250)
+    run:str=Field(max_length=64)
+    records:list[dict]=Field(max_length=200)
+    state:Literal['scanning','boundary','stalled']
+    missing:int=Field(0,ge=0,le=100000)
 
 
 class VKMonitorSource(BaseModel):
@@ -193,7 +207,41 @@ def create_app(folder=DATA,background=True):
     def extension_sources(request:Request):
         with s.db(paths[False]) as c:
             authorize_extension(request,c)
-            return {'sources':vk_wall_sources(c),'monitorAllowed':vk_monitor_allowed(c)}
+            return {'sources':vk_wall_sources(c),'monitorAllowed':vk_monitor_allowed(c),
+                    'history':vk_dataset.history_status(c,vk_wall_sources(c)),
+                    'historyPaused':vk_dataset.history_paused(c),
+                    'historyReady':[source for source in vk_wall_sources(c) if s.meta(c,'vk:browser-cursor:'+source)]}
+
+    @app.post('/api/vk/history/start')
+    def start_vk_history(demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        with s.db(paths[False]) as c:
+            try:
+                return vk_dataset.history_start(c,vk_wall_sources(c),uuid4().hex)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
+
+    @app.post('/api/vk/history/stop')
+    def stop_vk_history(demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        with s.db(paths[False]) as c:
+            plan=s.meta(c,vk_dataset.HISTORY,{})
+            plan['active']=False
+            s.remember(c,vk_dataset.HISTORY,plan)
+            return plan
+
+    @app.post('/api/vk/extension/history')
+    def extension_history(request:Request,data:VKHistoryBatch):
+        with s.db(paths[False]) as c:
+            authorize_extension(request,c)
+            if not vk_monitor_allowed(c) or data.source not in vk_wall_sources(c):
+                raise HTTPException(409,'Автоматический сбор приостановлен или источник отключён.')
+            try:
+                return vk_dataset.history_batch(c,data.source,data.run,data.records,data.state,data.missing)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
 
     @app.post('/api/vk/extension/report')
     def extension_report(request:Request,data:VKMonitorReport):
@@ -307,6 +355,7 @@ def create_app(folder=DATA,background=True):
             comparisons.describe(c,library)
             searches=public('searches')
             for search in searches:
+                s.annotate_source_photos(search.get('results',[]))
                 for item in search.get('results',[]):
                     edition_checks.annotate(item)
                     item['costs']=__import__('tariffs').describe(item,shops)
@@ -323,6 +372,10 @@ def create_app(folder=DATA,background=True):
                       vk=not demo and vk_bridge.enabled(),vkChecks=s.meta(c,'vk:checks',[]) if not demo else [],
                       vkBrowser=not demo and bool(s.meta(c,'vk:extension-key')),
                       vkBrowserMonitor=s.meta(c,'vk:browser-monitor',{}) if not demo else {},
+                      vkHistory=vk_dataset.history_status(c,vk_wall_sources(c)) if not demo else {},
+                      vkHistoryReady=[source for source in vk_wall_sources(c) if s.meta(c,'vk:browser-cursor:'+source)] if not demo else [],
+                      vkHistoryPlan=vk_dataset.history_plan(c,vk_wall_sources(c)) if not demo else {},
+                      vkHistoryPaused=not demo and vk_dataset.history_paused(c),
                       vkBrowserChecks=[dict(source=r[0].removeprefix('vk:browser-state:'),**json.loads(r[1])) for r in
                           c.execute("SELECT key,value FROM metadata WHERE key GLOB 'vk:browser-state:*'")] if not demo else [],
                       exchange=fx if not demo else {},
@@ -355,6 +408,15 @@ def create_app(folder=DATA,background=True):
             new=stores.reprice_item(dict(item,**fields,parcel_evidence=data.evidence,parcel_locked=True),s.rows(c,'shops'))
             s.store_item(c,new)
             s.refresh_listing_links(c,new)
+        return {'ok':True}
+
+    @app.post('/api/listing/photos')
+    def listing_photos(data:PhotoAssignment,demo:bool=False):
+        with s.db(paths[demo]) as c:
+            try:
+                s.assign_photos(c,data.lot,data.version,data.positions)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
         return {'ok':True}
 
     @app.post('/api/listing/move')

@@ -130,10 +130,12 @@
       (node.contains(control)||control.previousElementSibling===node||control.parentElement===node.parentElement||
         control.matches('.wall_post_more,[class*="PostTextMore"],[class*="showMore"]')))
   }
-  function expand(source){
+  const nearViewport=root=>{const r=root.getBoundingClientRect();return r.bottom>=-innerHeight&&r.top<=innerHeight*2}
+  function expand(source,history=false){
     if(!wallMatches(source)||closedWall()||location.search||location.hash)return 0
     let count=0
     for(const {root,id} of candidateCards().cards){
+      if(history&&!nearViewport(root))continue
       if(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]'))continue
       const node=textNode(root,id)
       if(!node)continue
@@ -253,14 +255,15 @@
       .slice(0,3).map(label).join(', '):hints
     return 'Контейнеры '+roots.length+'; ID '+stats.ids+'; без текста '+stats.noText+'; свёрнуто '+stats.collapsed+'; фото '+stats.lazy+'; '+shape
   }
-  function collect(source){
+  function collect(source,history=false){
     if(!wallMatches(source))return {error:'Откройте выбранное сообщество VK.'}
     if(closedWall())return {error:'Закрытое сообщество пропущено.'}
     const slug=new URL(source).pathname.replace(/\/$/,'').toLowerCase()
     const {roots,cards}=candidateCards()
     const records=[],stats={ids:cards.length,noText:0,collapsed:0,lazy:0,other:0}
     const dateHints=new Set()
-    for(const {root,id} of cards){
+    const selected=history?cards.filter(v=>nearViewport(v.root)):cards
+    for(const {root,id} of selected){
       if(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]')){stats.other++;continue}
       const node=textNode(root,id)
       if(!node){stats.noText++;continue}
@@ -298,7 +301,7 @@
     if(owners.size>1)return {error:'На странице найдены разные стены. Откройте основную стену магазина.'}
     const skipped=stats.noText+stats.collapsed+stats.lazy+stats.other
     return {records,skipped,source,visible:cards.length,
-      candidateIds:cards.map(({id})=>'https://vk.ru/wall'+id.owner+'_'+id.id),
+      candidateIds:selected.map(({id})=>'https://vk.ru/wall'+id.owner+'_'+id.id),
       dateHints:[...dateHints].slice(0,3),
       diagnostic:skipped||!records.length?diagnostics(roots,cards,stats):''}
   }

@@ -4,6 +4,7 @@
 function albumFrames(d,g){
   const seen=new Set(), frames=[]
   for(const item of [d,...(g?.photoOffers||g?.offers||[])]){
+    if(item.photo_scope==='shared')continue
     const urls=item.photos?.length?item.photos:item.cover!=null?['/cover/'+item.cover]:item.image?[item.image]:[]
     for(const url of urls){
       if(seen.has(url))continue
@@ -22,7 +23,7 @@ function art(d,g){
   }else if(demo && d.art!=null){
     const i=d.art,j=Math.floor(i/3)
     content='<span class="paint" style="--x:'+['0.15%','50%','99.85%'][i%3]+';--height:'+['323%','314%','274%'][j]+';--y:'+['0.23%','45.85%','99.8%'][j]+'"></span>'
-  }else content='<span class="imprint">Нет фото</span>'
+  }else content='<span class="imprint">'+(d.photo_scope==='shared'?'Фото не привязаны к комплектации':'Нет фото')+'</span>'
   return '<span class="art">'+content+'</span>'
 }
 function photoButton(label,svg,cls){
@@ -157,4 +158,42 @@ function openViewer(d,g,current,onChange){
   viewer.showModal()
   photoAlbum(viewer,d,g,'zoom',current,onChange)
   close.focus()
+}
+
+// Group only sibling editions with matching model and character evidence in a
+// single seller publication. Edition keys and seller comparisons stay intact.
+function modelOptions(groups){
+  const siblings=new Map()
+  const norm=value=>String(value||'').normalize('NFKC').toLowerCase().trim().replace(/\s+/g,' ')
+  for(const g of groups){
+    for(const d of g.offers){
+      if(!d.url||!d.maker||!d.character)continue
+      const family=d.model_family||d.name
+      if(!family)continue
+      const key=JSON.stringify([d.model_family?'explicit':'legacy',d.url,norm(d.maker),norm(d.character),norm(d.franchise),norm(family)])
+      if(!siblings.has(key))siblings.set(key,new Set())
+      siblings.get(key).add(g)
+    }
+  }
+  const peers=new Map(groups.map(g=>[g,new Set([g])]))
+  for(const bucket of siblings.values()){
+    if(bucket.size<2)continue
+    const options=[...bucket]
+    // Distinct option characteristics or explicit family metadata are required.
+    const explicit=options.every(g=>g.offers.some(d=>d.model_family))
+    const legacy=options.every(g=>!g.offers[0].variant&&g.offers[0].scale)&&
+      new Set(options.map(g=>g.offers[0].scale)).size===options.length
+    if(!explicit&&!legacy)continue
+    const union=new Set(options.flatMap(g=>[...peers.get(g)]))
+    for(const g of union)peers.set(g,union)
+  }
+  const positions=new Map(groups.map((g,i)=>[g,i]))
+  const seen=new Set(),result=[]
+  for(const g of groups){
+    if(seen.has(g))continue
+    const options=[...peers.get(g)].sort((a,b)=>positions.get(a)-positions.get(b))
+    for(const v of options)seen.add(v)
+    result.push(options.length>1?{...g,options}:g)
+  }
+  return result
 }

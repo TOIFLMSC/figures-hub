@@ -18,3 +18,9 @@
 [Good Smile](https://www.goodsmile.com/en/product/11628/Nendoroid%2BDoll%2BMarin%2BKitagawa) показывает ракурсы одного товара с переключением на месте. Для обложки берём первый кадр по порядку источника, как в [Shopify](https://help.shopify.com/en/manual/products/product-media/add-media). Сетка загружает только текущие ракурсы. В карточке доступны миниатюры и источник каждого кадра.
 
 С учётом [WAI APG](https://www.w3.org/WAI/ARIA/apg/patterns/carousel/) кнопки подписаны, смена фото не перемещает фокус. По примеру [PhotoSwipe](https://photoswipe.com/options/) разделяем горизонтальное листание и прокрутку страницы. Ручной переход не запускает автопрокрутку. Кнопки в карточке вынесены за пределы фото, чтобы не перекрывать подставку и детали. Одиночный снимок открывается без счётчика.
+
+### Комплектации в библиотеке (2026-12-22)
+- Одна карточка для подтверждённого семейства одной скульптуры и персонажа. По фильтру и цене выбирается конкретное издание. Разные персонажи и набор остаются самостоятельными.
+- В подробностях радио-переключатель комплектаций с ценой и масштабом, обновляются фотографии, продавцы и стоимость. Избранное и история относятся к выбранному изданию.
+- Общий альбом публикации с несколькими изданиями требует подтверждения принадлежности снимков. Карточка показывает статус и прямую ссылку на исходную публикацию.
+- Источники исследования: [Baymard](https://baymard.com/research-articles/combine-variations-one-list-item), [Shopify variants](https://shopify.dev/docs/storefronts/themes/product-merchandising/variants), [Shopify Dawn](https://github.com/Shopify/dawn/blob/main/snippets/product-variant-picker.liquid), [WAI-ARIA radio pattern](https://www.w3.org/WAI/ARIA/apg/patterns/radio/).
