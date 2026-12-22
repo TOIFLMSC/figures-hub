@@ -130,12 +130,45 @@
       (node.contains(control)||control.previousElementSibling===node||control.parentElement===node.parentElement||
         control.matches('.wall_post_more,[class*="PostTextMore"],[class*="showMore"]')))
   }
-  const nearViewport=root=>{const r=root.getBoundingClientRect();return r.bottom>=-innerHeight&&r.top<=innerHeight*2}
+  // VK may render the wall inside a scrollable SPA container. Choose an
+  // ancestor shared by verified wall cards rather than an arbitrary scroller.
+  function wallScroller(cards){
+    const counts=new Map()
+    for(const {root} of cards){
+      for(let node=root.parentElement;node&&node!==document.documentElement;node=node.parentElement){
+        if(node===document.scrollingElement||!node.clientHeight||node.scrollHeight<=node.clientHeight+1)continue
+        if(/^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY))
+          counts.set(node,(counts.get(node)||0)+1)
+      }
+    }
+    return [...counts].sort((a,b)=>b[1]-a[1])[0]?.[0]||document.scrollingElement
+  }
+  function historyMetrics(cards){
+    const target=wallScroller(cards)
+    return {position:Math.round(target.scrollTop),extent:Math.round(target.scrollHeight),
+      viewport:Math.round(target.clientHeight),target:target===document.scrollingElement?'document':'element',
+      rendered:cards.length}
+  }
+  function historyStep(source){
+    if(!wallMatches(source)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
+    const {cards}=candidateCards()
+    const target=wallScroller(cards)
+    target.scrollBy({top:Math.max(120,target.clientHeight*.8),behavior:'instant'})
+    return historyMetrics(cards)
+  }
+  function nearViewport(root,target){
+    const r=root.getBoundingClientRect()
+    if(!target||target===document.scrollingElement)return r.bottom>=-innerHeight&&r.top<=innerHeight*2
+    const viewport=target.getBoundingClientRect(),height=target.clientHeight
+    return r.bottom>=viewport.top-height&&r.top<=viewport.bottom+height
+  }
   function expand(source,history=false){
     if(!wallMatches(source)||closedWall()||location.search||location.hash)return 0
     let count=0
-    for(const {root,id} of candidateCards().cards){
-      if(history&&!nearViewport(root))continue
+    const {cards}=candidateCards()
+    const target=history?wallScroller(cards):null
+    for(const {root,id} of cards){
+      if(history&&!nearViewport(root,target))continue
       if(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]'))continue
       const node=textNode(root,id)
       if(!node)continue
@@ -262,7 +295,8 @@
     const {roots,cards}=candidateCards()
     const records=[],stats={ids:cards.length,noText:0,collapsed:0,lazy:0,other:0}
     const dateHints=new Set()
-    const selected=history?cards.filter(v=>nearViewport(v.root)):cards
+    const target=history?wallScroller(cards):null
+    const selected=history?cards.filter(v=>nearViewport(v.root,target)):cards
     for(const {root,id} of selected){
       if(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]')){stats.other++;continue}
       const node=textNode(root,id)
@@ -301,6 +335,7 @@
     if(owners.size>1)return {error:'На странице найдены разные стены. Откройте основную стену магазина.'}
     const skipped=stats.noText+stats.collapsed+stats.lazy+stats.other
     return {records,skipped,source,visible:cards.length,
+      ...(history?{scroll:historyMetrics(cards)}:{}),
       candidateIds:selected.map(({id})=>'https://vk.ru/wall'+id.owner+'_'+id.id),
       dateHints:[...dateHints].slice(0,3),
       diagnostic:skipped||!records.length?diagnostics(roots,cards,stats):''}
@@ -308,4 +343,5 @@
   globalThis.figuresHubCollect=collect
   globalThis.figuresHubExpand=expand
   globalThis.figuresHubAdvance=advance
+  globalThis.figuresHubHistoryStep=historyStep
 })()

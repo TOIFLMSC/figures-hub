@@ -96,12 +96,22 @@ class VKImport(BaseModel):
     automatic_run:str=Field(default='',max_length=64,pattern=r'^[a-zA-Z0-9-]*$')
 
 
+class VKHistoryScroll(BaseModel):
+    position:int=Field(ge=0,le=10**9)
+    extent:int=Field(ge=0,le=10**9)
+    viewport:int=Field(ge=0,le=10**6)
+    target:Literal['document','element']
+    rendered:int=Field(ge=0,le=100000)
+
+
 class VKHistoryBatch(BaseModel):
     source:str=Field(max_length=250)
     run:str=Field(max_length=64)
     records:list[dict]=Field(max_length=200)
     state:Literal['scanning','boundary','stalled']
     missing:int=Field(0,ge=0,le=100000)
+    scroll:VKHistoryScroll|None=None
+    stagnant:int=Field(0,ge=0,le=1000)
 
 
 class VKMonitorSource(BaseModel):
@@ -222,6 +232,16 @@ def create_app(folder=DATA,background=True):
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
 
+    @app.post('/api/vk/history/retry')
+    def retry_vk_history(demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        with s.db(paths[False]) as c:
+            try:
+                return vk_dataset.history_retry(c,vk_wall_sources(c))
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
+
     @app.post('/api/vk/history/stop')
     def stop_vk_history(demo:bool=False):
         if demo:
@@ -239,7 +259,8 @@ def create_app(folder=DATA,background=True):
             if not vk_monitor_allowed(c) or data.source not in vk_wall_sources(c):
                 raise HTTPException(409,'Автоматический сбор приостановлен или источник отключён.')
             try:
-                return vk_dataset.history_batch(c,data.source,data.run,data.records,data.state,data.missing)
+                return vk_dataset.history_batch(c,data.source,data.run,data.records,data.state,data.missing,
+                    scroll=data.scroll.model_dump() if data.scroll else None,stagnant=data.stagnant)
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
 

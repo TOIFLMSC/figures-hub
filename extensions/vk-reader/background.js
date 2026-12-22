@@ -86,8 +86,7 @@ const history=createHistoryMonitor({
     const {source,token,monitorAllowed}=await sourceFor(tab)
     if(source!==job.source||!monitorAllowed)throw Error('Исторический сбор приостановлен.')
     const records=new Map(), candidates=new Set()
-    let stagnant=job.stagnant||0,position=job.position??-1, boundary=0
-    let state='scanning'
+    let progress=job,scroll={}
     for(let step=0;step<8;step++){
       if(!await guard())throw Error('Исторический сбор отменён.')
       await chrome.scripting.executeScript({target:{tabId:tab.id},files:['capture.js']})
@@ -95,28 +94,22 @@ const history=createHistoryMonitor({
         func:value=>globalThis.figuresHubExpand(value,true),args:[source]})
       await new Promise(resolve=>setTimeout(resolve,1600))
       if(!await guard())throw Error('Исторический сбор отменён.')
-      const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:value=>({
-        ...globalThis.figuresHubCollect(value,true),position:Math.round(scrollY)
-      }),args:[source]})
+      const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:value=>globalThis.figuresHubCollect(value,true),args:[source]})
       if(result.error)throw Error(result.error)
       for(const url of result.candidateIds||[])candidates.add(url)
       for(const post of result.records||[])records.set(post.url,post)
-      const dated=(result.records||[]).filter(v=>v.date)
-      // A single old pinned record is not a reliable chronological boundary.
-      const newPosition=result.position!==position
-      if(newPosition&&entry.cutoff&&dated.length>=2&&dated.every(v=>new Date(v.date).toLocaleDateString('sv-SE',{timeZone:'Europe/Moscow'})<entry.cutoff))boundary++
-      else if(newPosition)boundary=0
-      if(boundary>=2){state='boundary';break}
-      stagnant=newPosition?0:stagnant+1
-      position=result.position
-      if(stagnant>=8){state='stalled';break}
-      await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>window.scrollBy({top:Math.max(600,innerHeight*.85),behavior:'instant'})})
+      scroll=result.scroll||{}
+      progress=historyProgress(progress,result,entry.cutoff)
+      if(progress.state!=='scanning')break
+      const [{result:stepResult}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
+        func:value=>globalThis.figuresHubHistoryStep(value),args:[source]})
+      if(stepResult?.error)throw Error(stepResult.error)
       if(records.size>=140)break
     }
     if(!await guard())throw Error('Исторический сбор отменён.')
     const missing=[...candidates].filter(url=>!records.has(url)).length
-    const result=await request('history',token,{source,run:job.run,records:[...records.values()].slice(0,200),state,missing})
-    return {state:result.progress.state,position,stagnant}
+    const result=await request('history',token,{source,run:job.run,records:[...records.values()].slice(0,200),state:progress.state,missing,scroll,stagnant:progress.stagnant})
+    return {...progress,state:result.progress.state}
   }
 })
 function wakeAuto(){

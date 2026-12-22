@@ -62,14 +62,27 @@ function mountConnections(){
       (c.vkHistoryPaused?'<p class="meta">Сбор приостановлен до разбора очереди. Свежие публикации имеют приоритет.</p>':'')+
       entries.map(([source,v])=>'<div class="pair"><span><b>'+esc(source.split('/').at(-1))+'</b><br>'+esc(v.interests)+' интересов · '+(v.cutoff?'с '+esc(v.cutoff):'вся история')+
         '<br>'+esc(v.state==='waiting'&&!c.vkHistoryReady?.includes(source)?'Ожидается первый автосбор':states[v.state]||'Ожидает запуска')+' · '+esc(v.posts||0)+' записей, '+esc(v.dated||0)+' с датой · '+esc(v.jobs||0)+' заданий'+
-        (v.oldest?'<br>Самая ранняя дата '+esc(v.oldest):'')+(v.missing?'<br>Непрочитанные карточки за пакет (макс.) '+esc(v.missing):'')+'</span></div>').join('')+
-      '<p class="meta">Для работы нужен открытый браузер с обновлённым расширением VK Reader 1.2.0. Пропуски и записи без даты учитываются отдельно. Лимиты Codex действуют и для исторических заданий.</p>'+
-      button(history.active?'Остановить сбор':'Начать сбор','historyRun','btn primary')+'<p id="historyStatus" role="status"></p>')
+        (v.oldest?'<br>Самая ранняя дата '+esc(v.oldest):'')+(v.scroll?'<br>Прокрутка '+esc(v.scroll.position)+' / '+esc(Math.max(0,v.scroll.extent-v.scroll.viewport))+' px · карточек на стене '+esc(v.scroll.rendered):'')+(v.missing?'<br>Непрочитанные карточки за пакет (макс.) '+esc(v.missing):'')+'</span></div>').join('')+
+      '<p class="meta">Для работы нужен открытый браузер с обновлённым расширением VK Reader 1.2.1. Пропуски и записи без даты учитываются отдельно. Лимиты Codex действуют и для исторических заданий.</p>'+
+      button(history.active?'Остановить сбор':'Начать сбор','historyRun','btn primary')+button('Обновить','historyRefresh','btn')+(entries.some(([,v])=>v.state==='stalled')?button('Повторить неполный сбор','historyRetry','btn'):'')+'<p id="historyStatus" role="status"></p>')
+    $('#historyRefresh').onclick=async()=>{
+      await reload()
+      $('#vkHistory').click()
+    }
+    if($('#historyRetry'))$('#historyRetry').onclick=async()=>{
+      $('#historyRetry').disabled=true
+      try{
+        await change('vk/history/retry',{})
+        $('#vkHistory').click()
+        tell('Неполные стены возвращены в очередь.')
+      }catch(error){$('#historyStatus').textContent=error.message}
+    }
     $('#historyRun').onclick=async()=>{
       $('#historyRun').disabled=true
       try{
-        await api('vk/history/'+(history.active?'stop':'start'),{})
-        $('#historyStatus').textContent=history.active?'Сбор остановлен.':'Исторический сбор поставлен в очередь браузера.'
+        await change('vk/history/'+(history.active?'stop':'start'),{})
+        $('#vkHistory').click()
+        tell(history.active?'Сбор остановлен.':'Исторический сбор поставлен в очередь браузера.')
       }catch(error){$('#historyStatus').textContent=error.message}
     }
   }

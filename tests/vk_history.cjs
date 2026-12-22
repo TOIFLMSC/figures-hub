@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict')
-const {createHistoryMonitor}=require('../extensions/vk-reader/history.js')
+const {createHistoryMonitor,historyProgress}=require('../extensions/vk-reader/history.js')
 ;(async()=>{
  const sources=['https://vk.ru/one','https://vk.ru/two'],tabs=new Map(),opened=[],closed=[],failed=[]
  const plan={active:true,run:'archive',sources:Object.fromEntries(sources.map(source=>[source,{state:'waiting'}]))}
@@ -38,5 +38,14 @@ const {createHistoryMonitor}=require('../extensions/vk-reader/history.js')
  }
  assert.deepEqual(failed,[sources[0]])
  assert(!closed.includes(tab.id))
+ const same={scroll:{position:100,extent:801,target:'element'},candidateIds:['a','b'],records:[
+   {url:'a',date:'2025-01-01T00:00:00Z'},{url:'b',date:'2025-01-02T00:00:00Z'}]}
+ let progress={}
+ for(let i=0;i<10;i++)progress=historyProgress(progress,{...same,scroll:{...same.scroll,extent:801+i%2}},'2026-01-01')
+ assert.equal(progress.state,'stalled')
+ assert.equal(progress.boundary,1)
+ progress=historyProgress({},same,'2026-01-01')
+ progress=historyProgress(progress,{...same,candidateIds:['c','d'],records:same.records.map((v,i)=>({...v,url:['c','d'][i]}))},'2026-01-01')
+ assert.equal(progress.state,'boundary')
  console.log('VK history: durable retries, separate sources, backpressure and ownership OK')
 })().catch(err=>{console.error(err);process.exitCode=1})

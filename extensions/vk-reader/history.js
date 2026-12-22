@@ -85,4 +85,23 @@ function createHistoryMonitor({chrome,listSources,collect,fail,clock=Date.now}){
   const removed=async id=>{taken.delete(id);const job=await load();if(job?.tabId===id)await save(null)}
   return {tick,resume,activated,removed}
 }
-if(typeof module!=='undefined')module.exports={createHistoryMonitor}
+// A layout resize alone is not traversal. A date boundary needs distinct
+// observed records, even when several pixels of the same cards are visible.
+function historyProgress(previous,result,cutoff){
+  const scroll=result.scroll||{}
+  const signature=JSON.stringify([scroll.position,scroll.target,[...(result.candidateIds||[])].sort()])
+  const progressed=signature!==previous.signature
+  const stagnant=progressed?0:(previous.stagnant||0)+1
+  const dated=(result.records||[]).filter(v=>v.date)
+  const old=Boolean(cutoff&&dated.length>=2&&dated.every(v=>
+    new Date(v.date).toLocaleDateString('sv-SE',{timeZone:'Europe/Moscow'})<cutoff))
+  const boundaryIds=old?new Set(previous.boundaryIds||[]):new Set()
+  let boundary=old?previous.boundary||0:0
+  if(progressed&&old&&dated.some(v=>!boundaryIds.has(v.url))){
+    boundary++
+    for(const v of dated)boundaryIds.add(v.url)
+  }
+  return {signature,stagnant,boundary,boundaryIds:[...boundaryIds],
+    state:boundary>=2?'boundary':stagnant>=8?'stalled':'scanning'}
+}
+if(typeof module!=='undefined')module.exports={createHistoryMonitor,historyProgress}

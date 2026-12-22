@@ -165,7 +165,23 @@ def history_start(c,sources,run):
     return result
 
 
-def history_batch(c,source,run,records,state,missing):
+def history_retry(c,sources):
+    plan=s.meta(c,HISTORY,{})
+    if not plan.get('active') and any(v['state'] in ('waiting','scanning') for v in plan.get('sources',{}).values()):
+        raise ValueError('Сбор остановлен. Запустите его заново.')
+    changed=False
+    for source,entry in plan.get('sources',{}).items():
+        if source in sources and entry['state']=='stalled':
+            entry.update(state='waiting',stagnant=0)
+            changed=True
+    if not changed:
+        return plan
+    plan['active']=any(v['state'] in ('waiting','scanning') for v in plan.get('sources',{}).values())
+    s.remember(c,HISTORY,plan)
+    return plan
+
+
+def history_batch(c,source,run,records,state,missing,*,scroll=None,stagnant=0):
     plan=s.meta(c,HISTORY,{})
     entry=plan.get('sources',{}).get(source)
     if not plan.get('active') or plan.get('run')!=run or not entry or entry['state'] in ('boundary','stalled'):
@@ -200,6 +216,8 @@ def history_batch(c,source,run,records,state,missing):
     entry.update(state=state,posts=len(seen),dated=entry['dated']+len(dates),
                  oldest=min([v for v in [entry['oldest'],*dates] if v],default=''),
                  jobs=entry['jobs']+result['jobs'],missing=max(entry['missing'],missing),checked=now())
+    if scroll is not None:
+        entry.update(scroll=scroll,stagnant=stagnant)
     if state=='boundary' and (not entry['cutoff'] or not entry['oldest'] or entry['oldest']>entry['cutoff']):
         entry['state']='stalled'
     plan['active']=any(v['state'] in ('waiting','scanning') for v in plan['sources'].values())
