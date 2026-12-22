@@ -82,3 +82,25 @@ class VariantsAndHistory(TestCase):
             done=vk_dataset.history_batch(c,source,'history-1',[],'boundary',0)
             self.assertFalse(done['active'])
             self.assertEqual(done['progress']['state'],'boundary')
+
+    def test_visible_resume_keeps_history_identity(self):
+        source=self.source
+        with s.db(self.path) as c:
+            baseline=datetime.fromisoformat(now())-timedelta(days=1)
+            s.remember(c,'vk:browser-cursor:'+source,dict(owner='-99',id=10,started=baseline.isoformat(),checked=baseline.isoformat()))
+            plan=vk_dataset.history_start(c,[source],'existing')
+            post=dict(url='https://vk.ru/wall-99_9',ownerId=-99,ownerScreenName='collectibles',
+                      text='Mira',origin='browser-visible',date=baseline.isoformat())
+            result=vk_dataset.history_batch(c,source,'existing',[post],'stalled',0)
+            visible=vk_dataset.history_visible(c,[source],'generation')
+            self.assertEqual(visible['run'],'existing')
+            self.assertEqual(visible['sources'][source]['posts'],1)
+            self.assertEqual(visible['mode'],'visible')
+            self.assertEqual(vk_dataset.history_batch(c,source,'existing',[post],'visibility',0)['jobs'],0)
+            self.assertTrue(s.meta(c,vk_dataset.HISTORY)['active'])
+            vk_dataset.history_window(c,'existing','generation','closed')
+            self.assertFalse(s.meta(c,vk_dataset.HISTORY)['active'])
+            restarted=vk_dataset.history_visible(c,[source],'second-generation')
+            self.assertEqual(restarted['run'],'existing')
+            self.assertEqual(restarted['sources'][source]['posts'],1)
+            self.assertEqual(restarted['generation'],'second-generation')

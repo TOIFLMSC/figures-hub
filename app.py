@@ -110,10 +110,16 @@ class VKHistoryBatch(BaseModel):
     source:str=Field(max_length=250)
     run:str=Field(max_length=64)
     records:list[dict]=Field(max_length=200)
-    state:Literal['scanning','boundary','stalled']
+    state:Literal['scanning','visibility','boundary','stalled']
     missing:int=Field(0,ge=0,le=100000)
     scroll:VKHistoryScroll|None=None
     stagnant:int=Field(0,ge=0,le=1000)
+
+
+class VKHistoryWindow(BaseModel):
+    run:str=Field(max_length=64)
+    generation:str=Field(max_length=64)
+    state:Literal['waiting','visible','hidden','closed','changed','error','completed']
 
 
 class VKMonitorSource(BaseModel):
@@ -236,13 +242,32 @@ def create_app(folder=DATA,background=True):
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
 
+    @app.post('/api/vk/history/visible')
+    def start_visible_vk_history(demo:bool=False):
+        if demo:
+            raise HTTPException(403,'Учебная база')
+        with s.db(paths[False]) as c:
+            try:
+                return vk_dataset.history_visible(c,vk_wall_sources(c),uuid4().hex)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
+
+    @app.post('/api/vk/extension/history-window')
+    def extension_history_window(request:Request,data:VKHistoryWindow):
+        with s.db(paths[False]) as c:
+            authorize_extension(request,c)
+            try:
+                return vk_dataset.history_window(c,data.run,data.generation,data.state)
+            except ValueError as exc:
+                raise HTTPException(422,str(exc)) from None
+
     @app.post('/api/vk/history/retry')
     def retry_vk_history(demo:bool=False):
         if demo:
             raise HTTPException(403,'Учебная база')
         with s.db(paths[False]) as c:
             try:
-                return vk_dataset.history_retry(c,vk_wall_sources(c))
+                return vk_dataset.history_retry(c,vk_wall_sources(c),uuid4().hex)
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
 
@@ -253,6 +278,7 @@ def create_app(folder=DATA,background=True):
         with s.db(paths[False]) as c:
             plan=s.meta(c,vk_dataset.HISTORY,{})
             plan['active']=False
+            if plan.get('mode')=='visible':plan['window']=dict(state='stopped',checked=now())
             s.remember(c,vk_dataset.HISTORY,plan)
             return plan
 

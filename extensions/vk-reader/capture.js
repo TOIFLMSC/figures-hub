@@ -150,10 +150,17 @@
       viewport:Math.round(target.clientHeight),target:target===document.scrollingElement?'document':'element',
       rendered:cards.length,page:/^\/wall-[1-9]\d*\/?$/.test(location.pathname)?'wall':'profile',visibility:document.visibilityState==='visible'?'visible':'hidden'}
   }
-  function historyStep(source,owner=''){
+  function historyStatus(source,owner=''){
+    if(!wallMatches(source,owner)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
+    const cards=candidateCards().cards.filter(v=>!owner||String(v.id.owner)===owner)
+    return historyMetrics(cards)
+  }
+  const usable=scroll=>scroll.visibility==='visible'&&scroll.viewport>=120
+  function historyStep(source,owner='',visibleOnly=false){
     if(!wallMatches(source,owner)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
     const cards=candidateCards().cards.filter(v=>!owner||String(v.id.owner)===owner)
     const target=wallScroller(cards)
+    if(visibleOnly&&!usable(historyMetrics(cards)))return {...historyMetrics(cards),paused:true}
     target.scrollBy({top:Math.max(120,target.clientHeight*.8),behavior:'instant'})
     return historyMetrics(cards)
   }
@@ -163,11 +170,12 @@
     const viewport=target.getBoundingClientRect(),height=target.clientHeight
     return r.bottom>=viewport.top-height&&r.top<=viewport.bottom+height
   }
-  function expand(source,history=false,owner=''){
+  function expand(source,history=false,owner='',visibleOnly=false){
     if(!wallMatches(source,history?owner:'')||closedWall()||location.search||location.hash)return 0
     let count=0
     const cards=candidateCards().cards.filter(v=>!history||!owner||String(v.id.owner)===owner)
     const target=history?wallScroller(cards):null
+    if(visibleOnly&&!usable(historyMetrics(cards)))return 0
     for(const {root,id} of cards){
       if(history&&!nearViewport(root,target))continue
       if(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]'))continue
@@ -289,7 +297,7 @@
       .slice(0,3).map(label).join(', '):hints
     return 'Контейнеры '+roots.length+'; ID '+stats.ids+'; без текста '+stats.noText+'; свёрнуто '+stats.collapsed+'; фото '+stats.lazy+'; '+shape
   }
-  function collect(source,history=false,owner=''){
+  function collect(source,history=false,owner='',visibleOnly=false){
     if(!wallMatches(source,history?owner:''))return {error:'Откройте выбранное сообщество VK.'}
     if(closedWall())return {error:'Закрытое сообщество пропущено.'}
     const slug=new URL(source).pathname.replace(/\/$/,'').toLowerCase()
@@ -297,6 +305,7 @@
     if(!history&&new Set(foundCards.filter(v=>!v.root.querySelector('[data-testid="ad-label"]')).map(v=>v.id.owner)).size>1)
       return {error:'На странице обнаружены записи разных стен.'}
     const cards=foundCards.filter(v=>!history||!owner||String(v.id.owner)===owner)
+    if(visibleOnly&&!usable(historyMetrics(cards)))return {records:[],candidateIds:[],scroll:historyMetrics(cards),paused:true}
     const records=[],stats={ids:cards.length,noText:0,collapsed:0,lazy:0,other:0}
     const dateHints=new Set()
     const target=history?wallScroller(cards):null
@@ -348,4 +357,5 @@
   globalThis.figuresHubExpand=expand
   globalThis.figuresHubAdvance=advance
   globalThis.figuresHubHistoryStep=historyStep
+  globalThis.figuresHubHistoryStatus=historyStatus
 })()

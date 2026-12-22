@@ -29,7 +29,7 @@ function createHistoryMonitor({chrome,listSources,collect,fail,clock=Date.now}){
     const remote=await listSources(),plan=remote.history
     let job=await load()
     const failures=(await chrome.storage.session.get(FAILURES))[FAILURES]||{}
-    const entries=plan?.active&&remote.monitorAllowed?Object.entries(plan.sources).filter(([source,v])=>
+    const entries=plan?.active&&plan.mode!=='visible'&&remote.monitorAllowed?Object.entries(plan.sources).filter(([source,v])=>
       remote.sources.includes(source)&&remote.historyReady?.includes(source)&&/^-[1-9]\d*$/.test(String(remote.historyOwners?.[source]||''))&&['waiting','scanning'].includes(v.state)):[]
     if(job&&(job.run!==plan?.run||job.owner!==String(remote.historyOwners?.[job.source]||'')||!entries.some(([source])=>source===job.source))){
       await close(job);job=null

@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 import storage as s
 import discovery
 import watchpilot
-from domain import now, since, MOSCOW
+from domain import now, since, MOSCOW, digest
 
 
 def normalize(row,source):
@@ -133,6 +133,7 @@ def enqueue(c,source,records,watch=False,baseline=False,*,history=False):
 
 
 HISTORY='vk:history-plan'
+HISTORY_RUNNING=('waiting','scanning','visibility')
 
 
 def history_paused(c):
@@ -150,7 +151,7 @@ def history_plan(c, sources):
                    and (not q.get('shop_ids') or shop['id'] in q['shop_ids'])]
         if interests:
             months=None if any(q['months'] is None for q in interests) else max(q['months'] for q in interests)
-            plan[source]=dict(cutoff=since(months),interests=len(interests),state='waiting',posts=0,
+            plan[source]=dict(cutoff=since(months),interests=len(interests),interest_signature=digest(sorted((q['id'],q.get('revision',''),q['months']) for q in interests)),state='waiting',posts=0,
                               dated=0,oldest='',jobs=0,missing=0)
     return plan
 
@@ -161,11 +162,11 @@ def history_status(c,sources):
         return plan
     changed=False
     for source,entry in plan.get('sources',{}).items():
-        if source not in sources and entry['state'] in ('waiting','scanning'):
+        if source not in sources and entry['state'] in HISTORY_RUNNING:
             entry['state']='removed'
             changed=True
     if changed:
-        plan['active']=any(v['state'] in ('waiting','scanning') for v in plan['sources'].values())
+        plan['active']=any(v['state'] in HISTORY_RUNNING for v in plan['sources'].values())
         s.remember(c,HISTORY,plan)
     return plan
 
@@ -182,10 +183,52 @@ def history_start(c,sources,run):
     return result
 
 
-def history_retry(c,sources):
+def history_visible(c,sources,generation):
+    current=s.meta(c,HISTORY,{})
+    if current.get('active') and current.get('mode')=='visible':
+        return current
+    entries=history_plan(c,sources)
+    if not entries:
+        raise ValueError('Нет активных интересов с историей.')
+    previous=current.get('sources',{})
+    compatible=bool(current.get('run') and set(previous)==set(entries) and
+                    any(v['state']!='boundary' for v in previous.values()) and
+                    all((previous[source].get('interest_signature')==v['interest_signature']
+                         if previous[source].get('interest_signature') else
+                         previous[source].get('cutoff')==v['cutoff'] and previous[source].get('interests')==v['interests'])
+                        for source,v in entries.items()))
+    if compatible:
+        plan=current
+        for source,entry in plan['sources'].items():
+            entry['interest_signature']=entries[source]['interest_signature']
+            if entry['state']!='boundary':
+                entry.update(state='waiting',stagnant=0)
+    else:
+        plan=dict(run=generation,started=now(),sources=entries)
+    plan.update(mode='visible',generation=generation,active=any(v['state'] in HISTORY_RUNNING for v in plan['sources'].values()),
+                window=dict(state='waiting',checked=now()))
+    s.remember(c,HISTORY,plan)
+    return plan
+
+
+def history_window(c,run,generation,state):
     plan=s.meta(c,HISTORY,{})
-    if not plan.get('active') and any(v['state'] in ('waiting','scanning') for v in plan.get('sources',{}).values()):
+    if plan.get('mode')!='visible' or plan.get('run')!=run or plan.get('generation')!=generation:
+        raise ValueError('Окно относится к прежнему заданию.')
+    if not plan.get('active'):
+        return {'ok':True}
+    plan['window']=dict(state=state,checked=now())
+    if state in ('closed','changed','error'):
+        plan['active']=False
+    s.remember(c,HISTORY,plan)
+    return {'ok':True}
+
+
+def history_retry(c,sources,generation=None):
+    plan=s.meta(c,HISTORY,{})
+    if not plan.get('active') and any(v['state'] in HISTORY_RUNNING for v in plan.get('sources',{}).values()):
         raise ValueError('Сбор остановлен. Запустите его заново.')
+    was_active=plan.get('active',False)
     changed=False
     for source,entry in plan.get('sources',{}).items():
         if source in sources and entry['state']=='stalled':
@@ -193,7 +236,9 @@ def history_retry(c,sources):
             changed=True
     if not changed:
         return plan
-    plan['active']=any(v['state'] in ('waiting','scanning') for v in plan.get('sources',{}).values())
+    if plan.get('mode')=='visible' and not was_active and generation:
+        plan.update(generation=generation,window=dict(state='waiting',checked=now()))
+    plan['active']=any(v['state'] in HISTORY_RUNNING for v in plan.get('sources',{}).values())
     s.remember(c,HISTORY,plan)
     return plan
 
@@ -236,6 +281,8 @@ def history_batch(c,source,run,records,state,missing,*,scroll=None,stagnant=0):
         entry.update(scroll=scroll,stagnant=stagnant)
     if state=='boundary' and (not entry['cutoff'] or not entry['oldest'] or entry['oldest']>entry['cutoff']):
         entry['state']='stalled'
-    plan['active']=any(v['state'] in ('waiting','scanning') for v in plan['sources'].values())
+    plan['active']=any(v['state'] in HISTORY_RUNNING for v in plan['sources'].values())
+    if plan.get('mode')=='visible' and not plan['active']:
+        plan['window']=dict(state='completed' if all(v['state'] in ('boundary','removed') for v in plan['sources'].values()) else 'incomplete',checked=now())
     s.remember(c,HISTORY,plan)
     return dict(result,progress=entry,active=plan['active'])

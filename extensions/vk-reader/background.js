@@ -1,5 +1,5 @@
 'use strict'
-importScripts('auto.js','history.js')
+importScripts('auto.js','history.js','visible_history.js')
 const BASE='http://127.0.0.1:8787/api/vk/extension/'
 const INTERVAL=15*60*1000
 async function request(path,token,body){
@@ -70,7 +70,7 @@ async function capture(tab,watch=false,baseline=false,automatic_run='',guard=asy
   return {...imported,skipped,details:details.join(' · ').slice(0,400)}
 }
 const auto=createAutoMonitor({
-  chrome,listSources:async()=>request('sources',await connected()),
+  chrome,normalWindows:windows=>visibleHistory.normalWindows(windows),listSources:async()=>request('sources',await connected()),
   collect:async(tab,run,source,guard)=>{
     if((await sourceFor(tab)).source!==source)throw Error('Адрес сообщества изменился.')
     return capture(tab,true,false,run,guard)
@@ -78,45 +78,84 @@ const auto=createAutoMonitor({
   report:async data=>request('report',await connected(),data)
 })
 
+async function collectHistory(tab,entry,job,guard,visibleOnly=false){
+  const token=await connected(),remote=await request('sources',token),source=job.source
+  const owner=String(remote.historyOwners?.[source]||'')
+  if(!remote.sources.includes(source)||!remote.monitorAllowed||job.owner!==owner||!/^-[1-9]\d*$/.test(owner)||!await guard())
+    throw Error('Исторический сбор приостановлен или адрес стены изменился.')
+  async function submit(payload,progress){
+    try{
+      const result=await request('history',token,payload)
+      const {signature,stagnant,boundary,boundaryIds}=progress
+      return {signature,stagnant,boundary,boundaryIds,state:result.progress.state}
+    }catch(error){
+      if(visibleOnly&&(error.message==='Ожидается разбор исторической очереди.'||
+        ['TimeoutError','TypeError','AbortError'].includes(error.name)))
+        return {...progress,pendingBatch:payload,state:'backpressure'}
+      throw error
+    }
+  }
+  if(job.pendingBatch)return submit(job.pendingBatch,job)
+  const records=new Map(),candidates=new Set()
+  let progress=job,scroll={}
+  const hide=()=>{progress={...progress,state:'visibility'}}
+  const unusable=metrics=>metrics.visibility!=='visible'||metrics.viewport<120
+  async function canContinue(){
+    if(await guard())return true
+    if(visibleOnly&&await guard(false)){hide();return false}
+    throw Error('Исторический сбор отменён.')
+  }
+  for(let step=0;step<8;step++){
+    if(!await canContinue())break
+    await chrome.scripting.executeScript({target:{tabId:tab.id},files:['capture.js']})
+    if(visibleOnly){
+      const [{result:metrics}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
+        func:(value,id)=>globalThis.figuresHubHistoryStatus(value,id),args:[source,owner]})
+      if(metrics.error)throw Error(metrics.error)
+      scroll=metrics
+      if(unusable(scroll)){hide();break}
+    }
+    await chrome.scripting.executeScript({target:{tabId:tab.id},
+      func:(value,id,visible)=>globalThis.figuresHubExpand(value,true,id,visible),args:[source,owner,visibleOnly]})
+    await new Promise(resolve=>setTimeout(resolve,1600))
+    if(!await canContinue())break
+    const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
+      func:(value,id,visible)=>globalThis.figuresHubCollect(value,true,id,visible),args:[source,owner,visibleOnly]})
+    if(result.error)throw Error(result.error)
+    scroll=result.scroll||{}
+    if(visibleOnly&&result.paused){hide();break}
+    for(const url of result.candidateIds||[])candidates.add(url)
+    for(const post of result.records||[])records.set(post.url,post)
+    progress=historyProgress(progress,result,entry.cutoff)
+    if(progress.state!=='scanning')break
+    const [{result:stepResult}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
+      func:(value,id,visible)=>globalThis.figuresHubHistoryStep(value,id,visible),args:[source,owner,visibleOnly]})
+    if(stepResult?.error)throw Error(stepResult.error)
+    if(visibleOnly&&stepResult?.paused){scroll=stepResult;hide();break}
+    if(records.size>=140)break
+  }
+  if(!await guard(!visibleOnly))throw Error('Исторический сбор отменён.')
+  const missing=[...candidates].filter(url=>!records.has(url)).length
+  return submit({source,run:job.run,records:[...records.values()].slice(0,200),
+    state:progress.state,missing,...(scroll.target?{scroll}:{}),stagnant:progress.stagnant||0},progress)
+}
 const history=createHistoryMonitor({
   chrome,
   listSources:async()=>request('sources',await connected()),
   fail:async job=>request('history',await connected(),{source:job.source,run:job.run,records:[],state:'stalled',missing:0}),
-  collect:async(tab,entry,job,guard)=>{
-    const token=await connected(),remote=await request('sources',token),source=job.source
-    const owner=String(remote.historyOwners?.[source]||'')
-    if(!remote.sources.includes(source)||!remote.monitorAllowed||job.owner!==owner||!/^-[1-9]\d*$/.test(owner)||!await guard())
-      throw Error('Исторический сбор приостановлен или адрес стены изменился.')
-    const records=new Map(), candidates=new Set()
-    let progress=job,scroll={}
-    for(let step=0;step<8;step++){
-      if(!await guard())throw Error('Исторический сбор отменён.')
-      await chrome.scripting.executeScript({target:{tabId:tab.id},files:['capture.js']})
-      await chrome.scripting.executeScript({target:{tabId:tab.id},
-        func:(value,id)=>globalThis.figuresHubExpand(value,true,id),args:[source,owner]})
-      await new Promise(resolve=>setTimeout(resolve,1600))
-      if(!await guard())throw Error('Исторический сбор отменён.')
-      const [{result}]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:(value,id)=>globalThis.figuresHubCollect(value,true,id),args:[source,owner]})
-      if(result.error)throw Error(result.error)
-      for(const url of result.candidateIds||[])candidates.add(url)
-      for(const post of result.records||[])records.set(post.url,post)
-      scroll=result.scroll||{}
-      progress=historyProgress(progress,result,entry.cutoff)
-      if(progress.state!=='scanning')break
-      const [{result:stepResult}]=await chrome.scripting.executeScript({target:{tabId:tab.id},
-        func:(value,id)=>globalThis.figuresHubHistoryStep(value,id),args:[source,owner]})
-      if(stepResult?.error)throw Error(stepResult.error)
-      if(records.size>=140)break
-    }
-    if(!await guard())throw Error('Исторический сбор отменён.')
-    const missing=[...candidates].filter(url=>!records.has(url)).length
-    const result=await request('history',token,{source,run:job.run,records:[...records.values()].slice(0,200),state:progress.state,missing,scroll,stagnant:progress.stagnant})
-    return {...progress,state:result.progress.state}
-  }
+  collect:collectHistory
 })
+const visibleHistory=createVisibleHistory({
+  chrome,listSources:async()=>request('sources',await connected()),collect:collectHistory,
+  report:async(plan,state)=>request('history-window',await connected(),{run:plan.run,generation:plan.generation,state})
+})
+async function historyTick(){
+  await history.tick()
+  await visibleHistory.tick()
+}
 function wakeAuto(){
   auto.resume().then(()=>auto.tick()).catch(()=>{})
-  history.resume().then(()=>history.tick()).catch(()=>{})
+  history.resume().then(()=>historyTick()).catch(()=>{})
 }
 chrome.runtime.onStartup.addListener(wakeAuto)
 chrome.runtime.onInstalled.addListener(wakeAuto)
@@ -188,7 +227,7 @@ chrome.runtime.onMessage.addListener((message,sender,reply)=>{
   return true
 })
 chrome.alarms.onAlarm.addListener(async alarm=>{
-  if(alarm.name==='vk-history'){await history.tick();return}
+  if(alarm.name==='vk-history'){await historyTick();return}
   if(alarm.name==='vk-auto'){await auto.tick();return}
   if(alarm.name!=='monitor')return
   const map=await watches()

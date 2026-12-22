@@ -2,7 +2,7 @@
 
 // One durable subscription list and one browser-owned tab at a time.
 // The session record is deliberately not reused after Chromium restarts.
-function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now, runId=()=>crypto.randomUUID()}){
+function createAutoMonitor({chrome, listSources, collect, report, normalWindows=async value=>value, clock=Date.now, runId=()=>crypto.randomUUID()}){
   const KEY='vkAuto', JOB='vkAutoJob', ALARM='vk-auto', MINUTE=60000
   const defaults={enabled:false,interval:15,sources:[],error:'',run:''}
   let work=Promise.resolve()
@@ -153,7 +153,7 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
         entry.due=clock()+state.interval*MINUTE
         await save(state)
         try{
-          const windows=await chrome.windows.getAll({windowTypes:['normal']})
+          const windows=await normalWindows(await chrome.windows.getAll({windowTypes:['normal']}))
           const win=windows.find(v=>v.focused&&!v.incognito)||windows.find(v=>!v.incognito)
           if(!win)throw Error('Ожидаем открытое окно браузера.')
           if(cancelRequested)return
