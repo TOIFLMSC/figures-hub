@@ -25,7 +25,7 @@ const stamp=v=>v?new Date(v).toLocaleString('ru-RU',{day:'numeric',month:'short'
 const issues=v=>v?.length?'<details><summary>Что уточнить · '+v.length+'</summary><ul>'+v.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul></details>':''
 const button=(label,id,css='btn')=>'<button class="'+css+'" id="'+id+'">'+esc(label)+'</button>'
 const qa=(selector,fn)=>document.querySelectorAll(selector).forEach(fn)
-let state, page, timer, observer, serial=0, loading=0, snapshot='', interest=0, search=0, order='', phrase='', statusFilter='',collectionFilter=''
+let state, page, timer, observer, serial=0, loading=0, libraryToken, interest=0, search=0, order='', phrase='', statusFilter='',collectionFilter=''
 function tell(message){
   clearTimeout(timer)
   const status=$('#status')
@@ -50,11 +50,14 @@ panel.addEventListener('close',()=>{
   if(window.figuresHub&&$('#status'))panel.parentNode.append($('#status'))
   if(location.hash.startsWith('#figure/'))history.replaceState(null,'','#library')
 })
-async function api(path,body){
-  if(window.figuresHub)return window.figuresHub.api(path,body)
-  const res=await fetch('/api/'+path+(path.includes('?')?'&':'?')+'demo='+demo,body?{method:'POST',headers:{'X-Tirazh':'1','Content-Type':'application/json'},body:JSON.stringify(body)}:{})
+async function api(path,body,background=false){
+  if(window.figuresHub)return window.figuresHub.api(path,background?{background:true}:body)
+  const options=body?{method:'POST',headers:{'X-Tirazh':'1','Content-Type':'application/json'},body:JSON.stringify(body)}:{}
+  if(path==='state'&&background&&state?.library&&libraryToken)options.headers={'X-Figures-Library':libraryToken}
+  const res=await fetch('/api/'+path+(path.includes('?')?'&':'?')+'demo='+demo,options)
   const data=await res.json()
   if(!res.ok)throw Error(typeof data.detail==='string'?data.detail:'Проверьте поля и допустимые значения.')
+  if(path==='state')data.libraryToken=res.headers.get('X-Figures-Library')
   return data
 }
 async function change(path,body){
@@ -344,26 +347,64 @@ function repostCard(row){
   }
   return node
 }
-function gallery(){
+// Complete variants are needed only for cards that reach the grid. Keep the
+// index for the lifetime of the source snapshot, including across navigation.
+let familyIndexes=new WeakMap(), searchTerms=new WeakMap(), photoRanks=new WeakMap()
+const cardData=new WeakMap()
+function familyIndex(source,compare){
+  if(!familyIndexes.has(source)){
+    const groups=new Map(), complete=new Map()
+    for(const g of source){
+      if(!g.family_id)continue
+      if(!groups.has(g.family_id))groups.set(g.family_id,[])
+      groups.get(g.family_id).push(g)
+    }
+    familyIndexes.set(source,id=>{
+      if(!groups.has(id))return
+      if(!complete.has(id)){
+        const rows=groups.get(id).map(g=>({...g,offers:[...g.offers].sort(compare)}))
+        complete.set(id,modelOptions(rows)[0])
+      }
+      return complete.get(id)
+    })
+  }
+  return familyIndexes.get(source)
+}
+function matchesPhrase(d,query){
+  if(!query)return true
+  if(!searchTerms.has(d))searchTerms.set(d,[d.name,d.character,d.maker,d.franchise,d.vendor,d.jan,...d.tags].join(' ').toLowerCase())
+  return searchTerms.get(d).includes(query)
+}
+const pendingCount=data=>data.jobs.filter(job=>['В очереди','В работе'].includes(job.state)).length
+function updatePending(){
+  const count=pendingCount(state)
+  $('#pendingJobs').innerHTML=count?' <a href="#jobs" class="link">Заданий в работе · '+count+'</a>':''
+}
+function gallery(background=false){
   const once=page==='search', library=page==='library'
   let q=once?(state.searches.find(q=>q.id===search)||state.searches[0]):state.interests.find(q=>q.id===interest)
   if(once)search=q?.id
   if(!order)order=q?.sort||'relevance'
-  const pending=state.jobs.filter(j=>['В очереди','В работе'].includes(j.state))
   const title=page==='archive'?'Архив':pages[page]
   const actionBtn=once?button('+ Новый поиск','new','btn primary'):library?button('+ Добавить интерес','new','btn primary'):''
   const sources=once?q?results(q):[]:state.library.filter(g=>page==='collection'?Boolean(collectionItem(g)):page==='archive'?g.archived:page==='favorites'?g.favorite:!g.archived && (!interest||g.matches.includes(interest)))
+  const previous=new Map()
+  if(background)for(const node of app.querySelectorAll('.grid .card')){
+    const info=cardData.get(node)
+    if(info)previous.set(info.key,{node,...info})
+  }
   const intro=once?'Поиск сохраняется в истории. Добавьте выбранные модели в библиотеку или создайте интерес.':
     page==='collection'?'Фигурки к покупке, заказанные и уже в коллекции. Статус относится к выбранной вами модели.':page==='archive'?'Модели без активной привязки. Сердце вернёт издание в библиотеку.':
     library?'По вашим интересам и вручную. Цены с доставкой до Москвы отмечены знаком ≈.':'Ваши сохранённые модели.'
   const filters=library?'<select id="interest" aria-label="Интерес"><option value="0">Все интересы</option>'+interestOptions()+'</select>':''
   app.innerHTML='<div class="line"><h1>'+title+' <span class="number" id="count"></span></h1><div class="tools">'+(library?'<a href="#archive" class="btn">Архив · '+state.library.filter(g=>g.archived).length+'</a>':page==='archive'?'<a href="#library" class="btn">В библиотеку</a>':'')+actionBtn+'</div></div>'+
-    '<div class="meta">'+intro+(pending.length?' <a href="#jobs" class="link">Заданий в работе · '+pending.length+'</a>':'')+'</div>'+
+    '<div class="meta">'+intro+'<span id="pendingJobs"></span></div>'+
     (once&&q?'<div class="line section"><select class="history" id="history" aria-label="История поиска">'+pick(Object.fromEntries(state.searches.map(v=>[v.id,v.query+' · '+stamp(v.created)])),search)+'</select>'+button('Создать интерес','copy')+'</div>'+issues(q.gaps):'')+
     '<div class="toolbar"><label class="field">'+icon('search')+'<input id="phrase" type="search" aria-label="Фильтр по карточкам" placeholder="Название, серия, студия" value="'+esc(phrase)+'"></label>'+filters+
     (page==='collection'?'<select id="collectionFilter" aria-label="Статус коллекции"><option value="">Все статусы коллекции</option>'+pick(collectionStatuses,collectionFilter)+'</select>':'<select id="availability" aria-label="Доступность"><option value="">Все статусы</option>'+pick(availability,statusFilter)+'</select>')+
     '<select id="sort" aria-label="Сортировка">'+pick(sorts,order)+'</select></div>'+
     (q&&!demo?'<details id="manual"></details>':'')+'<div class="grid"></div><div id="end"></div>'
+  updatePending()
   manualLinks(q)
   if($('#new'))$('#new').onclick=()=>editor({},once)
   if($('#copy'))$('#copy').onclick=()=>editor(q,false,true)
@@ -385,36 +426,44 @@ function gallery(){
     const score=g=>({stock:stock(g.offers[0]),relevance:-g.rank,days:g.offers[0].days??Infinity,height:g.offers[0].height_cm??Infinity})[order]
     const byOrder=(a,b)=>order==='price'?byPrice(a.offers[0],b.offers[0]):score(a)-score(b)
     // The same edition can be compared many times during a sort.
-    const photoRanks=new Map()
     function hasPhoto(g){
-      if(!photoRanks.has(g))photoRanks.set(g,Boolean(albumFrames(g.offers[0],g).length))
-      return photoRanks.get(g)
+      const offer=g.offers[0]
+      if(!photoRanks.has(offer))photoRanks.set(offer,Boolean(albumFrames(offer,g).length))
+      return photoRanks.get(offer)
     }
+    const query=phrase.trim().toLowerCase()
     const editions=sources.filter(g=>page!=='collection'||!collectionFilter||collectionItem(g)?.status===collectionFilter).map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===availabilityKey(d))&&
-      [d.name,d.character,d.maker,d.franchise,d.vendor,d.jan,...d.tags].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())).sort(compare)}))
+      matchesPhrase(d,query)).sort(compare)}))
       .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
-    const fullFamilies=new Map(modelOptions((once?(q?results(q):[]):state.library).map(g=>({...g,offers:[...g.offers].sort(compare)}))).filter(g=>g.family_id).map(g=>[g.family_id,g]))
+    const fullFamily=familyIndex(once?sources:state.library,compare)
     const matches=modelOptions(editions).map(g=>{
       const choices=g.options||[g]
       const selectedEdition=page==='collection'?collectionItem(g)?.edition:null
       const best=choices.find(v=>selectedEdition&&(v.key===selectedEdition||v.members?.includes(selectedEdition)||v.offers.some(d=>d.key===selectedEdition)))||[...choices].sort((a,b)=>compare(a.offers[0],b.offers[0]))[0]
-      const full=fullFamilies.get(g.family_id)
-      const variants=full?.options||(full?[full]:g.options)
-      const selected=variants?.find(v=>(v.variant_id||v.key)===(best.variant_id||best.key))
-      return {...best,favorite:full?.favorite??g.favorite,detailGroup:selected||best,options:variants?.length>1?variants:undefined}
+      return {...best,favorite:g.favorite,options:g.options}
     }).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||compare(a.offers[0],b.offers[0]))
     $('.grid').innerHTML=''
     const reposts=page==='favorites'&&!statusFilter?(state.pendingFavorites||[]).filter(r=>
-      [r.url,r.state,r.id,'Telegram',...r.choices.map(v=>v.label)].join(' ').toLowerCase().includes(phrase.trim().toLowerCase())):[]
+      [r.url,r.state,r.id,'Telegram',...r.choices.map(v=>v.label)].join(' ').toLowerCase().includes(query)):[]
     for(const r of reposts)$('.grid').append(repostCard(r))
     const count=matches.length+reposts.length
     $('#count').textContent=count
-    $('#end').innerHTML=count?'':'<div class="inset">'+(phrase||statusFilter?button('Сбросить фильтры','reset','link'):once&&!q?'Запустите первый разовый поиск.':pending.length?'Идёт проверка источников…':library&&!interest?'Добавьте интерес или откройте <a class="link" href="#search">поиск</a>.':'Подходящих карточек пока нет.')+'</div>'
+    $('#end').innerHTML=count?'':'<div class="inset">'+(phrase||statusFilter?button('Сбросить фильтры','reset','link'):once&&!q?'Запустите первый разовый поиск.':pendingCount(state)?'Идёт проверка источников…':library&&!interest?'Добавьте интерес или откройте <a class="link" href="#search">поиск</a>.':'Подходящих карточек пока нет.')+'</div>'
     if($('#reset'))$('#reset').onclick=()=>{reset();gallery()}
     let n=0
-    function more(){
-      const batch=matches.slice(n,n+20)
-      for(const g of batch){
+    function more(size=20){
+      const batch=matches.slice(n,n+size)
+      for(const best of batch){
+        const full=fullFamily(best.family_id)
+        const variants=full?.options||(full?[full]:best.options)
+        const selected=variants?.find(v=>(v.variant_id||v.key)===(best.variant_id||best.key))
+        const g={...best,favorite:full?.favorite??best.favorite,detailGroup:selected||best,options:variants?.length>1?variants:undefined}
+        const key=g.family_id||g.key, old=previous.get(key)
+        const signature=JSON.stringify([g,collectionItem(g)])
+        if(old&&old.signature===signature){
+          $('.grid').append(old.node)
+          continue
+        }
         const d=g.offers[0]
         const node=document.createElement('article')
         node.className='card'+(!once?' has-collection-action':'')
@@ -426,7 +475,8 @@ function gallery(){
           (once?'':'<button class="heart" aria-pressed="'+g.favorite+'" aria-label="Избранное · '+esc([d.name,d.maker,d.scale].filter(Boolean).join(' · '))+'">'+icon('heart')+'</button>'+
            '<div class="card-collection">'+(page==='collection'?'<select aria-label="Статус в коллекции · '+esc(d.name)+'" class="collection-card-status">'+pick(collectionStatuses,collectionItem(g)?.status)+'</select>':
            '<button class="btn card-buy" '+(collectionItem(g)?'disabled':'')+'>'+esc(collectionItem(g)?collectionStatuses[collectionItem(g).status]+' ✓':'К покупке')+'</button>')+'</div>')
-        const current=photoAlbum(node,d,gridPhotos)
+        const current=photoAlbum(node,d,gridPhotos,'grid',old?.current?.())
+        cardData.set(node,{key,signature,current})
         node.querySelector('.item').onclick=()=>showEdition(g.detailGroup||g,d,current?.(),g.options||[g.detailGroup||g])
         if(!once)node.querySelector('.heart').onclick=()=>action(g.family_id?'family/favorite':'edition',{key:d.key||g.key})
         if(node.querySelector('.card-buy'))node.querySelector('.card-buy').onclick=()=>action('collection',{key:g.family_id||g.key,status:'add'})
@@ -436,14 +486,16 @@ function gallery(){
       n+=batch.length
       if(n>=matches.length)observer.disconnect()
     }
-    observer=new IntersectionObserver(entries=>{if(entries[0].isIntersecting)more()},{rootMargin:'500px'})
+    const pagination=new IntersectionObserver(entries=>{if(observer===pagination&&entries[0].isIntersecting)more()},{rootMargin:'500px'})
+    observer=pagination
     observer.observe($('#end'))
-    more()
+    more(Math.max(20,previous.size))
+    previous.clear()
   }
   fill()
 }
 function reset(){phrase='';statusFilter='';collectionFilter='';order=''}
-function render(){
+function render(background=false){
   journal.screen?.abort()
   observer?.disconnect()
   const raw=location.hash.slice(1)
@@ -455,7 +507,7 @@ function render(){
   if(page==='shops')shopsPage()
   else if(page==='interests')interestsPage()
   else if(page==='jobs'){journal.screen=new AbortController();jobsPage()}
-  else gallery()
+  else gallery(background)
   if(deep!=null){
     const [id,query='']=deep.split('?');const target=state.familyRedirects?.[id]||id
     const group=modelOptions(state.library).find(g=>g.family_id===target||g.key===target)
@@ -463,21 +515,53 @@ function render(){
     else popup('<h2 id="title">Карточка не найдена</h2><p>Ссылка устарела или фигурка ещё не добавлена.</p><a href="#library" class="btn primary">Открыть библиотеку</a>')
   }
 }
+function screenChanged(next){
+  const changed=(...keys)=>keys.some(key=>state[key]!==next[key]&&JSON.stringify(state[key])!==JSON.stringify(next[key]))
+  const config=(...keys)=>keys.some(key=>JSON.stringify(state.config[key])!==JSON.stringify(next.config[key]))
+  if(page==='jobs')return changed('jobs','jobCounts','notices','watchpilot','config','library','interests')
+  if(page==='shops')return changed('shops','reports')||config('telegram','codex','collectionSources','qr','bot','botTest','alerts','vk','vkBrowserMonitor','vkBrowser','vkHistory','vkHistoryPlan','vkVerifiedPending','vkHistoryPaused','vkHistoryReady')
+  if(page==='interests')return changed('interests','library')||config('codex','forum','nsfwReviewCount')
+  if(config('codex','permissions')||!Number($('#count')?.textContent)&&pendingCount(state)!==pendingCount(next))return true
+  if(page==='search')return changed('searches')
+  return changed('library','collection')||page==='favorites'&&changed('pendingFavorites')||page==='library'&&changed('interests')
+}
 async function reload(background=false){
   // Slow state responses must not be superseded by the polling timer.
   if(background&&loading)return
   const ticket=++serial
   loading++
   try{
-    const data=await api('state',window.figuresHub&&background?{background:true}:undefined)
-    if(!data)return
-    if(window.figuresHub&&!background)$('#status').textContent=''
-    const same=window.figuresHub?ticket:JSON.stringify(data)
-    if(ticket!==serial||background&&(snapshot===same||panel.open||document.activeElement.matches('input,textarea,select')))return
-    if(window.figuresHub)window.figuresHub.acceptState(data)
-    snapshot=same
+    let data=await api('state',undefined,background)
+    if(!data||ticket!==serial)return
+    if(data.reuseLibrary===true){
+      if(state?.library){
+        data.library=state.library
+        delete data.reuseLibrary
+      }else{
+        data=await api('state')
+        if(!data||ticket!==serial)return
+      }
+    }
+    if(background&&(panel.open||document.activeElement.matches('input,textarea,select')))return
+    let mediaChanged=false
+    if(window.figuresHub){
+      if(!background)$('#status').textContent=''
+      mediaChanged=window.figuresHub.acceptState(data)
+      if(mediaChanged)photoRanks=new WeakMap()
+    }else{
+      libraryToken=data.libraryToken
+      delete data.libraryToken
+    }
+    const redraw=!background||!state||mediaChanged||screenChanged(data)
+    const updateJobs=!redraw&&$('#pendingJobs')&&pendingCount(state)!==pendingCount(data)
     state=data
-    render()
+    if(redraw){
+      const position=scrollY
+      render(background)
+      if(background&&$('.grid'))scrollTo(0,position)
+    }else if(updateJobs)updatePending()
+  }catch(error){
+    if(ticket===serial)throw error
   }finally{loading--}
 }
 window.onhashchange=()=>{
@@ -492,6 +576,10 @@ if(window.figuresHub){
   window.figuresHub.dispose=()=>{
     serial++
     state=undefined
+    libraryToken=undefined
+    familyIndexes=new WeakMap()
+    searchTerms=new WeakMap()
+    photoRanks=new WeakMap()
     reset()
     journal.query=''
     observer?.disconnect()
@@ -518,5 +606,5 @@ if(window.figuresHub)window.figuresHub.reload()
 else reload().catch(()=>tell('Сервис недоступен'))
 const poll=setInterval(()=>{
   if(!document.hidden&&!panel.open&&(!window.figuresHub||window.figuresHub.active()&&!document.activeElement.matches('input,textarea,select')))
-    reload(true).catch(()=>{if($('#status'))tell('Нет связи с сервисом')})
+    reload(true).catch(()=>{if($('#status')&&(!window.figuresHub||window.figuresHub.active()))tell('Нет связи с сервисом')})
 },2500)

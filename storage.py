@@ -248,6 +248,10 @@ def preserve_parcel(c,d,old=None):
 
 def offer_bonus(c,d):
     confirmed=meta(c,'preorder-bonus:'+d['lot']) if d.get('lot') else None
+    return _offer_bonus(d,confirmed)
+
+
+def _offer_bonus(d,confirmed):
     if confirmed and confirmed['url']==d['url'] and confirmed['date']==d.get('date'):
         if (confirmed['fingerprint'] or '')==(d.get('source_fingerprint') or ''):
             return confirmed['bonus']
@@ -905,23 +909,44 @@ def annotate_source_photos(items):
     return items
 
 
-def annotate_gallery_media(c,d,folder=None,excluded=None,fingerprints=None):
-    from pathlib import Path
-    folder=folder or Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+def _clean_gallery(d,excluded):
     d['gallery_cache']={u:(n if n.startswith('/api/media/') else '/api/media/'+n) for u,n in d.get('gallery_cache',{}).items()
                         if albums.FILE.fullmatch(n.removeprefix('/api/media/'))}
-    if excluded is None:excluded=albums.promotional_frames(folder)
     d['photos']=albums.clean_product_gallery(d,d.get('photos',[]),excluded)
+
+
+def annotate_gallery_media(c,d,folder=None,excluded=None,fingerprints=None):
+    folder=folder or Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+    if excluded is None:excluded=albums.promotional_frames(folder)
+    _clean_gallery(d,excluded)
     files=set(d.get('photos',[]))|set(d['gallery_cache'].values())
     stored = fingerprints if fingerprints is not None else {}
     for url in files:
         name=url.rsplit('/',1)[-1]
         if name not in stored:stored[name]=albums.stored_fingerprint(folder,name)
-    d['photo_fingerprints']={url:stored[url.rsplit('/',1)[-1]] for url in files if stored[url.rsplit('/',1)[-1]]}
+    _attach_fingerprints(d,files,stored)
+
+
+def _attach_fingerprints(d,files,stored):
+    d['photo_fingerprints']={url:stored[url.rsplit('/',1)[-1]] for url in files if stored.get(url.rsplit('/',1)[-1])}
+
+
+def _library_history(c,lots):
+    """Read only the ten newest values per offer, including the full count."""
+    result={}
+    for row in c.execute("""WITH ranked AS (
+        SELECT lot,id,ROW_NUMBER() OVER (PARTITION BY lot ORDER BY id DESC) AS position,
+               COUNT(*) OVER (PARTITION BY lot) AS total
+        FROM price_events WHERE lot IN (SELECT value FROM json_each(?))
+    )
+    SELECT ranked.lot,ranked.total,p.value FROM ranked JOIN price_events p ON p.id=ranked.id
+    WHERE ranked.position<=10 ORDER BY ranked.lot,ranked.id DESC""",(json.dumps(list(lots)),)):
+        values,_=result.setdefault(row['lot'],([],row['total']))
+        values.append(json.loads(row['value']))
+    return result
 
 
 def library(c,*,family_ids=None):
-    from pathlib import Path
     from domain import seller_display
     from offer_groups import annotate_repeats
     import family_category
@@ -931,12 +956,15 @@ def library(c,*,family_ids=None):
     for m in c.execute('SELECT * FROM matches'):
         links.setdefault(m['lot'],{})[m['interest']]=m['rank']
     family_status={}
-    for lot,matches in family_category.matches(c,rows(c,'interests'),statuses=family_status,family_ids=family_ids).items():
+    for lot,matches in family_category.matches(c,rows(c,'interests'),statuses=family_status,family_ids=family_ids,promotional=excluded).items():
         links.setdefault(lot,{}).update(matches)
     grouped={}
-    fingerprints={}
-    query="""SELECT e.*,l.value,l.checked,a.files,a.caption FROM listings l
-            JOIN editions e ON e.key=l.edition LEFT JOIN albums a ON a.lot=l.lot"""
+    by_lot={}
+    assignments={}
+    query="""SELECT e.*,l.value,l.checked,a.files,a.caption,b.value AS bonus,p.value AS assignment
+            FROM listings l JOIN editions e ON e.key=l.edition LEFT JOIN albums a ON a.lot=l.lot
+            LEFT JOIN metadata b ON b.key='preorder-bonus:'||l.lot
+            LEFT JOIN metadata p ON p.key='photo-assignment:'||l.lot"""
     args=()
     if family_ids is not None:
         query+=" WHERE e.key IN (SELECT edition FROM family_members WHERE family IN (SELECT value FROM json_each(?)))"
@@ -947,7 +975,9 @@ def library(c,*,family_ids=None):
         if d['lot'] in family_status:d['family_nsfw_status']=family_status[d['lot']]
         group=grouped.setdefault(r['key'],dict(key=r['key'],favorite=bool(r['favorite']),
           manual=bool(r['manual']),note=r['note'],all=[],matches=set(),offers=[],rank=0))
-        d['preorder_bonus']=offer_bonus(c,d)
+        by_lot[d['lot']]=d
+        if r['assignment'] is not None:assignments[d['lot']]=r['assignment']
+        d['preorder_bonus']=_offer_bonus(d,json.loads(r['bonus']) if r['bonus'] is not None else None)
         if not d.get('vendor'):
             from domain import offer_channel
             d['vendor']=offer_channel(d['url'])
@@ -957,10 +987,7 @@ def library(c,*,family_ids=None):
         edition_checks.annotate(d)
         d['photos']=['/api/media/'+name for name in json.loads(r['files'] or '[]')]
         d['photo_caption']=r['caption'] or ''
-        annotate_gallery_media(c,d,folder,excluded,fingerprints)
-        d['history']=history(c,d['lot'],limit=10)
-        d['history_count']=len(d['history']) if len(d['history'])<10 else c.execute(
-            "SELECT count(*) FROM price_events WHERE lot=?",(d['lot'],)).fetchone()[0]
+        _clean_gallery(d,excluded)
         matched=links.get(d['lot'],{})
         d['matches']=list(matched)
         group['matches'].update(matched)
@@ -968,15 +995,22 @@ def library(c,*,family_ids=None):
         if matched or group['manual'] or group['favorite']:
             group['offers'].append(d)
             group['rank']=max(group['rank'],max(matched.values(),default=0))
-    families.annotate(c,[dict(g,offers=g['all']) for g in grouped.values()])
+    histories=_library_history(c,by_lot)
+    for lot,d in by_lot.items():
+        d['history'],d['history_count']=histories.get(lot,([],0))
+    presentations=families.library_presentations(c,grouped)
+    families.annotate(c,[dict(g,offers=g['all']) for g in grouped.values()],presentations)
     sources={}
     for group in grouped.values():
         sources.setdefault(group['all'][0]['family_id'],[]).extend(group['all'])
+    names={url.rsplit('/',1)[-1] for d in by_lot.values() for url in [*d['photos'],*d['gallery_cache'].values()]}
+    fingerprints,details=albums.library_sidecars(folder,names)
     detail_files={}
     for offers in sources.values():
         names=[url.rsplit('/',1)[-1] for d in offers for url in [*d['photos'],*d['gallery_cache'].values()]]
-        index=albums.frame_index(folder,names,fingerprints=fingerprints,detail_files=detail_files)
+        index=albums.frame_index(folder,names,fingerprints=fingerprints,detail_files=detail_files,details=details)
         for d in offers:
+            _attach_fingerprints(d,set(d['photos'])|set(d['gallery_cache'].values()),fingerprints)
             d['photo_ids']={url:index[url.rsplit('/',1)[-1]] for url in [*d['photos'],*d['gallery_cache'].values()]
                             if url.rsplit('/',1)[-1] in index}
     publication_items=[d for g in grouped.values() for d in g['all']]
@@ -994,7 +1028,7 @@ def library(c,*,family_ids=None):
         for d in g['all']:
             if d.get('photo_scope')!='shared':
                 continue
-            selected=meta(c,'photo-assignment:'+d['lot'],[])
+            selected=json.loads(assignments[d['lot']]) if d['lot'] in assignments else []
             files=assignment_frames(d,d['photos'],selected)
             if not files:
                 continue
@@ -1011,7 +1045,7 @@ def library(c,*,family_ids=None):
             g['offers']=g['all']
         del g['all']
         g['matches']=sorted(g['matches'])
-    result=families.annotate(c,list(grouped.values()))
+    result=families.annotate(c,list(grouped.values()),presentations)
     annotate_repeats(c,result)
     for group in result:
         if albums.is_promotional(group.get('family_cover'),excluded):

@@ -517,18 +517,25 @@ def source_scope(c,source,offers,related,owner):
     return 'merge-candidate',keys
 
 
-def inventory(c):
-    reviews=storage.rows(c,nsfw_policy.REVIEW_KIND)
+def inventory(c,*,reviews=None,sources=None):
+    if reviews is None:reviews=storage.rows(c,nsfw_policy.REVIEW_KIND)
     by_id={r['id']:r for r in reviews};related=defaultdict(list);listing_keys=defaultdict(list);by_source=defaultdict(list)
     for row in reviews:
         for item in row.get('items',[row['item']]):
+            if sources is not None and item['url'] not in sources:continue
             if sale_policy.supported(item):related[item['url']].append(item)
-    for row in c.execute('''SELECT l.value,l.edition,m.family,m.variant,m.manual,a.files FROM listings l
-        JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot'''):
+    query='''SELECT l.value,l.edition,m.family,m.variant,m.manual,a.files FROM listings l
+        JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot'''
+    args=()
+    if sources is not None:
+        query+=" WHERE json_extract(l.value,'$.url') IN (SELECT value FROM json_each(?))"
+        args=(json.dumps(sorted(sources)),)
+    for row in c.execute(query,args):
         item=json.loads(row['value'])
         if not sale_policy.supported(item):continue
         entry=dict(item=item,edition=row['edition'],family=row['family'],variant=row['variant'],manual=row['manual'],files=json.loads(row['files'] or '[]'))
-        by_source[item['url']].append(entry);listing_keys[nsfw_policy.identity(item)].append(item)
+        by_source[item['url']].append(entry)
+        if sources is None:listing_keys[nsfw_policy.identity(item)].append(item)
     return by_id,related,listing_keys,by_source
 
 

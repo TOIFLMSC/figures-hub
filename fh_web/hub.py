@@ -138,6 +138,7 @@ class Hub:
         self.busy = Lock()
         self.handlers = {}
         local = app.create_app(path.parent, background=False, remote=True, permissions=permissions)
+        self.prime_library = local.state.prime_library
         routes = {route.path: route.endpoint for route in local.routes if hasattr(route, "endpoint")}
         for name in READS | self.actions.keys():
             route = "/api/" + ("interest/{action}" if name.startswith("interest/") else name)
@@ -159,8 +160,10 @@ class Hub:
                 if body.keys() != {"query"} or not isinstance(body["query"], str):
                     raise ValueError
                 return endpoint, {"query": body["query"][:180]}
-            if action == "state" and body.keys() == {"revision"} and type(body["revision"]) is int:
-                return endpoint, {"revision": body["revision"]}
+            if action == "state" and type(body.get("revision")) is int:
+                if body.keys() == {"revision"} or (body.keys() == {"revision", "reuseLibrary"}
+                                                   and body["reuseLibrary"] is True):
+                    return endpoint, body.copy()
             if body:
                 raise ValueError
             if action.startswith("vk/history/verified?parallel="):
@@ -202,8 +205,10 @@ class Hub:
             previous = None
             if action == "state":
                 previous = params.get("previous_grants")
+                accepted = params.get("previous_library") if params.get("reuseLibrary") else None
+                requested = params.get("revision")
                 revision = self.observer.execute("PRAGMA data_version").fetchone()[0]
-                if params.get("revision") == revision:
+                if requested == revision:
                     return JSONResponse({"unchanged": True})
                 params = {}
             marker = storage.commit_guard.set(alive if action in self.actions else None)
@@ -214,6 +219,19 @@ class Hub:
                 storage.repost_jobs_allowed.reset(jobs)
                 storage.commit_guard.reset(marker)
             grants = {}
+            if action == "state":
+                # Only the last reply served to this window may be reused. A
+                # discarded update or a replaced projection forces a full reply.
+                result = result.copy()
+                rows = result.pop("library")
+                generation = getattr(rows, "generation", None)
+                reuse = (accepted and accepted[0] == requested and generation is not None
+                         and accepted[1] is generation)
+                if reuse:
+                    grants.update((path, previous[path]) for path in accepted[2])
+                else:
+                    library = project(rows, grants, previous=previous)
+                identity = (revision, generation, tuple(grants))
             data = project(result, grants, previous=previous)
             if action == "state":
                 config = data["config"]
@@ -224,11 +242,19 @@ class Hub:
                 ]
                 config.pop("vkChecks", None)
                 data["revision"] = revision
-                data["media"] = grants
+                if reuse:
+                    data["reuseLibrary"] = True
+                else:
+                    data["library"] = library
+                if reuse and grants == previous:
+                    data["reuseMedia"] = True
+                else:
+                    data["media"] = grants
                 response = JSONResponse(data)
                 content = response.body
                 if len(content) > 256_000:
-                    return Response(gzip.compress(content, compresslevel=3), media_type="application/gzip"), grants
+                    response = Response(gzip.compress(content, compresslevel=3), media_type="application/gzip")
+                response.library_identity = identity
                 return response, grants
             return JSONResponse(data), grants
         except PermissionError:

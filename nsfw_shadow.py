@@ -42,9 +42,10 @@ def source_identities(c,include_non_sale=False):
     return identities
 
 
-def source_items(c):
+def source_items(c,*,reviews=None):
     items=defaultdict(list)
-    for row in storage.rows(c,'nsfw_reviews'):
+    if reviews is None:reviews=storage.rows(c,'nsfw_reviews')
+    for row in reviews:
         for item in [*row.get('items',[row['item']]),*row.get('non_sale_items',[])]:
             if not item.get('source_disabled'):items[item['url']].append(item)
     return items

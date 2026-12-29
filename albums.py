@@ -1,5 +1,6 @@
 """Local, content-addressed files. Only saved listings can queue Telegram reads."""
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from io import BytesIO
 from urllib.parse import urlsplit, urlunsplit
@@ -194,6 +195,62 @@ def stored_fingerprint(folder,name):
     return file_fingerprint(folder if folder.is_absolute() else folder.resolve(),name,build=False)
 
 
+@lru_cache(maxsize=32768)
+def _stored_thumbnail(path,revision):
+    with open(path,encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+@lru_cache(maxsize=4096)
+def _stored_detail(path,revision):
+    with open(path,'rb') as stream:
+        data=stream.read(64*64*3+1)
+    return data if len(data)==64*64*3 else None
+
+
+def _sidecars(folder,names,suffix,read):
+    """Read only referenced files. Cache keys include the current file revision."""
+    result={}
+    def load(entries):
+        for name,entry in entries:
+            try:
+                info=entry.stat()
+                revision=(info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+                result[name]=read(os.fspath(entry),revision)
+            except (OSError,ValueError):
+                continue
+    if len(names)<64:
+        entries=[(name,folder/(name+suffix)) for name in names]
+    else:
+        try:
+            with os.scandir(folder) as directory:
+                entries=[(entry.name.removesuffix(suffix),entry) for entry in directory
+                         if entry.name.endswith(suffix) and entry.name.removesuffix(suffix) in names
+                         and entry.is_file()]
+        except FileNotFoundError:
+            return result
+    if len(entries)<64:
+        load(entries)
+    else:
+        # Limit pending work to four batches, even for libraries with many thousands of files.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(load,(entries[i::4] for i in range(4))))
+    return result
+
+
+def library_sidecars(folder,names):
+    """Read a library snapshot without decoding original images or writing sidecars."""
+    folder=Path(folder)
+    if not folder.is_absolute():folder=folder.resolve()
+    names={name for name in names if FILE.fullmatch(name)}
+    try:
+        thumbnails=_sidecars(folder/'media'/'.fingerprints',names,'.json',_stored_thumbnail)
+        details=_sidecars(folder/'media'/'.detail-v1',names,'',_stored_detail)
+        return thumbnails,details
+    except OSError:
+        return {name:stored_fingerprint(folder,name) for name in names},None
+
+
 def _detail_pixels(data):
     from PIL import Image,ImageOps
     try:
@@ -233,6 +290,14 @@ def _read_detail(folder,name,*,build,write):
 
 def _same_details(left,right):
     if not left or not right or len(left)!=len(right):return False
+    if left==right:return True
+    if len(left)==64*64*3:
+        from PIL import Image,ImageChops
+        # Exact pixel difference, with the same per-channel maximum and total tolerance.
+        diff=ImageChops.difference(Image.frombytes('RGB',(64,64),left),
+                                   Image.frombytes('RGB',(64,64),right))
+        if any(high>22 for low,high in diff.getextrema()):return False
+        return sum((i%256)*count for i,count in enumerate(diff.histogram()))<=len(left)*3
     total=0
     for a,b in zip(left,right):
         difference=abs(a-b)
@@ -241,7 +306,7 @@ def _same_details(left,right):
     return total<=len(left)*3
 
 
-def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,readonly=False):
+def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,readonly=False,details=None):
     """Map duplicates to the first file in this gallery, retaining all source records."""
     folder=Path(folder)
     if not folder.is_absolute():folder=folder.resolve()
@@ -249,9 +314,11 @@ def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,r
     result={}
     if detail_files is None:detail_files={}
     def detail(key):
+        if details is not None:return details.get(key)
         if readonly:return _read_detail(folder,key,build=build,write=False)
         return _detail_signature(folder,key,build=build)
     def has_detail(key):
+        if details is not None:return bool(details.get(key))
         if key not in detail_files:
             detail_files[key]=(folder/'media'/'.detail-v1'/key).is_file()
         return detail_files[key]
@@ -266,6 +333,7 @@ def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,r
                              else file_fingerprint(folder,name))
         selected=name
         for other,signature in representatives.items():
+            if details is not None and not (details.get(name) and details.get(other)):continue
             if not same_fingerprint(fingerprint,signature):continue
             if not build and not (has_detail(name) and has_detail(other)):
                 continue
@@ -358,6 +426,16 @@ def usable(folder,name):
         if not stat.S_ISREG(info.st_mode):return False
         return _usable(folder,name,info.st_size,info.st_mtime_ns)
     except OSError:return False
+
+
+def usable_files(folder,names):
+    """Validate each referenced original once, preserving hash and transport checks."""
+    names=list(names)
+    if len(names)<64:return {name for name in names if usable(folder,name)}
+    def check(batch):
+        return {name for name in batch if usable(folder,name)}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return set().union(*pool.map(check,(names[i::4] for i in range(4))))
 
 
 def attach(c,lot,files,caption=''):

@@ -14,16 +14,23 @@ import storage as s
 from domain import accepts, digest, norm
 
 
-def _source_inventory(c):
+def _source_inventory(c,families=None):
     import shared_gallery_resolution as shared
-    _,related,_,by_source=shared.inventory(c)
-    return related,by_source,nsfw_shadow.source_items(c)
+    sources=None
+    if families is not None:
+        # Include every offer on the current publications, even from other families.
+        sources={r[0] for r in c.execute("""SELECT json_extract(l.value,'$.url')
+            FROM family_members m JOIN listings l ON l.edition=m.edition
+            WHERE m.family IN (SELECT value FROM json_each(?))""",(json.dumps(list(families)),))}
+    reviews=s.rows(c,nsfw_policy.REVIEW_KIND)
+    _,related,_,by_source=shared.inventory(c,reviews=reviews,sources=sources)
+    return related,by_source,nsfw_shadow.source_items(c,reviews=reviews)
 
 
-def _current(c,family,inventory=None):
+def _current(c,family,inventory=None,*,promotional=None):
     import shared_gallery_resolution as shared
     folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-    promotional=albums.promotional_frames(folder)
+    if promotional is None:promotional=albums.promotional_frames(folder)
     related,by_source,source_items=inventory if inventory is not None else _source_inventory(c)
     source_conflicts={};age_conflicts={}
     reprint=s.meta(c,'reviewed-reprint:'+family,{})
@@ -113,31 +120,37 @@ def explicit_seller_version(rows):
             for d in offers if nsfw_policy.confirmed(d) and not nsfw_policy.explicit_age_conflict(d)}
 
 
-def _matches_evidence(c,owner,rows):
+def _matching_files(c,owner,rows):
     proofs=[proof for _,proof in rows];files={name for row in proofs for name in row['files']}
-    if not proofs or not files:return False
+    if not proofs or not files:return set()
     if owner.get('ordinary_only') and (owner.get('category')!='excluded' or owner.get('source')!='pending-family-review'):
-        return False
+        return set()
     if owner.get('ordinary_only') and any(s.meta(c,'shared-gallery-owner:'+digest(url),{}).get('category')=='adult'
-                                          for url in {row['url'] for row in proofs}):return False
+                                          for url in {row['url'] for row in proofs}):return set()
     if any(row.get('blocked') and not (owner.get('ordinary_only') and row.get('ordinary_veto')) for row in proofs):
-        return False
+        return set()
     if any(row['protected'] for row in proofs):
         # An explicit ordinary decision may close a protected gallery. It can
         # never make that gallery eligible for the adult category or training.
         if not (owner.get('ordinary_only') and any(nsfw_policy.explicit_age_conflict(item) or proof.get('source_age_conflict')
                                                   for item,proof in rows)
                 and all(not nsfw_policy.confirmed(item) for item,_ in rows)):
-            return False
-    if owner.get('review_invalidated'):return False
+            return set()
+    if owner.get('review_invalidated'):return set()
     if owner.get('source')=='verified-model-link':
         anchors=set(owner.get('anchor_lots',[]))
-        if not anchors or not anchors<={r['lot'] for r in proofs}:return False
-        if not all(approved_adult(c,item) for item,proof in rows if proof['lot'] in anchors):return False
+        if not anchors or not anchors<={r['lot'] for r in proofs}:return set()
+        if not all(approved_adult(c,item) for item,proof in rows if proof['lot'] in anchors):return set()
     elif owner.get('source')=='verified-seller-version':
-        if owner.get('category')!='adult' or not owner.get('anchor_lots') or set(owner['anchor_lots'])!=explicit_seller_version(rows):return False
-    elif owner.get('source') not in ('family-review','pending-family-review','pending-family-batch'):return False
-    if any(owner.get(key)!=value for key,value in _evidence(rows).items()):return False
+        if owner.get('category')!='adult' or not owner.get('anchor_lots') or set(owner['anchor_lots'])!=explicit_seller_version(rows):return set()
+    elif owner.get('source') not in ('family-review','pending-family-review','pending-family-batch'):return set()
+    if any(owner.get(key)!=value for key,value in _evidence(rows).items()):return set()
+    return files
+
+
+def _matches_evidence(c,owner,rows):
+    files=_matching_files(c,owner,rows)
+    if not files:return False
     folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
     return all(albums.usable(folder,name) for name in files)
 
@@ -215,20 +228,34 @@ def extend_covered_catalog(c,family,owner):
     attach_confirmed_snapshot(c,family,list(latest.values()))
 
 
-def matches(c,interests,*,statuses=None,family_ids=None):
+def matches(c,interests,*,statuses=None,family_ids=None,promotional=None):
     """Computed category links, independent of the individual match index."""
     categories=[q for q in interests if q['kind']=='NSFW' and q.get('nsfw_confirmed_only') and not q.get('paused') and not q.get('sfw_only')]
     if not categories and statuses is None:return {}
-    result={};inventory=None
+    result={};owners={}
     for row in c.execute("SELECT key,value FROM metadata WHERE key LIKE 'family-category-owner:%'"):
+        family=row['key'].removeprefix('family-category-owner:')
+        if family_ids is not None and family not in family_ids:continue
         owner=json.loads(row['value']);reviewed=owner.get('catalog_snapshot')
         if owner.get('category') not in ('adult','excluded') or not reviewed:continue
         if owner['category']=='excluded' and statuses is None:continue
-        family=row['key'].removeprefix('family-category-owner:')
-        if family_ids is not None and family not in family_ids:continue
-        if inventory is None:inventory=_source_inventory(c)
-        current=_current(c,family,inventory)
-        if [proof for _,proof in current]!=reviewed or not _matches_evidence(c,owner,current):continue
+        owners[family]=owner
+    if not owners:return result
+    inventory=_source_inventory(c,owners)
+    folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+    if promotional is None:promotional=albums.promotional_frames(folder)
+    candidates=[]
+    originals=set()
+    for family,owner in owners.items():
+        current=_current(c,family,inventory,promotional=promotional)
+        if [proof for _,proof in current]!=owner['catalog_snapshot']:continue
+        files=_matching_files(c,owner,current)
+        if not files:continue
+        candidates.append((owner,current,files))
+        originals.update(files)
+    usable=albums.usable_files(folder,originals)
+    for owner,current,files in candidates:
+        if not files<=usable:continue
         for item,_ in current:
             if statuses is not None:statuses[item['lot']]=owner['category']
             if owner['category']!='adult':continue

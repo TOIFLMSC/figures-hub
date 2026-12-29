@@ -47,6 +47,7 @@ forum_inbox.py
 forum_transport.py
 identity_merge.py
 interest_art.py
+library_state.py
 local_extract.py
 manual_review.py
 markets.py

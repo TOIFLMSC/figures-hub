@@ -96,6 +96,7 @@ def main():
             load_service()
             from contextlib import closing
             with closing(Hub(path, permissions)) as hub:
+                hub.prime_library()
                 uvicorn.run(Portal(owner, path, hub=hub), host="127.0.0.1", port=19453,
                             workers=1, lifespan="off", proxy_headers=False, access_log=False,
                             ws="none", log_level="critical", server_header=False)
