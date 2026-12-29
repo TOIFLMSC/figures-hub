@@ -4,6 +4,7 @@ from contextlib import closing
 from pathlib import Path
 import json
 import math
+import os
 import random
 import re
 import secrets
@@ -746,9 +747,14 @@ def tick(folder):
 
 
 def watch(folder):
-    import msvcrt
     with (folder/LOCK).open('a+b') as lock:
-        lock.seek(0);msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        if os.name=='nt':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         while True:
             try:
                 status=tick(folder)

@@ -104,6 +104,17 @@ class BatchReviewTests(TestCase):
         with patch.object(batch_review,'ROUND','night-test'),patch.object(queue,'archived_cases',return_value={'a'}):
             self.assertEqual(sample_state(db,batch,Path('.'),{'a':dict(id='a')},identity_index={})['state'],'stale')
 
+    def test_watch_excludes_concurrent_worker_and_releases_lock(self):
+        folder=Path(self.enterContext(TemporaryDirectory()))
+        def attempt_second_worker(active):
+            with self.assertRaises(OSError):
+                batch_review.watch(active)
+            return [dict(state='applied')]
+        with patch.object(batch_review,'tick',side_effect=attempt_second_worker):
+            batch_review.watch(folder)
+        with patch.object(batch_review,'tick',return_value=[dict(state='applied')]):
+            batch_review.watch(folder)
+
     def test_watch_exits_after_all_groups_are_applied_or_manually_completed(self):
         folder=Path(self.enterContext(TemporaryDirectory()))
         pending=[dict(state='checking'),dict(state='applied')]
