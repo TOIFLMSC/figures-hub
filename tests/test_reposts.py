@@ -71,6 +71,28 @@ class RepostTests(TestCase):
         with s.db(self.path) as c:
             self.assertEqual(reposts.priority_keys(c),{d['key']})
             self.assertEqual(c.execute('SELECT count(*) FROM forum_inbox').fetchone()[0],2)
+            c.execute("CREATE UNIQUE INDEX forum_inbox_source ON forum_inbox(url) WHERE url<>''")
+            self.assertEqual(tuple(c.execute("SELECT id,album,url,history_url FROM forum_inbox WHERE id=11").fetchone()),
+                             (11,'11','',self.url))
+
+    def test_existing_dismissed_rows_compatible_with_legacy_index(self):
+        with s.db(self.path) as c:
+            c.executemany("INSERT INTO forum_inbox(id,album,url,state,dismissed) VALUES(?,?,?,?,?)",[
+                (11,'11',self.url,'В работе',1),(12,'12',self.url,'Ожидает',0)])
+        s.setup(self.path)
+        with s.db(self.path) as c:
+            c.execute("CREATE UNIQUE INDEX forum_inbox_source ON forum_inbox(url) WHERE url<>''")
+            self.assertEqual([p['id'] for p in reposts.pending(c)],[12])
+            self.assertTrue(reposts.dismiss(c,12))
+        self.poll(13)
+        self.poll(11)
+        s.setup(self.path)
+        with s.db(self.path) as c:
+            self.assertEqual([p['id'] for p in reposts.pending(c)],[13])
+            self.assertEqual([r[0] for r in c.execute("SELECT state FROM forum_inbox WHERE dismissed=1")],
+                             ['Отменено','Отменено'])
+            self.assertEqual([tuple(r) for r in c.execute("SELECT id,album,url,history_url FROM forum_inbox WHERE dismissed=1 ORDER BY id")],
+                             [(11,'11','',self.url),(12,'12','',self.url)])
 
     def test_pending_survives_restart_and_ordinary_import(self):
         self.poll()
@@ -431,6 +453,10 @@ class RepostTests(TestCase):
             self.assertFalse(s.rows(c,'interests'))
             self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key LIKE 'compare:%'").fetchone())
             self.assertFalse(c.execute("SELECT favorite FROM editions WHERE key=?",(removed['key'],)).fetchone()[0])
+            self.assertEqual(tuple(c.execute("SELECT dismissed,url,history_url FROM forum_inbox WHERE id=15").fetchone()),
+                             (1,'',removed['url']))
+            self.assertEqual(tuple(c.execute("SELECT dismissed,edition FROM forum_inbox WHERE id=16").fetchone()),
+                             (0,''))
             my_collection.favorite(c,removed['key'],True,enqueue=False,edition=True)
             my_collection.favorite(c,saved['key'],False,enqueue=False,edition=True)
         s.setup(self.path)
@@ -445,6 +471,10 @@ class RepostTests(TestCase):
         with s.db(self.path) as c:
             self.assertEqual([p['id'] for p in reposts.pending(c)],[12])
         self.assertFalse(forum_inbox.process(self.path))
+        self.poll(17,removed['url'])
+        with s.db(self.path) as c:
+            self.assertIn(removed['key'],reposts.priority_keys(c))
+            c.execute("CREATE UNIQUE INDEX forum_inbox_source ON forum_inbox(url) WHERE url<>''")
 
     def test_migration_and_legacy_readers(self):
         legacy=self.path.with_name('legacy.db')

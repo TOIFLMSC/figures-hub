@@ -17,6 +17,7 @@ def setup(c):
                             ('owned','INTEGER NOT NULL DEFAULT 0'),
                             ('variants',"TEXT NOT NULL DEFAULT ''"),
                             ('lease',"TEXT NOT NULL DEFAULT ''"),
+                            ('history_url',"TEXT NOT NULL DEFAULT ''"),
                             ('photo',"TEXT NOT NULL DEFAULT ''")):
         if name not in columns:
             c.execute(f'ALTER TABLE forum_inbox ADD COLUMN {name} {definition}')
@@ -26,13 +27,20 @@ def setup(c):
     c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS forum_inbox_active_source
                  ON forum_inbox(url) WHERE url<>'' AND dismissed=0""")
     c.execute('CREATE INDEX IF NOT EXISTS forum_inbox_album ON forum_inbox(album)')
-    if 'edition' not in columns:
-        _link_legacy_favorites(c)
+    c.execute(_RETIRE+" WHERE dismissed=1 AND (url<>'' OR state IN ('Ожидает','В работе'))")
+    if 'history_url' not in columns:
+        _link_legacy_favorites(c,bind='edition' not in columns)
 
 
-def _link_legacy_favorites(c):
+_RETIRE="""UPDATE forum_inbox SET dismissed=1,variants='',lease='',
+           history_url=CASE WHEN url<>'' THEN url ELSE history_url END,url='',
+           state=CASE WHEN state='Добавлено' THEN state ELSE 'Отменено' END"""
+
+
+def _link_legacy_favorites(c,*,bind):
     """Recover provenance once, without changing favorites, decisions or jobs."""
-    for number,url in c.execute("SELECT id,url FROM forum_inbox WHERE state='Добавлено' AND url<>''"):
+    for number,url in c.execute("""SELECT id,url FROM forum_inbox WHERE state='Добавлено'
+                                  AND url<>'' AND dismissed=0 AND edition=''"""):
         if not albums.POST.fullmatch(url):
             continue
         offers=[item for item,_ in _offers(c,url)]
@@ -41,8 +49,13 @@ def _link_legacy_favorites(c):
                                for item in offers):
             continue
         key=offers[0]['key']
-        if c.execute('SELECT 1 FROM editions WHERE key=? AND favorite=1',(key,)).fetchone():
+        favorite=c.execute('SELECT favorite FROM editions WHERE key=?',(key,)).fetchone()
+        if favorite and favorite[0] and bind:
             c.execute('UPDATE forum_inbox SET edition=? WHERE id=?',(key,number))
+        elif favorite and not favorite[0] and not c.execute("""SELECT 1 FROM family_members t
+                JOIN family_members m ON m.family=t.family JOIN editions e ON e.key=m.edition
+                WHERE t.edition=? AND e.favorite=1""",(key,)).fetchone():
+            c.execute(_RETIRE+" WHERE id=?",(number,))
 
 
 def available(c):
@@ -71,15 +84,14 @@ def pending(c):
 def dismiss(c,id):
     if not available(c):
         return False
-    return bool(c.execute("""UPDATE forum_inbox SET dismissed=1,variants='',lease=''
-                            WHERE id=? AND dismissed=0 AND edition='' AND state<>'Добавлено'""",
+    return bool(c.execute(_RETIRE+" WHERE id=? AND dismissed=0 AND edition='' AND state<>'Добавлено'",
                           (id,)).rowcount)
 
 
 def deactivate(c,keys):
     if not available(c):
         return
-    c.executemany("""UPDATE forum_inbox SET dismissed=1,variants='',lease='' WHERE dismissed=0 AND (edition=? OR edition IN (
+    c.executemany(_RETIRE+""" WHERE dismissed=0 AND (edition=? OR edition IN (
                          SELECT m.edition FROM family_members m
                          JOIN family_members removed ON removed.family=m.family
                          WHERE removed.edition=? AND NOT EXISTS (
