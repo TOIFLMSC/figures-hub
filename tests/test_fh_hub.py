@@ -271,6 +271,17 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(changed.headers["x-figures-library"], headers["X-Figures-Library"])
             self.assertTrue(all(g["favorite"] for g in changed.json()["library"]))
 
+    async def test_refresh_checks_existing_media_even_when_sqlite_is_idle(self):
+        with patch("fh_web.hub.monotonic", return_value=100):
+            first = (await self.request("state", {})).json()
+        request = dict(revision=first["revision"], reuseLibrary=True)
+        path = self.f.path.parent / 'media' / self.f.files[0]
+        path.write_bytes(b'corrupt')
+        with patch("fh_web.hub.monotonic", return_value=116):
+            refreshed = (await self.request("state", request)).json()
+        self.assertIn("library", refreshed)
+        self.assertEqual(refreshed['revision'], first['revision'])
+
     async def test_review_inputs_invalidate_a_warm_catalogue(self):
         from library_state import _signature
         with storage.db(self.f.path) as db:

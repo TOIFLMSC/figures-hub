@@ -143,6 +143,28 @@ function switchImage(img, path) {
   } else if (img.isConnected) visibleImages.observe(img);
 }
 
+async function fetchPhoto(path, image, signal) {
+  const read = async () => (await call("/photo/" + image.id, undefined, signal)).blob();
+  const current = () => !signal.aborted && images.get(path) === image && media[path] === image.id;
+  let blob;
+  try {
+    blob = await read();
+  } catch (error) {
+    const temporary = error.status === 408 || error.status >= 500 ||
+      error instanceof TypeError || error.name === "TimeoutError";
+    if (!temporary || !current()) throw error;
+    // Retry once for all cards sharing the photo, only while a frame still needs it.
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (!current()) return;
+    if (![...image.targets].some(img => img.isConnected && img.dataset.photo === path)) {
+      images.delete(path);
+      return;
+    }
+    blob = await read();
+  }
+  if (current()) image.url = URL.createObjectURL(blob);
+}
+
 async function loadImage(img) {
   const signal = requests.signal;
   const path = img.dataset.photo;
@@ -154,16 +176,14 @@ async function loadImage(img) {
   visibleImages.unobserve(img);
   let image = images.get(path);
   if (!image) {
-    image = {id};
+    image = {id, targets: new Set()};
     images.set(path, image);
-    image.pending = call("/photo/" + id, undefined, signal)
-      .then(res => res.blob()).then(blob => {
-        if (!signal.aborted && images.get(path) === image) image.url = URL.createObjectURL(blob);
-      }).catch(error => {
-        if (images.get(path) === image) images.delete(path);
-        throw error;
-      });
+    image.pending = fetchPhoto(path, image, signal).catch(error => {
+      if (images.get(path) === image) images.delete(path);
+      throw error;
+    }).finally(() => { delete image.targets; });
   }
+  image.targets?.add(img);
   try {
     await image.pending;
     if (!signal.aborted && images.get(path) === image && img.dataset.photo === path && img.isConnected) {

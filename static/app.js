@@ -380,7 +380,7 @@ function updatePending(){
   const count=pendingCount(state)
   $('#pendingJobs').innerHTML=count?' <a href="#jobs" class="link">Заданий в работе · '+count+'</a>':''
 }
-function gallery(background=false){
+function gallery(background=false,mediaChanged=false){
   const once=page==='search', library=page==='library'
   let q=once?(state.searches.find(q=>q.id===search)||state.searches[0]):state.interests.find(q=>q.id===interest)
   if(once)search=q?.id
@@ -460,7 +460,7 @@ function gallery(background=false){
         const g={...best,favorite:full?.favorite??best.favorite,detailGroup:selected||best,options:variants?.length>1?variants:undefined}
         const key=g.family_id||g.key, old=previous.get(key)
         const signature=JSON.stringify([g,collectionItem(g)])
-        if(old&&old.signature===signature){
+        if(old&&!mediaChanged&&old.signature===signature){
           $('.grid').append(old.node)
           continue
         }
@@ -495,7 +495,7 @@ function gallery(background=false){
   fill()
 }
 function reset(){phrase='';statusFilter='';collectionFilter='';order=''}
-function render(background=false){
+function render(background=false,mediaChanged=false){
   journal.screen?.abort()
   observer?.disconnect()
   const raw=location.hash.slice(1)
@@ -507,7 +507,7 @@ function render(background=false){
   if(page==='shops')shopsPage()
   else if(page==='interests')interestsPage()
   else if(page==='jobs'){journal.screen=new AbortController();jobsPage()}
-  else gallery(background)
+  else gallery(background,mediaChanged)
   if(deep!=null){
     const [id,query='']=deep.split('?');const target=state.familyRedirects?.[id]||id
     const group=modelOptions(state.library).find(g=>g.family_id===target||g.key===target)
@@ -557,7 +557,7 @@ async function reload(background=false){
     state=data
     if(redraw){
       const position=scrollY
-      render(background)
+      render(background,mediaChanged)
       if(background&&$('.grid'))scrollTo(0,position)
     }else if(updateJobs)updatePending()
   }catch(error){

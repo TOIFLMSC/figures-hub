@@ -1,10 +1,10 @@
 """One library projection per app and database, independent of worker ticks."""
 import hashlib
 import marshal
+import os
 import secrets
 from pathlib import Path
 from threading import Lock, Thread
-import time
 
 import albums
 import comparisons
@@ -47,12 +47,23 @@ def _signature(c, folder):
             digest.update(marshal.dumps(row, 2))
     digest.update(now()[:10].encode())
     digest.update(marshal.dumps(sorted(albums.promotional_frames(folder)), 2))
+    # Editing a file in place need not change its directory timestamp.
+    # Directory enumeration supplies file metadata without decoding originals.
     for name in (".fingerprints", ".detail-v1", ""):
+        digest.update(marshal.dumps(name, 2))
         try:
-            stamp = (folder / "media" / name).stat().st_mtime_ns
+            with os.scandir(folder / "media" / name) as entries:
+                for entry in entries:
+                    filename = entry.name.removesuffix(".json") if name == ".fingerprints" else entry.name
+                    if albums.FILE.fullmatch(filename):
+                        info = entry.stat(follow_symlinks=False)
+                        digest.update(marshal.dumps((entry.name, info.st_mode, info.st_size,
+                                                     info.st_mtime_ns, info.st_ctime_ns), 2))
+        except FileNotFoundError:
+            digest.update(b"missing")
         except OSError:
-            stamp = None
-        digest.update(marshal.dumps(stamp, 2))
+            # Incomplete metadata must not authorize reuse of an older snapshot.
+            return None
     return digest.digest()
 
 
@@ -69,7 +80,6 @@ class Projection:
         self.remote = remote
         self.lock = Lock()
         self.signature = self.value = None
-        self.expires = 0
 
     def prime(self):
         """Prepare the first catalogue in process memory, without creating grants."""
@@ -89,7 +99,7 @@ class Projection:
     def read(self, c, shops, fx, parcels):
         with self.lock:
             signature = _signature(c, self.folder)
-            if self.signature == signature and time.monotonic() < self.expires:
+            if signature is not None and self.signature == signature:
                 return self.value
             library = Library(stores.describe_costs(storage.library(c), shops))
             for group in library:
@@ -107,6 +117,4 @@ class Projection:
             routing = forum.report_routes(c) if forum.config(c) else None
             self.value = (library, coverage, routing)
             self.signature = signature
-            # Bound reuse for out-of-band replacements of individual media sidecars.
-            self.expires = time.monotonic() + 60
             return self.value

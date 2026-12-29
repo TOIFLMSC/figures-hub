@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 from threading import Lock
+from time import monotonic
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -205,10 +206,13 @@ class Hub:
             previous = None
             if action == "state":
                 previous = params.get("previous_grants")
-                accepted = params.get("previous_library") if params.get("reuseLibrary") else None
+                last = params.get("previous_library")
+                accepted = last if params.get("reuseLibrary") else None
                 requested = params.get("revision")
                 revision = self.observer.execute("PRAGMA data_version").fetchone()[0]
-                if requested == revision:
+                # Media changes outside SQLite and date-sensitive data must
+                # eventually reach a window even when all workers are idle.
+                if requested == revision and last and last[0] == revision and monotonic() - last[3] < 15:
                     return JSONResponse({"unchanged": True})
                 params = {}
             marker = storage.commit_guard.set(alive if action in self.actions else None)
@@ -231,7 +235,7 @@ class Hub:
                     grants.update((path, previous[path]) for path in accepted[2])
                 else:
                     library = project(rows, grants, previous=previous)
-                identity = (revision, generation, tuple(grants))
+                identity = (revision, generation, tuple(grants), monotonic())
             data = project(result, grants, previous=previous)
             if action == "state":
                 config = data["config"]

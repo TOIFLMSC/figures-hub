@@ -169,10 +169,16 @@ async function edit(page, remote) {
 }
 
 async function backgroundGallery(browser) {
-  let data, photos = 0, reuse = false, fail = false, lastBody;
+  let data, photos = 0, reuse = false, fail = false, lastBody, failPhoto = false;
   const page = await pageFor(browser, 1280, 850, origin, (request, reply) => {
     const path = new URL(request.url()).pathname;
-    if (path.startsWith("/photo/")) photos++;
+    if (path.startsWith("/photo/")) {
+      photos++;
+      if (failPhoto) {
+        failPhoto = false;
+        reply.status = 503;
+      }
+    }
     if (path !== "/hub" || request.postDataJSON().action !== "state") return;
     lastBody = request.postDataJSON().body;
     if (fail) {
@@ -183,6 +189,10 @@ async function backgroundGallery(browser) {
       assert.equal(reply.status, 200);
       data = JSON.parse(reply.body);
       const sample = data.library.find(g => g.offers[0].photos.length);
+      if (failPhoto) {
+        const offer = sample.offers[0];
+        sample.offers = [{...offer, photos: offer.photos.slice(0, 1), gallery_urls: [], gallery_cache: {}}];
+      }
       data.library = Array.from({length: 1000}, (_, i) => {
         const key = "edition-" + i, family_id = "family-" + i;
         const offers = sample.offers.map(d => ({...d, key, family_id, name: "Марин " + i}));
@@ -305,28 +315,41 @@ async function backgroundGallery(browser) {
   });
   assert.equal(await page.locator(".item .name").first().textContent(), "Марин · свежая версия");
   assert.equal(photos, requests);
+  await page.evaluate(() => scrollTo(0, 0));
   const path = await page.locator(".item img").first().getAttribute("data-photo");
   data.revision++;
   delete data.media[path];
   await page.evaluate(() => reload(true));
   assert.ok(await page.evaluate(url => !liveUrls.has(url), before.urls[0]));
   assert.equal(await page.locator('img[data-photo="' + path + '"][src]').count(), 0);
+  await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth);
+  const beforeRestore = photos;
   data.revision++;
   data.media[path] = Object.values(data.media)[0];
   await page.evaluate(() => reload(true));
-  await page.evaluate(() => scrollTo(0, 0));
   if (await page.locator(".item img").first().getAttribute("data-photo") !== path)
-    await page.locator(".photo-next").first().click();
+    await page.locator(".item").first().press("ArrowRight");
   await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth);
-  assert.equal(photos, requests + 1);
+  assert.equal(photos, beforeRestore + 1);
   await page.click("#devices");
   await page.click("#lock");
   await page.waitForSelector("[name=pin]");
   assert.equal(await page.evaluate(() => liveUrls.size), 0);
   data = undefined;
+  failPhoto = true;
+  const beforeRetry = photos;
   await page.fill("[name=pin]", credentials.pin);
-  await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth);
+  await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth, null, {timeout: 3000});
   assert.deepEqual(lastBody, {});
+  assert.equal(await page.locator(".photo-next").count(), 0);
+  assert.equal(photos, beforeRetry + 2);
+  reuse = true;
+  for (let i = 0; i < 2; i++) {
+    data.revision++;
+    await page.evaluate(() => reload(true));
+  }
+  assert.ok(await page.evaluate(() => document.querySelector(".item img")?.naturalWidth));
+  assert.equal(photos, beforeRetry + 2);
   await page.click("#devices");
   await page.click("#logout");
   await page.waitForSelector("[name=login]");
