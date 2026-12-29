@@ -26,6 +26,23 @@ def setup(c):
     c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS forum_inbox_active_source
                  ON forum_inbox(url) WHERE url<>'' AND dismissed=0""")
     c.execute('CREATE INDEX IF NOT EXISTS forum_inbox_album ON forum_inbox(album)')
+    if 'edition' not in columns:
+        _link_legacy_favorites(c)
+
+
+def _link_legacy_favorites(c):
+    """Recover provenance once, without changing favorites, decisions or jobs."""
+    for number,url in c.execute("SELECT id,url FROM forum_inbox WHERE state='Добавлено' AND url<>''"):
+        if not albums.POST.fullmatch(url):
+            continue
+        offers=[item for item,_ in _offers(c,url)]
+        keys={item['key'] for item in offers}
+        if len(keys)!=1 or any(item.get('photo_scope')=='shared' or item.get('identity_ambiguous')
+                               for item in offers):
+            continue
+        key=offers[0]['key']
+        if c.execute('SELECT 1 FROM editions WHERE key=? AND favorite=1',(key,)).fetchone():
+            c.execute('UPDATE forum_inbox SET edition=? WHERE id=?',(key,number))
 
 
 def available(c):

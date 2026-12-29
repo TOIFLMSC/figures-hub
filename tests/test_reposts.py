@@ -405,6 +405,47 @@ class RepostTests(TestCase):
             self.assertEqual(head,101)
             self.assertEqual([r['id'] for r in rows if r['has_caption']],[101])
 
+    def test_legacy_favorite_migration_and_interrupted_forwards(self):
+        with s.db(self.path) as c:
+            saved=self.store(c)
+            removed=self.store(c,name='Removed',url='https://t.me/figures/201')
+            mixed=self.store(c,name='Mixed',url='https://t.me/figures/202')
+            self.store(c,name='Second',url='https://t.me/figures/202')
+            for item in (saved,mixed):
+                my_collection.favorite(c,item['key'],True,enqueue=False,edition=True)
+            c.execute('DROP TABLE forum_inbox')
+            c.execute("CREATE TABLE forum_inbox(id INTEGER PRIMARY KEY,album TEXT,url TEXT,state TEXT,error TEXT DEFAULT '',attempt REAL DEFAULT 0)")
+            c.executemany("INSERT INTO forum_inbox(id,album,url,state) VALUES(?,?,?,?)",[
+                (11,'11',self.url,'Добавлено'),
+                (12,'12','https://t.me/figures/124','Нужна проверка'),
+                (13,'13','https://t.me/figures/125','В работе'),
+                (14,'14','https://t.me/figures/126','В работе'),
+                (15,'15',removed['url'],'Добавлено'),
+                (16,'16',mixed['url'],'Добавлено')])
+        s.setup(self.path)
+        with s.db(self.path) as c:
+            self.assertEqual(reposts.priority_keys(c),{saved['key']})
+            self.assertEqual([(p['id'],p['state']) for p in reposts.pending(c)],
+                             [(14,'Ожидает'),(13,'Ожидает'),(12,'Нужна проверка')])
+            self.assertFalse(s.rows(c,'jobs'))
+            self.assertFalse(s.rows(c,'interests'))
+            self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key LIKE 'compare:%'").fetchone())
+            self.assertFalse(c.execute("SELECT favorite FROM editions WHERE key=?",(removed['key'],)).fetchone()[0])
+            my_collection.favorite(c,removed['key'],True,enqueue=False,edition=True)
+            my_collection.favorite(c,saved['key'],False,enqueue=False,edition=True)
+        s.setup(self.path)
+        with s.db(self.path) as c:
+            self.assertFalse(reposts.priority_keys(c))
+            self.assertFalse(c.execute("SELECT favorite FROM editions WHERE key=?",(saved['key'],)).fetchone()[0])
+        for number in (125,126):
+            url=f'https://t.me/figures/{number}'
+            self.recheck.return_value=([dict(url=url,text='Publication')],[])
+            self.extract.return_value=(dict(self.item,url=url),'')
+            self.assertTrue(forum_inbox.process(self.path))
+        with s.db(self.path) as c:
+            self.assertEqual([p['id'] for p in reposts.pending(c)],[12])
+        self.assertFalse(forum_inbox.process(self.path))
+
     def test_migration_and_legacy_readers(self):
         legacy=self.path.with_name('legacy.db')
         with closing(sqlite3.connect(legacy)) as c,c:
