@@ -476,6 +476,29 @@ class RepostTests(TestCase):
             self.assertIn(removed['key'],reposts.priority_keys(c))
             c.execute("CREATE UNIQUE INDEX forum_inbox_source ON forum_inbox(url) WHERE url<>''")
 
+    def test_new_forward_replaces_unbound_legacy_row_only_after_replay_check(self):
+        with s.db(self.path) as c:
+            old=self.store(c)
+            self.store(c,name='Another figurine',character='Another')
+            my_collection.favorite(c,old['key'],True,enqueue=False,edition=True)
+            c.execute("INSERT INTO forum_inbox(id,album,url,state) VALUES(11,'old',?,'Добавлено')",(self.url,))
+        for number,album in ((11,'new'),(12,'old'),(13,'new')):
+            self.page.return_value=([dict(id=number,group=album,url=self.url)],number)
+            with s.db(self.path) as c:
+                s.remember(c,'forum:inbox-next',0)
+            self.assertTrue(forum_inbox.poll(self.path))
+            with s.db(self.path) as c:
+                row=c.execute("SELECT dismissed,url,history_url FROM forum_inbox WHERE id=11").fetchone()
+                if number!=13:
+                    self.assertEqual(tuple(row),(0,self.url,''))
+                    self.assertFalse(reposts.pending(c))
+                else:
+                    self.assertEqual(tuple(row),(1,'',self.url))
+                    self.assertEqual([(x['id'],x['state']) for x in reposts.pending(c)],[(13,'Нужна проверка')])
+                self.assertFalse(reposts.priority_keys(c))
+                self.assertEqual([r[0] for r in c.execute('SELECT key FROM editions WHERE favorite=1')],[old['key']])
+                self.assertFalse(s.rows(c,'jobs'))
+
     def test_migration_and_legacy_readers(self):
         legacy=self.path.with_name('legacy.db')
         with closing(sqlite3.connect(legacy)) as c,c:

@@ -51,10 +51,12 @@ def poll(path):
             return False
         for row in grouped.values():
             url=row['url']
-            if c.execute('SELECT 1 FROM forum_inbox WHERE album=?',(row['group'],)).fetchone():
+            if c.execute('SELECT 1 FROM forum_inbox WHERE id=? OR album=?',(row['id'],row['group'])).fetchone():
                 continue
             match=LINK.fullmatch(url)
             url='https://t.me/'+match[1].lower()+'/'+match[2] if match else ''
+            if url:
+                reposts.retire_unbound_history(c,url)
             state='Ожидает' if match else 'Нужна проверка'
             error='' if state=='Ожидает' else 'Не подтверждена публичная исходная публикация.'
             inserted=c.execute('INSERT OR IGNORE INTO forum_inbox(id,album,url,state,error) VALUES(?,?,?,?,?)',(row['id'],row['group'],url,state,error))

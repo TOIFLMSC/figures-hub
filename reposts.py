@@ -62,6 +62,12 @@ def available(c):
     return any(row[1]=='lease' for row in c.execute('PRAGMA table_info(forum_inbox)'))
 
 
+def retire_unbound_history(c,url):
+    """A new forward supersedes an old success without a known edition."""
+    c.execute(_RETIRE+""" WHERE url=? COLLATE NOCASE AND dismissed=0
+                         AND state='Добавлено' AND edition=''""",(url,))
+
+
 def pending(c):
     if not available(c):
         return []
