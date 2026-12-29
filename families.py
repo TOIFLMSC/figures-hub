@@ -402,28 +402,57 @@ def presentation_cover(c,family,display):
     return display['cover']
 
 
-def apply_presentation(c,group,member):
-    from storage import meta
-    display=meta(c,'owner-family-presentation:'+member['family'],{})
+def _apply_display(c,group,family,display,label,covers):
     if display:
         group['family_name']=display['title']
-        cover=presentation_cover(c,member['family'],display)
+        if family not in covers:covers[family]=presentation_cover(c,family,display)
+        cover=covers[family]
         if cover:
             group['family_cover']='/api/media/'+cover
             group['family_cover_kind']=display.get('cover_kind','photo')
-    label=meta(c,'owner-variant-label:'+member['edition'])
     if label:group['variant_label']=label
 
 
-def annotate(c,groups):
+def apply_presentation(c,group,member):
+    from storage import meta
+    display=meta(c,'owner-family-presentation:'+member['family'],{})
+    label=meta(c,'owner-variant-label:'+member['edition'])
+    _apply_display(c,group,member['family'],display,label,{})
+
+
+def library_presentations(c,editions):
+    """Resolve membership and owner overrides once for both library annotation passes."""
+    members={r['edition']:r for r in c.execute("""SELECT m.edition,m.family,m.variant,f.name,
+            p.value AS presentation,l.value AS label
+        FROM family_members m JOIN figure_families f ON f.id=m.family
+        LEFT JOIN metadata p ON p.key='owner-family-presentation:'||m.family
+        LEFT JOIN metadata l ON l.key='owner-variant-label:'||m.edition
+        WHERE m.edition IN (SELECT value FROM json_each(?))""",(json.dumps(list(editions)),))}
+    result={}
+    covers={}
+    for key in editions:
+        member=members.get(key)
+        if member is None:
+            result[key]=dict(family_id=key,variant_id=key,family_name='')
+            apply_presentation(c,result[key],dict(family=key,edition=key))
+            continue
+        family=member['family']
+        values=dict(family_id=family,variant_id=member['variant'],family_name=member['name'])
+        display=json.loads(member['presentation']) if member['presentation'] is not None else None
+        label=json.loads(member['label']) if member['label'] is not None else None
+        _apply_display(c,values,family,display,label,covers)
+        result[key]=values
+    return result
+
+
+def annotate(c,groups,presentations=None):
     from domain import dispatch_label
+    if presentations is None:presentations=library_presentations(c,[g['key'] for g in groups])
     for g in groups:
-        m=membership(c,g['key'])
-        g.update(family_id=m['family'],variant_id=m['variant'],family_name=m['name'])
-        apply_presentation(c,g,m)
+        g.update(presentations[g['key']])
         for d in g['offers']:
             if route:=dispatch_label(d):d['dispatch_label']=route
-            d.update(family_id=m['family'],variant_id=m['variant'],family_name=g['family_name'])
+            d.update(family_id=g['family_id'],variant_id=g['variant_id'],family_name=g['family_name'])
             for field in ('family_cover','family_cover_kind','variant_label'):
                 if field in g:d[field]=g[field]
             catalog=catalog_parts(d)

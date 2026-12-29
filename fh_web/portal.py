@@ -62,6 +62,8 @@ class Window:
     sleeping: bool = False
     tasks: set = field(default_factory=set)
     grants: dict = field(default_factory=dict)
+    photo_names: dict = field(default_factory=dict)
+    library_identity: tuple | None = None
     timer: asyncio.TimerHandle | None = None
     cards: list | None = None
     load: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -536,6 +538,7 @@ class Portal:
             if window.state_task is None:
                 # Only the current window can reuse its grants for retained photos.
                 operation[1]["previous_grants"] = window.grants
+                operation[1]["previous_library"] = window.library_identity
                 window.state_task = asyncio.create_task(asyncio.to_thread(
                     self.hub.execute, action, operation, alive))
             task = window.state_task
@@ -554,6 +557,8 @@ class Portal:
         response, grants = result
         if action == "state":
             window.grants = grants
+            window.photo_names = {grant: path for path, grant in grants.items()}
+            window.library_identity = response.library_identity
             return ({"type": "http.response.start", "status": 200, "headers": response.raw_headers},
                     response.body)
         return response
@@ -583,7 +588,8 @@ class Portal:
             return JSONResponse(library.page(window.cards, query, favorite, collection, offset, window.grants))
 
     async def photo(self, req, window, grant):
-        name = next((n for n, value in window.grants.items() if value == grant), None)
+        name = (window.photo_names.get(grant) if self.hub else
+                next((n for n, value in window.grants.items() if value == grant), None))
         if not name:
             return Response(status_code=404)
         if self.hub:

@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from domain import Settings, Shop, now, norm, accepts, score, digest
 from worker import Worker, config
 import storage as s
+from library_state import Projection
 import reposts
 import collection_sources
 import sale_policy
@@ -41,7 +42,6 @@ import edition_checks
 import private_config
 import vk_bridge
 import exchange
-import parcel_reference
 import vk_dataset
 import tg_history
 import nsfw_policy
@@ -234,6 +234,7 @@ def vk_monitor_allowed(c):
 def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset()):
     queue=not remote or 'jobs' in permissions
     paths={False:folder/'personal.sqlite',True:folder/'practice.sqlite'}
+    projections={demo:Projection(path,remote) for demo,path in paths.items()}
     login=qr_auth.build_router(folder) if not remote else None
     @asynccontextmanager
     async def lifespan(app):
@@ -245,6 +246,7 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
             s.setup(path)
             if background:
                 w=Worker(path,mode)
+                if not mode:projections[mode].prime()
                 workers.append(w)
                 w.thread.start()
                 if not mode:
@@ -578,8 +580,10 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
         return FileResponse(image,headers={'X-Content-Type-Options':'nosniff',
                                            'Cross-Origin-Resource-Policy':'same-origin'})
 
+    app.state.prime_library=projections[False].prime
+
     @app.get('/api/state')
-    def state(demo:bool=False):
+    def state(demo:bool=False, request:Request=None):
         with s.db(paths[demo],read_only=True) as c:
             def public(kind):
                 if remote and kind=='reports':
@@ -600,25 +604,19 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
             scoped=collection_sources.policy(c) is not None
             sources=[src['url'] for shop in collection_sources.shops(c,shops) for src in shop['sources']
                      if src['role'] not in ('Правила','Отзывы')]
-            library=stores.describe_costs(s.library(c),shops)
             fx=s.meta(c,'exchange:rates',{})
             parcels=s.meta(c,'parcel:references',[])
-            for group in library:
-                for item in group['offers']:
-                    exchange.describe(item,fx)
-                    parcel_reference.attach(item,parcels)
-                    item['parcel_examples']=parcel_reference.comparable(item,parcels)
-                    if item.get('parcel_reference') or item.get('parcel_examples'):
-                        item['costs']=__import__('tariffs').describe(item,shops)
-            coverage_sources=comparisons.describe(c,library,compact=remote)
+            library,coverage_sources,routing=projections[demo].read(c,shops,fx,parcels)
             searches=public('searches')
             for search in searches:
                 search['results']=[d for d in search.get('results',[]) if sale_policy.active_result(c,d)]
+            fingerprints={}
+            excluded=albums.promotional_frames(folder) if searches else set()
             for search in searches:
                 s.annotate_source_photos(search.get('results',[]))
                 families.annotate_search(c,search.get('results',[]))
                 for item in search.get('results',[]):
-                    s.annotate_gallery_media(c,item)
+                    s.annotate_gallery_media(c,item,folder,excluded,fingerprints)
                     edition_checks.annotate(item)
                     item['costs']=__import__('tariffs').describe(item,shops)
                     exchange.describe(item,fx)
@@ -635,7 +633,7 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
                 present=private_config.account_presence()
                 for key in ('telegram','bot'):
                     settings[key]=settings[key] or present[key]
-            return dict(watchpilot=watchpilot.report(c) if not demo else None,
+            result=dict(watchpilot=watchpilot.report(c) if not demo else None,
                     config=dict(settings,used=stats['dailyCharged'],
                       collectionSources=sources if scoped else None,
                       **({'coverageSources':coverage_sources,'permissions':sorted(permissions)} if remote else {}),
@@ -655,13 +653,19 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
                       exchange=fx if not demo else {},
                       qr=not remote and not demo and qr_auth.configured(),botTest=None if remote else s.meta(c,'bot_test'),markets=markets.catalog(''),
                       alerts=not demo and os.getenv('FIGURES_HUB_ALERTS')=='1' and not s.meta(c,'notifications:hold',False),
-                      notificationsHeld=not demo and s.meta(c,'notifications:hold',False),notificationSettings=notifications.report(c),forum=forum.report(c) if not demo else None,stats=stats,
+                      notificationsHeld=not demo and s.meta(c,'notifications:hold',False),notificationSettings=notifications.report(c),forum=forum.report(c,routing=routing) if not demo else None,stats=stats,
                       limit=budget.daily_cap(c),schedule=schedule.read(c),ceiling=budget.caps()[0],error=s.meta(c,'tg_error','')),
                     shops=shops,reports=public('reports'),interests=interests,searches=searches,
                     jobCounts={r[0]:r[1] for r in c.execute("SELECT json_extract(value,'$.state'), count(*) FROM records WHERE kind='jobs' GROUP BY 1")},
                     jobs=[{k:v for k,v in j.items() if k!='posts'} for j in sorted(s.rows(c,'jobs'),key=lambda j:{'В работе':0,'В очереди':1}.get(j['state'],2))[:80]],notices=events,library=library,
                     pendingFavorites=pending_favorites(c) if not demo else [],
                     familyRedirects=families.redirect_map(c),collection=my_collection.report(c))
+        if remote or request is None:
+            return result
+        if request.headers.get('x-figures-library')==library.generation:
+            del result['library']
+            result['reuseLibrary']=True
+        return JSONResponse(result,headers={'X-Figures-Library':library.generation,'Cache-Control':'no-store'})
 
     def pending_favorites(c):
         items=reposts.pending(c)

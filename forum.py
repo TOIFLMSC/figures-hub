@@ -736,13 +736,17 @@ def link(chat,message,topic=None):
     return ''
 
 
-def report(c):
+def report_routes(c):
+    topics,desired=inventory(c)
+    return topics,{k for k,v in desired.items() if k[0]==FAVORITES or _eligible(v)}
+
+
+def report(c,*,routing=None):
     cfg=config(c)
     if not cfg:
         return None
-    topics,desired=inventory(c)
+    topics,eligible=routing if routing is not None else report_routes(c)
     posts=_post_index(c)
-    eligible={k for k,v in desired.items() if k[0]==FAVORITES or _eligible(v)}
     rows=[]
     for row in c.execute('SELECT * FROM forum_topics ORDER BY title'):
         route=row['route'];count=sum(k[0]==route for k in eligible)

@@ -226,6 +226,75 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         final = (await self.request("state", {"revision": pending["revision"]})).json()
         self.assertEqual(final["jobs"][0]["state"], "Готово")
 
+    async def test_refresh_reuses_only_accepted_window_and_current_library(self):
+        with patch.object(storage, 'library', wraps=storage.library) as build:
+            first = (await self.request("state", {})).json()
+            request = dict(revision=first["revision"], reuseLibrary=True)
+            with storage.db(self.f.path) as db:
+                storage.enqueue(db, "shops", first["shops"][0]["id"])
+            update = (await self.request("state", request)).json()
+            self.assertTrue(update["reuseLibrary"])
+            self.assertTrue(update["reuseMedia"])
+            self.assertNotIn("media", update)
+            self.assertNotIn("library", update)
+            self.assertEqual(update["jobs"][0]["state"], "В очереди")
+            self.assertEqual(build.call_count, 1)
+            # The client may have discarded a background reply while editing.
+            retry = (await self.request("state", request)).json()
+            self.assertEqual(retry["library"], first["library"])
+            self.assertEqual(retry["media"], first["media"])
+            with storage.db(self.f.path) as db:
+                db.execute("UPDATE editions SET note='new note'")
+                db.execute("UPDATE albums SET files='[]'")
+            changed = (await self.request("state", dict(request, revision=retry["revision"]))).json()
+            self.assertEqual(changed["library"][0]["note"], "new note")
+            self.assertFalse(changed["media"])
+            self.assertEqual(build.call_count, 2)
+            for grant in first["media"].values():
+                self.assertEqual((await self.client.get("/photo/" + grant, headers=self.headers)).status_code, 404)
+            self.assertEqual((await self.request("state", dict(request, reuseLibrary=1))).status_code, 422)
+            self.assertEqual((await self.request("state", {"reuseLibrary": True})).status_code, 422)
+
+    async def test_local_generation_ignores_worker_ticks_but_tracks_catalogue(self):
+        local = app.create_app(self.f.path.parent, background=False)
+        async with gate.httpx.AsyncClient(base_url="http://127.0.0.1", transport=gate.httpx.ASGITransport(app=local)) as client:
+            first = await client.get("/api/state")
+            headers = {"X-Figures-Library": first.headers["x-figures-library"]}
+            self.assertEqual(len(first.json()["library"]), 4)
+            with storage.db(self.f.path) as db:
+                storage.remember(db, "forum:inbox-next", 1234)
+            self.assertTrue((await client.get("/api/state", headers=headers)).json()["reuseLibrary"])
+            self.assertIn("library", (await client.get("/api/state")).json())
+            with storage.db(self.f.path) as db:
+                db.execute("UPDATE editions SET favorite=1")
+            changed = await client.get("/api/state", headers=headers)
+            self.assertNotEqual(changed.headers["x-figures-library"], headers["X-Figures-Library"])
+            self.assertTrue(all(g["favorite"] for g in changed.json()["library"]))
+
+    async def test_refresh_checks_existing_media_even_when_sqlite_is_idle(self):
+        with patch("fh_web.hub.monotonic", return_value=100):
+            first = (await self.request("state", {})).json()
+        request = dict(revision=first["revision"], reuseLibrary=True)
+        path = self.f.path.parent / 'media' / self.f.files[0]
+        path.write_bytes(b'corrupt')
+        with patch("fh_web.hub.monotonic", return_value=116):
+            refreshed = (await self.request("state", request)).json()
+        self.assertIn("library", refreshed)
+        self.assertEqual(refreshed['revision'], first['revision'])
+
+    async def test_review_inputs_invalidate_a_warm_catalogue(self):
+        from library_state import _signature
+        with storage.db(self.f.path) as db:
+            previous = _signature(db, self.f.path.parent)
+            storage.save(db, 'nsfw_reviews', dict(state='pending'))
+            current = _signature(db, self.f.path.parent)
+            self.assertNotEqual(current, previous)
+            for prefix in ('feed:latest:', 'review-media:', 'photo-assignment:', 'compare:',
+                           'family-category-owner:', 'shared-gallery-owner:', 'owner-family-presentation:'):
+                storage.remember(db, prefix + 'test', 'changed')
+                previous, current = current, _signature(db, self.f.path.parent)
+                self.assertNotEqual(current, previous, prefix)
+
     async def test_busy_and_large_state(self):
         import gzip
         self.f.app.hub.busy.acquire()

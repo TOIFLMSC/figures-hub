@@ -29,6 +29,9 @@ function showSessions(open) {
 
 function hideHub() {
   initial = null;
+  revision = undefined;
+  media = {};
+  visibleImages?.disconnect();
   gateStyles.disabled = false;
   sheet.disabled = true;
   hub.hidden = true;
@@ -37,7 +40,7 @@ function hideHub() {
   if (ui("status")) ui("status").textContent = "";
   for (const dialog of hub.querySelectorAll("dialog[open]")) dialog.close();
   for (const img of hub.querySelectorAll("img[data-photo]")) img.removeAttribute("src");
-  for (const pending of images.values()) pending.then(url => URL.revokeObjectURL(url)).catch(() => {});
+  for (const image of images.values()) if (image.url) URL.revokeObjectURL(image.url);
   images.clear();
 }
 
@@ -60,7 +63,6 @@ async function mountHub() {
     if (mounted) {
       sheet.disabled = false;
       showSessions(false);
-      for (const img of hub.querySelectorAll("img[data-photo]")) visibleImages.observe(img);
       window.figuresHub.reload();
       return;
     }
@@ -85,8 +87,11 @@ async function mountHub() {
     visibleImages = new IntersectionObserver(entries => {
       for (const entry of entries) if (entry.isIntersecting) loadImage(entry.target);
     }, {rootMargin: "250px"});
-    photoObserver = new MutationObserver(() => {
-      for (const img of hub.querySelectorAll("img[data-photo]:not([src])")) visibleImages.observe(img);
+    photoObserver = new MutationObserver(records => {
+      for (const record of records) {
+        for (const node of record.removedNodes) trackPhotos(node, false);
+        for (const node of record.addedNodes) trackPhotos(node, true);
+      }
     });
     photoObserver.observe(hub, {childList: true, subtree: true});
     for (const code of source.scripts) {
@@ -115,37 +120,80 @@ async function mountHub() {
   }
 }
 
+function trackPhotos(node, added) {
+  if (node.nodeType !== Node.ELEMENT_NODE) return;
+  function track(img) {
+    if (!added && !img.isConnected) visibleImages.unobserve(img);
+    else if (added && img.isConnected && !img.hasAttribute("src")) switchImage(img, img.dataset.photo);
+  }
+  if (node.matches("img[data-photo]")) track(node);
+  else for (const img of node.querySelectorAll("img[data-photo]")) track(img);
+}
+
 function switchImage(img, path) {
   if (img.dataset.photo !== path) {
     img.removeAttribute("src");
     img.dataset.photo = path;
   }
-  if (!img.hasAttribute("src")) visibleImages.observe(img);
+  if (img.hasAttribute("src")) return;
+  const cached = images.get(path);
+  if (cached?.url) {
+    img.hidden = false;
+    img.src = cached.url;
+  } else if (img.isConnected) visibleImages.observe(img);
+}
+
+async function fetchPhoto(path, image, signal) {
+  const read = async () => (await call("/photo/" + image.id, undefined, signal)).blob();
+  const current = () => !signal.aborted && images.get(path) === image && media[path] === image.id;
+  let blob;
+  try {
+    blob = await read();
+  } catch (error) {
+    const temporary = error.status === 408 || error.status >= 500 ||
+      error instanceof TypeError || error.name === "TimeoutError";
+    if (!temporary || !current()) throw error;
+    // Retry once for all cards sharing the photo, only while a frame still needs it.
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (!current()) return;
+    if (![...image.targets].some(img => img.isConnected && img.dataset.photo === path)) {
+      images.delete(path);
+      return;
+    }
+    blob = await read();
+  }
+  if (current()) image.url = URL.createObjectURL(blob);
 }
 
 async function loadImage(img) {
   const signal = requests.signal;
   const path = img.dataset.photo;
   const id = Object.hasOwn(media, path) && media[path];
-  if (!id || signal.aborted || leaving || suspended) {
+  if (!img.isConnected || !id || signal.aborted || leaving || suspended) {
     if (!id) img.hidden = true;
     return;
   }
   visibleImages.unobserve(img);
-  if (!images.has(id)) {
-    images.set(id, call("/photo/" + id, undefined, signal)
-      .then(res => res.blob()).then(blob => URL.createObjectURL(blob)));
+  let image = images.get(path);
+  if (!image) {
+    image = {id, targets: new Set()};
+    images.set(path, image);
+    image.pending = fetchPhoto(path, image, signal).catch(error => {
+      if (images.get(path) === image) images.delete(path);
+      throw error;
+    }).finally(() => { delete image.targets; });
   }
+  image.targets?.add(img);
   try {
-    const url = await images.get(id);
-    if (!signal.aborted && img.dataset.photo === path && img.isConnected) {
+    await image.pending;
+    if (!signal.aborted && images.get(path) === image && img.dataset.photo === path && img.isConnected) {
       img.hidden = false;
-      img.src = url;
+      img.src = image.url;
     }
   } catch (error) {
     if (signal.aborted) return;
     if (error.status === 401) exit();
-    else if (img.dataset.photo === path) img.dispatchEvent(new Event("error"));
+    else if (media[path] === id && img.isConnected && img.dataset.photo === path) img.dispatchEvent(new Event("error"));
   }
 }
 
@@ -180,6 +228,7 @@ function confirmAction(label, signal) {
 
 async function hubRequest(action, body = {}) {
   const signal = requests.signal;
+  const background = action === "state" && body.background;
   async function send(data) {
     try {
       const response = await call("/hub", data, signal);
@@ -202,14 +251,15 @@ async function hubRequest(action, body = {}) {
     if (signal.aborted) throw new Error("Сеанс приостановлен.");
     return data;
   }
-  if (action === "state" && body.background) body = revision === undefined ? {} : {revision};
+  if (background) body = revision === undefined ? {} : {revision, reuseLibrary: true};
   const params = {action, body};
   const limit = action === "vk/import" ? 7999800 : 262000;
   if (new TextEncoder().encode(JSON.stringify(params)).length > limit) throw new Error("Слишком большой запрос. Сократите данные.");
   let result = await send(params);
   while (action === "state" && result.pending && !signal.aborted) {
-    if (ui("status")) ui("status").textContent = "Загружаем библиотеку…";
+    if (!background && ui("status")) ui("status").textContent = "Загружаем библиотеку…";
     await new Promise(resolve => setTimeout(resolve, 900));
+    if (signal.aborted) break;
     result = await send(params);
   }
   if (signal.aborted) throw new Error("Сеанс приостановлен.");
@@ -229,8 +279,26 @@ async function hubRequest(action, body = {}) {
 function acceptState(result) {
   revision = result.revision;
   delete result.revision;
+  if (result.reuseMedia === true) {
+    delete result.reuseMedia;
+    return false;
+  }
+  const previous = media;
   media = result.media;
   delete result.media;
-  for (const pending of images.values()) pending.then(url => URL.revokeObjectURL(url)).catch(() => {});
-  images.clear();
+  for (const [path, image] of images) {
+    if (media[path] === image.id) continue;
+    images.delete(path);
+    if (image.url) URL.revokeObjectURL(image.url);
+  }
+  const changed = Object.keys(previous).some(path => media[path] !== previous[path]) ||
+    Object.keys(media).some(path => !Object.hasOwn(previous, path));
+  if (changed) {
+    for (const img of hub.querySelectorAll("img[data-photo]")) {
+      const path = img.dataset.photo;
+      if (media[path] !== previous[path]) img.removeAttribute("src");
+      if (!img.hasAttribute("src")) switchImage(img, path);
+    }
+  }
+  return changed;
 }

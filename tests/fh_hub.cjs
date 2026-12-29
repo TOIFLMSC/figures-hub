@@ -12,7 +12,7 @@ const output = process.env.FH_REPORT;
 assert.ok(credentials && output && port > 0 && port <= 65535);
 const errors = [];
 
-async function pageFor(browser, width, height, host) {
+async function pageFor(browser, width, height, host, intercept = null) {
   const ctx = await browser.newContext({viewport: {width, height}, hasTouch: width < 1000,
     serviceWorkers: "block", reducedMotion: "reduce"});
   await ctx.route("**/*", async route => {
@@ -35,6 +35,7 @@ async function pageFor(browser, width, height, host) {
       req.on("error", reject);
       req.end(body);
     });
+    if (intercept) await intercept(request, reply);
     await route.fulfill(reply);
   });
   const page = await ctx.newPage();
@@ -167,10 +168,206 @@ async function edit(page, remote) {
   }
 }
 
+async function backgroundGallery(browser) {
+  let data, photos = 0, reuse = false, fail = false, lastBody, failPhoto = false;
+  const page = await pageFor(browser, 1280, 850, origin, (request, reply) => {
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/photo/")) {
+      photos++;
+      if (failPhoto) {
+        failPhoto = false;
+        reply.status = 503;
+      }
+    }
+    if (path !== "/hub" || request.postDataJSON().action !== "state") return;
+    lastBody = request.postDataJSON().body;
+    if (fail) {
+      reply.status = 503;
+      return;
+    }
+    if (!data) {
+      assert.equal(reply.status, 200);
+      data = JSON.parse(reply.body);
+      const sample = data.library.find(g => g.offers[0].photos.length);
+      if (failPhoto) {
+        const offer = sample.offers[0];
+        sample.offers = [{...offer, photos: offer.photos.slice(0, 1), gallery_urls: [], gallery_cache: {}}];
+      }
+      data.library = Array.from({length: 1000}, (_, i) => {
+        const key = "edition-" + i, family_id = "family-" + i;
+        const offers = sample.offers.map(d => ({...d, key, family_id, name: "Марин " + i}));
+        return {...sample, key, family_id, family_name: "Марин " + i, offers, archived: false};
+      });
+    }
+    reply.status = 200;
+    reply.headers["content-type"] = "application/json";
+    const payload = {...data};
+    if (reuse) {
+      delete payload.library;
+      delete payload.media;
+      payload.reuseLibrary = payload.reuseMedia = true;
+    }
+    reply.body = Buffer.from(JSON.stringify(payload));
+    reply.headers["content-length"] = String(reply.body.length);
+  });
+  await page.addInitScript(() => {
+    const interval = window.setInterval;
+    window.setInterval = (callback, delay, ...args) => delay === 2500 ? 0 : interval(callback, delay, ...args);
+    const create = URL.createObjectURL, revoke = URL.revokeObjectURL;
+    window.liveUrls = new Set();
+    URL.createObjectURL = blob => {
+      const url = create(blob);
+      liveUrls.add(url);
+      return url;
+    };
+    URL.revokeObjectURL = url => {
+      liveUrls.delete(url);
+      revoke(url);
+    };
+  });
+  await page.reload();
+  await login(page, credentials.code);
+  await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth);
+  const timings = await page.evaluate(() => {
+    let grouped = 0;
+    const original = modelOptions;
+    window.modelOptions = rows => {
+      grouped += rows.length;
+      return original(rows);
+    };
+    const input = document.querySelector("#phrase");
+    const times = [];
+    for (const value of ["М", "Ма", "Мар", "Мари", "Марин"]) {
+      input.value = value;
+      const start = performance.now();
+      input.dispatchEvent(new Event("input"));
+      times.push(Math.round(performance.now() - start));
+    }
+    window.modelOptions = original;
+    return {grouped, times};
+  });
+  assert.equal(timings.grouped, 5000);
+  console.log("Five filters on 1000 entries, ms", timings.times, "grouped rows", timings.grouped);
+  await page.fill("#phrase", "Марин");
+  await page.selectOption("#availability", "stock");
+  await page.locator("#phrase").blur();
+  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await page.waitForFunction(() => document.querySelectorAll(".item").length >= 40);
+  await page.evaluate(() => window.scrollTo(0, 1300));
+  await page.waitForFunction(() => [...document.querySelectorAll(".item img")].some(img =>
+    img.naturalWidth && img.getBoundingClientRect().top > 0 && img.getBoundingClientRect().top < 500));
+  const before = await page.evaluate(() => {
+    window.firstCard = document.querySelector(".item");
+    return {count: document.querySelectorAll(".item").length, scroll: scrollY, urls: [...liveUrls]};
+  });
+  const requests = photos;
+  reuse = true;
+  data.revision++;
+  data.shops[0].name = "Новый магазин";
+  await page.evaluate(() => reload(true));
+  assert.deepEqual(lastBody, {revision: data.revision - 1, reuseLibrary: true});
+  assert.equal(await page.evaluate(() => state.shops[0].name), "Новый магазин");
+  assert.ok(await page.evaluate(() => firstCard === document.querySelector(".item")), "Unrelated update replaced cards");
+  data.revision++;
+  data.jobs = [{state: "В работе"}];
+  await page.evaluate(() => reload(true));
+  assert.ok(await page.evaluate(() => firstCard === document.querySelector(".item")));
+  assert.match(await page.locator("#pendingJobs").textContent(), /· 1/);
+  before.scroll = await page.evaluate(() => scrollY);
+  reuse = false;
+  fail = true;
+  await assert.rejects(page.evaluate(() => reload(true)));
+  assert.ok(await page.evaluate(() => firstCard === document.querySelector(".item")));
+  fail = false;
+  data.revision++;
+  data.library[0].family_name = "Марин обновлена";
+  await page.evaluate(() => reload(true));
+  assert.equal(await page.locator(".item .name").first().textContent(), "Марин обновлена");
+  assert.equal(await page.inputValue("#phrase"), "Марин");
+  assert.equal(await page.inputValue("#availability"), "stock");
+  assert.equal(await page.locator(".item").count(), before.count);
+  assert.equal(await page.evaluate(() => scrollY), before.scroll);
+  assert.deepEqual(await page.evaluate(() => [...liveUrls]), before.urls);
+  assert.equal(photos, requests);
+  assert.ok(await page.evaluate(() => [...document.querySelectorAll(".item img")].filter(img => {
+    const rect = img.getBoundingClientRect();
+    return rect.bottom > 0 && rect.top < innerHeight;
+  }).every(img => img.naturalWidth && liveUrls.has(img.src))));
+  await page.evaluate(() => {
+    const api = figuresHub.api;
+    figuresHub.api = async (...args) => {
+      const response = await api(...args);
+      if (args[1]?.background) {
+        figuresHub.api = api;
+        await new Promise(resolve => { window.release = resolve; });
+      }
+      return response;
+    };
+    window.older = reload(true);
+  });
+  await page.waitForFunction(() => window.release);
+  data.revision++;
+  data.library[0].family_name = "Марин · свежая версия";
+  await page.evaluate(async () => {
+    await reload();
+    release();
+    await older;
+  });
+  assert.equal(await page.locator(".item .name").first().textContent(), "Марин · свежая версия");
+  assert.equal(photos, requests);
+  await page.evaluate(() => scrollTo(0, 0));
+  const path = await page.locator(".item img").first().getAttribute("data-photo");
+  data.revision++;
+  delete data.media[path];
+  await page.evaluate(() => reload(true));
+  assert.ok(await page.evaluate(url => !liveUrls.has(url), before.urls[0]));
+  assert.equal(await page.locator('img[data-photo="' + path + '"][src]').count(), 0);
+  await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth);
+  const beforeRestore = photos;
+  data.revision++;
+  data.media[path] = Object.values(data.media)[0];
+  await page.evaluate(() => reload(true));
+  if (await page.locator(".item img").first().getAttribute("data-photo") !== path)
+    await page.locator(".item").first().press("ArrowRight");
+  await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth);
+  assert.equal(photos, beforeRestore + 1);
+  await page.click("#devices");
+  await page.click("#lock");
+  await page.waitForSelector("[name=pin]");
+  assert.equal(await page.evaluate(() => liveUrls.size), 0);
+  data = undefined;
+  failPhoto = true;
+  const beforeRetry = photos;
+  await page.fill("[name=pin]", credentials.pin);
+  await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth, null, {timeout: 3000});
+  assert.deepEqual(lastBody, {});
+  assert.equal(await page.locator(".photo-next").count(), 0);
+  assert.equal(photos, beforeRetry + 2);
+  reuse = true;
+  for (let i = 0; i < 2; i++) {
+    data.revision++;
+    await page.evaluate(() => reload(true));
+  }
+  assert.ok(await page.evaluate(() => document.querySelector(".item img")?.naturalWidth));
+  assert.equal(photos, beforeRetry + 2);
+  await page.click("#devices");
+  await page.click("#logout");
+  await page.waitForSelector("[name=login]");
+  assert.equal(await page.evaluate(() => liveUrls.size), 0);
+  assert.equal(await page.locator(".item").count(), 0);
+  console.log("Background gallery: unrelated changes, stale replies, failures, filters, scroll, grants and lock");
+  await page.context().close();
+}
+
 async function run() {
   const browser = await chromium.launch({channel: "chrome", headless: true,
     args: ["--disable-background-networking", "--disable-sync", "--no-first-run"]});
   try {
+    if (process.env.FH_TEST_GALLERY === "1") {
+      await backgroundGallery(browser);
+      assert.deepEqual(errors, []);
+      return;
+    }
     for (const [name, width, height] of [["desktop", 1440, 900], ["tablet", 820, 1180]]) {
       const localPage = await pageFor(browser, width, height, local);
       const page = await pageFor(browser, width, height, origin);
@@ -178,6 +375,13 @@ async function run() {
       for (const [kind, p] of [["original", localPage], ["protected", page]]) {
         const click = selector => p.locator(selector).first().click();
         await p.locator(".item").first().waitFor();
+        if (kind === "original") {
+          assert.ok(await p.evaluate(async () => {
+            const library = state.library;
+            await reload(true);
+            return library === state.library && !Object.hasOwn(state, "libraryToken");
+          }));
+        }
         assert.equal(await p.locator("nav a").count(), 7);
         await shot(p, name + "-" + kind + "-library");
         await click('nav [href="#favorites"]');
