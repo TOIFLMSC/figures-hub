@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#faf9f6">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Figures Hub</title>
+  <link rel="manifest" href="/app.webmanifest">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <link rel="icon" href="/marin-16.png" sizes="16x16" type="image/png">
+  <link rel="icon" href="/marin-32.png" sizes="32x32" type="image/png">
+  <link rel="stylesheet" href="/access.css">
+  <script defer src="/access.js"></script>
+</head>
+<body>
+  <main id="gate">
+    <img src="/icon-180.png" alt="" width="64" height="64">
+    <h1>Figures Hub</h1>
+    <section id="login" aria-label="Вход"></section>
+    <p id="error" role="alert"></p>
+  </main>
+  <main id="app" hidden>
+    <header>
+      <h1>Figures Hub</h1>
+      <button id="devices">Устройства</button>
+      <button id="lock">Заблокировать</button>
+    </header>
+    <div id="views">
+      <section id="catalog" aria-label="Библиотека">
+        <form id="filters" role="search">
+          <label>Поиск по библиотеке<input type="search" name="query" maxlength="160" placeholder="Фигурка, персонаж, студия"></label>
+          <button type="submit">Найти</button>
+          <label><input type="checkbox" name="favorite">Избранное</label>
+          <label><input type="checkbox" name="collection">Коллекция</label>
+        </form>
+        <p id="total" role="status"></p>
+        <div id="cards"></div>
+        <button id="more" hidden>Показать ещё</button>
+      </section>
+      <section id="detail" aria-label="Фигурка" hidden>
+        <button id="back">К библиотеке</button>
+        <article id="figure"></article>
+      </section>
+    </div>
+    <section id="sessions" hidden aria-label="Устройства и выход">
+      <button id="close">Назад</button>
+      <h2>Устройства и выход</h2>
+      <div id="rows"></div>
+      <button id="logout">Выйти на этом устройстве</button>
+    </section>
+  </main>
+</body>
+</html>

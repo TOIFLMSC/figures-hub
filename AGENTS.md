@@ -13,20 +13,43 @@
 Никаких токенов, сессий, локальных БД, приватных списков, QR, отчётов с личными данными и журналов запросов в Git. Внешняя отправка и платные вызовы требуют разрешения владельца. Для ревью используйте изолированные тестовые данные.
 
 <!-- dev-agent-team:begin -->
-## Development agent team (0.1.0)
+## Development agent team (0.2.0)
 
-The main chat acts as ПРОГРЕСС. It owns implementation, integration, and the final verification. Follow this project's instructions and actual checks.
+The main thread is ПРОГРЕСС (gpt-6.3-astra, high, Standard by default). Honor user overrides. Own decisions, progress updates, integration, final checks and release. Handle small edits and routine work directly. For substantial work, create dedicated child threads for the relevant stages. Reuse the author for fixes. Only the coordinator delegates. Child threads return evidence and do not release.
 
-Handle simple lookups and small edits directly. For substantial changes, assign bounded specialist work where it adds value. The primary agent writes code; specialists investigate or review. Give each a question, exact scope, constraints, and observable evidence to return.
+Use up to 3 concurrent specialists within the actual runtime limit. Give each the original request, delegated freedom, agreed decisions, scope, baseline, constraints and acceptance checks. Share concise findings between threads. Start specialists with fresh context (fork_turns='none'). Prefer the project role. Otherwise pass its .codex/agents/dev-team-<role>.toml contract and explicitly set the listed model and reasoning effort when supported. Report missing capabilities.
 
-Use up to 3 concurrent specialists within the actual runtime limit.
-Prefer the project agent when selectable. Otherwise read its profile in `.codex/agents/dev-team-<role>.toml` and pass its read-only instructions. For Oracle and Reviewer, use a fresh context (`fork_turns='none'`) and explicitly set the listed model and reasoning effort when supported. Report if the requested model or independent review is unavailable.
+Delegate implementation and tests to the developer. Assign one writer per file. Parallelize independent scopes. Other specialists are read-only. For a small isolated coding task use gpt-6.2-sol medium if available.
 
-- **ТАЙГА** (`dev_team_finder`). Map a nontrivial execution or data path across files before implementation.
-- **МАЯК** (`dev_team_librarian`). Verify version-specific APIs, dependencies, or external behavior.
+- **ТАЙГА** (`dev_team_finder`, `gpt-6.2-sol`, `medium`). Map a nontrivial execution or data path across files before implementation.
+- **МАЯК** (`dev_team_librarian`, `gpt-6.3-astra`, `medium`). Verify version-specific APIs, dependencies, or external behavior.
 - **ИСКРА** (`dev_team_oracle`, `gpt-6.3-astra`, `high`). Resolve a consequential architecture tradeoff or diagnose a difficult failure.
-- **КОНТУР** (`dev_team_reviewer`, `gpt-6.3-astra`, `high`). Independently review a substantial change against its acceptance criteria.
-- **РУБИН** (`dev_team_designer`). Design or review a new screen or a substantial user-interface change.
+- **КОНТУР** (`dev_team_reviewer`, `gpt-6.3-astra`, `medium`). Independently review a substantial change against its acceptance criteria.
+- **РУБИН** (`dev_team_designer`, `gpt-6.2-sol`, `high`). Design or review a new screen or a substantial user-interface change.
+- **РАЗРАБОТЧИК** (`dev_team_developer`, `gpt-6.2-sol`, `high`). Implement a bounded feature or fix and its tests in an assigned child thread.
 
-Give the reviewer a fresh context, exact diff, expected behavior and checks. Ask for independent findings before sharing the author's conclusions.
+Give the independent reviewer the original goal, stable diff and checks before sharing author conclusions. For critical auth, payments or recovery use an independent gpt-6.3-astra high review with the same read-only contract, unless the user specifies otherwise. Reserve xhigh for exceptional complexity.
 <!-- dev-agent-team:end -->
+
+## Фоновые задачи в Windows
+
+Для фоновых задач из Codex выбирай `pythonw.exe` в том же окружении, где выполняется скрипт. Для задач приложения используй `.venv/Scripts/pythonw.exe`, для задач окружения vision — `data/nsfw-vision/venv/Scripts/pythonw.exe`. Сохраняй перенаправление журналов. При запуске из PowerShell дождись завершения через пайп и проверь `$LASTEXITCODE`.
+
+```powershell
+& $py -B $script 2>&1 | ForEach-Object { $_.ToString() }
+if ($LASTEXITCODE -ne 0) { throw "Python exited with $LASTEXITCODE" }
+```
+
+Для MCP и хуков сохраняй раздельные stdout и stderr. Для дочерних процессов через `subprocess` используй `creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)`. Для интерактивных команд с вводом и остановкой через Ctrl+C оставляй консольный Python.
+
+## Toinex · проверка проекта
+
+Для Figures Hub сохраняй фактическую привязку к библиотеке и обработчикам на ПК, включая штатные права управления и импорт VK. При изменении загрузки измеряй холодное и повторное открытие на сопоставимой по размеру библиотеке, фиксируй время до первых карточек и готовности к работе, число запросов и объём данных. Сравни локальный и реальный маршрут через VPS. Имитацию задержки отмечай отдельно. Не запускай платную обработку и рассылки для теста.
+
+При изменениях доступа, WebUI или поставки применяй общий стандарт Toinex. В рабочем пространстве владельца он находится в `News Hub/docs/superpowers/specs/toinex-standard.md` от корня Codex Projects. Если стандарт недоступен, укажи это. Перед сдачей проверь затронутые сценарии текущей сборки и укажи непроверенное.
+
+## Figures Hub · выпуск на домен
+
+Для завершённых доработок Figures Hub координатор по умолчанию создаёт PR, проводит независимое ревью и тестирование, устраняет замечания и проверяет итоговый коммит. После успешных проверок и CI влить PR и сразу выпустить проверенную версию без повторного запроса на деплой. Обновить затронутые рабочие обработчики на ПК и сайт anime-figures.toinex.com, выполнить необходимые перезапуски и проверить работу после выпуска. Если владелец ограничил задачу подготовкой, есть блокирующее замечание, не прошла проверка или требуется новое согласование вне действующей схемы, не переключать затронутую службу и сообщить причину.
+
+Следовать инструкции docs/fh-release.md из figure-lab/mvp. Сверять реально работающую сборку, согласованный состав, SHA-256 пакета, клиент после входа и откат. Сохранять PIN, семь прав и данные. Не применять исторические stage.py, каталоги candidate и переход на прежний просмотр.

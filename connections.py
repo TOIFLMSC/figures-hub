@@ -44,6 +44,9 @@ def bot_routes(path):
             raise HTTPException(409,'Настройте бота в личном профиле.')
         with lock:
             with s.db(path) as c:
+                import forum
+                if forum.active(c):
+                    raise HTTPException(409,'Рассылка настроена по темам Figures Hub.')
                 if s.meta(c,'bot_test'):
                     raise HTTPException(409,'Тестовая отправка уже выполнялась.')
                 s.remember(c,'bot_test',dict(time=now(),state='Отправка начата'))

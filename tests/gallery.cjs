@@ -20,8 +20,62 @@ const url='http://127.0.0.1:8787/'
      await route.fulfill({response,json})
    })
    await page.goto(url+'?demo=1')
+   const offers=await page.evaluate(()=>{
+     const item={shop_id:1,url:'https://t.me/shop/1',vendor:'First',price:100,deposit:50,currency:'RUB'}
+     const rows=[item,{...item,vendor:'First Shop'},{...item,url:'https://vk.ru/wall-1_1'},
+       {...item,dispatch_label:'Тайвань'},{...item,dispatch_label:'Китай'},{...item,shop_id:2}]
+     return modelOptions([{family_id:'figure',variant_id:'base',key:'offer',offers:rows}])[0].offers.length
+   })
+   assert.equal(offers,4)
+   const repeatCounts=await page.evaluate(()=>{
+     const a={lot:'1',url:'https://t.me/shop/1',shop_id:1,price:100,currency:'RUB'}
+     const b={...a,lot:'2',url:'https://t.me/shop/2',repeated_offer_of:'1'}
+     const group=offers=>modelOptions([{family_id:'f',key:'e',offers}])[0]
+     return [group([a,b]).offers.length,group([a,b]).photoOffers.length,group([b]).offers.length]
+   })
+   assert.deepEqual(repeatCounts,[1,2,1])
+   const changedCount=await page.evaluate(()=>{
+     const a={lot:'1',url:'https://t.me/shop/1',shop_id:1,price:100,currency:'RUB',confirmed_quote_member:true}
+     return modelOptions([{family_id:'f',key:'e',offers:[a,{...a,lot:'2',shipping:45}]}])[0].offers.length
+   })
+   assert.equal(changedCount,2)
+   const choices=await page.evaluate(()=>{
+     const shared={key:'a',variant_id:'a',lot:'choice',url:'https://vk.ru/wall-1_1',shop_id:1,price:100,currency:'RUB',
+       photos:['common.jpg'],
+       shared_variant_ids:['a','b'],shared_choice_label:'Подставка на выбор'}
+     const groups=['a','b'].map(id=>({family_id:'f',variant_id:id,key:id,offers:[
+       {...shared,key:id,variant_id:id,lot:id,photos:[id+'.jpg'],shop_id:2,url:'https://t.me/shop/1',shared_variant_ids:[]}
+     ]}))
+     groups[0].offers.push(shared)
+     const options=modelOptions(groups)[0].options
+     const counts=options.map(v=>v.offers.length)
+     const same=options.every(v=>v.offers.includes(shared))
+     const label=offerSellerLabel(shared)
+     const frames=albumFrames(shared,options[1]).map(f=>f.url)
+     const full=albumFrames(shared,{...options[1],includeShared:true}).map(f=>f.url)
+     groups[0].offers.pop()
+     const filtered=modelOptions(groups)[0].options.map(v=>v.offers.length)
+     return {counts,same,label,filtered,frames,full}
+   })
+   assert.deepEqual(choices.counts,[2,2])
+   assert(choices.same)
+   assert(choices.label.includes('Подставка на выбор'))
+   assert.deepEqual(choices.filtered,[1,1])
+   assert.deepEqual(choices.frames,['b.jpg'])
+   assert.deepEqual(choices.full,['b.jpg','common.jpg'])
    const card=page.locator('.card').first()
    await card.waitFor()
+   await page.evaluate(()=>{
+     const options=['Фрирен','Ферн'].map((character,i)=>({
+       key:'pair-'+i,offers:[{...state.library[0].offers[0],character,scale:'1/5',height_cm:39+i*4}]
+     }))
+     showEdition(options[0],options[0].offers[0],'',options)
+   })
+   const labels=page.locator('#panel .configuration label')
+   assert.match(await labels.first().innerText(),/Фрирен · 1\/5 · 39 см/)
+   await labels.last().click()
+   assert.match(await labels.last().innerText(),/Ферн · 1\/5 · 43 см/)
+   await page.locator('#panel .close').click()
    await card.hover()
    assert.equal(await card.locator('.photo-nav span').innerText(),'1 / 3')
    assert(!(await card.innerText()).includes('18+'))

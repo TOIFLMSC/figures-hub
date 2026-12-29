@@ -19,10 +19,11 @@ from urllib.parse import urlsplit
 
 
 class TelegramError(RuntimeError):
-    def __init__(self, message: str, *, retry_after: int | None = None, uncertain=False):
+    def __init__(self, message: str, *, retry_after: int | None = None, uncertain=False, message_id=None):
         super().__init__(message)
         self.retry_after = retry_after
         self.uncertain = uncertain
+        self.message_id = message_id
 
 
 _lock = threading.Lock()
@@ -217,6 +218,46 @@ def _targeted(source, aliases, cutoff, limit, cursor, *, paged):
     return _read(name, fetch)
 
 
+def history_page(source: str, cutoff: str | None, cursor: int | None=None, limit=100):
+    """Read a contiguous descending page of an explicitly selected channel."""
+    name,fixed=_source(source)
+    n=_limit(limit)
+    if cursor is not None and (type(cursor) is not int or not 0<cursor<2**31):
+        raise TelegramError("Неверная позиция исторического сбора Telegram.")
+    cutoff_dt=datetime.fromisoformat(cutoff) if cutoff else None
+    if cutoff_dt and not cutoff_dt.tzinfo:cutoff_dt=cutoff_dt.replace(tzinfo=_MOSCOW)
+
+    async def fetch(client,peer):
+        if fixed:
+            msg=await client.get_messages(peer,ids=fixed)
+            page=[msg] if msg and msg.id==fixed and (not cutoff_dt or msg.date>=cutoff_dt) else []
+            more=False
+        else:
+            params={'limit':n+1}
+            if cursor:params['offset_id']=cursor
+            page=[]
+            async for msg in client.iter_messages(peer,**params):
+                if cursor and msg.id>=cursor:
+                    raise TelegramError("Telegram вернул публикацию вне исторической страницы.")
+                if cutoff_dt and msg.date<cutoff_dt:break
+                if page and msg.id>=page[-1].id:
+                    raise TelegramError("Telegram вернул страницы в неожиданном порядке.")
+                page.append(msg)
+            more=len(page)>n
+            page=page[:n]
+        rows=[_post(name,msg) for msg in page if msg.raw_text and msg.raw_text.strip()]
+        if page:
+            # Only albums at page boundaries can have missing neighbours.
+            edges=[] if fixed else [m for m in (page[0],page[-1]) if m.grouped_id]
+            siblings=await _album_siblings(client,peer,edges) if edges else []
+            _attach_albums(rows,[*page,*siblings],peer)
+        return dict(posts=rows,cursor=page[-1].id if more else None,done=not more,
+                    messages=len(page),oldest=page[-1].date.astimezone(_MOSCOW).date().isoformat() if page else "",
+                    newest_id=page[0].id if page else None)
+
+    return _read(name,fetch)
+
+
 async def _album_siblings(client, peer, batch):
     """Only probe the bounded neighbourhood of known albums. Never fetch media."""
     positions = {}
@@ -314,7 +355,28 @@ def poll(source: str, cursor: int | None, limit=30) -> tuple[list[dict], int]:
     return _read(name, fetch)
 
 
-def album(source: str, post_id: int) -> list[bytes]:
+def acknowledge(source: str, cursor: int, expected_peer: int | None) -> dict:
+    """Confirm only a durable live-feed position, never all messages (max_id=0)."""
+    from telethon import functions
+    name, fixed = _source(source)
+    if fixed or type(cursor) is not int or not 0 < cursor < 2**31:
+        raise TelegramError("Нужен канал и сохранённая позиция чтения.")
+
+    async def confirm(client, peer):
+        if expected_peer is not None and peer.id != expected_peer:
+            raise TelegramError("Изменился идентификатор канала Telegram.")
+        if not await client.send_read_acknowledge(peer, max_id=cursor):
+            raise TelegramError("Telegram не принял отметку о прочтении.")
+        result = await client(functions.messages.GetPeerDialogsRequest([peer]))
+        for dialog in result.dialogs:
+            if getattr(dialog.peer, "channel_id", None) == peer.id and dialog.read_inbox_max_id >= cursor:
+                return dict(through=cursor, unread=dialog.unread_count, peer=peer.id)
+        raise TelegramError("Telegram не подтвердил позицию чтения в этом аккаунте.")
+
+    return _read(name, confirm)
+
+
+def album(source: str, post_id: int, *, expected_fingerprint: str | None = None) -> list[bytes]:
     """Fetch one post and related photos, never expanding a single-post permission."""
     name, fixed = _source(source)
     if type(post_id) is not int or not 0 < post_id < 2**31 or (fixed and fixed != post_id):
@@ -326,6 +388,10 @@ def album(source: str, post_id: int) -> list[bytes]:
         post = await client.get_messages(peer, ids=post_id)
         if not post or post.id != post_id or post.noforwards:
             return []
+        if expected_fingerprint:
+            from domain import digest
+            if digest(post.raw_text or '')!=expected_fingerprint:
+                raise TelegramError('Публикация изменилась после сбора.')
         messages = [post]
         if post.grouped_id and not fixed:
             messages.extend(await _album_siblings(client, peer, [post]))
@@ -368,7 +434,16 @@ def _photo_format(photo):
     return 'jpg', 'jpeg'
 
 
-def _payload(chat, text, image):
+def _reply(reply_to):
+    if reply_to is None:
+        return None
+    if type(reply_to) is not int or reply_to<=0:
+        raise TelegramError("Некорректный ID сообщения.")
+    return {"message_id":reply_to,"allow_sending_without_reply":False}
+
+
+def _payload(chat, text, image, reply_to=None, *, topic=None, quiet=False):
+    reply=_reply(reply_to)
     if not text.strip() or len(text) > (1024 if image else 4096):
         raise TelegramError("Проверьте длину сообщения для Telegram.")
     if isinstance(image, bytes):
@@ -376,7 +451,12 @@ def _payload(chat, text, image):
             raise TelegramError("Фотография превышает лимит Telegram.")
         boundary = secrets.token_hex(24)
         ext, mime = _photo_format(image)
+        reply_field=(f'--{boundary}\r\nContent-Disposition: form-data; name="reply_parameters"\r\n\r\n{json.dumps(reply)}\r\n' if reply else "")
+        topic_fields=(f'--{boundary}\r\nContent-Disposition: form-data; name="message_thread_id"\r\n\r\n{topic}\r\n' if topic else '')
+        if quiet:
+            topic_fields+=f'--{boundary}\r\nContent-Disposition: form-data; name="disable_notification"\r\n\r\ntrue\r\n'
         head = (
+            topic_fields + reply_field +
             f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat}\r\n'
             f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{text}\r\n'
             f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="photo.{ext}"\r\n'
@@ -394,6 +474,12 @@ def _payload(chat, text, image):
         fields = {"chat_id": chat, "caption": text, "photo": image}
     else:
         fields = {"chat_id": chat, "text": text, "link_preview_options": {"is_disabled": True}}
+    if reply:
+        fields["reply_parameters"]=reply
+    if topic:
+        fields['message_thread_id']=topic
+    if quiet:
+        fields['disable_notification']=True
     return json.dumps(fields).encode(), "application/json"
 
 
@@ -401,14 +487,22 @@ def _caption(text):
     if len(text.encode('utf-16-le')) <= 2048:
         return text
     # Keep the source link even if the description exceeds Telegram's caption size.
-    prefix, sep, tail = text.rpartition('\n')
-    if not sep or len(tail.encode('utf-16-le')) > 1900:
-        prefix, tail = text, ''
+    lines=text.splitlines()
+    tail_lines=[]
+    while lines and re.search(r"https://|http://",lines[-1]):
+        tail_lines.insert(0,lines.pop())
+    prefix,sep,tail=("\n".join(lines),"\n","\n".join(tail_lines)) if tail_lines else text.rpartition("\n")
+    if not sep:
+        prefix,tail=text,''
+    elif len(tail.encode('utf-16-le'))>1900:
+        tail='\n'.join(tail.splitlines()[-2:])
+        if len(tail.encode('utf-16-le'))>1900:
+            tail=tail.splitlines()[-1]
     limit = 2048 - len(('…\n'+tail).encode('utf-16-le'))
     return prefix.encode('utf-16-le')[:limit].decode('utf-16-le','ignore')+'…\n'+tail
 
 
-def _group_payload(chat, caption, photos):
+def _group_payload(chat, caption, photos,reply_to=None, *, topic=None, quiet=False):
     boundary = secrets.token_hex(24)
     media = []
     parts = []
@@ -416,13 +510,21 @@ def _group_payload(chat, caption, photos):
         header = f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"{extra}\r\n\r\n'
         parts.extend((header.encode(),data,b'\r\n'))
     field('chat_id',chat.encode())
-    if not caption:
+    if topic:
+        field('message_thread_id',str(topic).encode())
+    reply=_reply(reply_to)
+    if reply:
+        field('reply_parameters',json.dumps(reply).encode())
+    if not caption or quiet:
         field('disable_notification',b'true')
     for i, photo in enumerate(photos):
         name = f'frame{i}'
-        ext, mime = _photo_format(photo)
-        field(name,photo,f'; filename="{name}.{ext}"\r\nContent-Type: image/{mime}')
-        media.append(dict(type='photo',media='attach://'+name))
+        if isinstance(photo,str):
+            media.append(dict(type='photo',media=photo))
+        else:
+            ext, mime = _photo_format(photo)
+            field(name,photo,f'; filename="{name}.{ext}"\r\nContent-Type: image/{mime}')
+            media.append(dict(type='photo',media='attach://'+name))
     if caption:
         media[0]['caption']=caption
     field('media',json.dumps(media,ensure_ascii=False).encode())
@@ -430,14 +532,16 @@ def _group_payload(chat, caption, photos):
     return b''.join(parts),f'multipart/form-data; boundary={boundary}'
 
 
-def send(text: str, photo_url: str | bytes | list[bytes] | None = None) -> int:
+def send(text: str, photo_url: str | bytes | list[bytes|str] | None = None, *, reply_to=None) -> int:
     """Pin the recipient once. Never repeat a partially delivered album."""
     bot = _bot()
     if not bot:
         raise TelegramError("Не настроен бот Telegram или получатель.")
     token, chat = bot
+    _reply(reply_to)
     if isinstance(photo_url,list):
-        if not text.strip() or any(not isinstance(p,bytes) or not p or len(p)>10_000_000 for p in photo_url):
+        allowed=lambda p: isinstance(p,bytes) and bool(p) and len(p)<=10_000_000 or isinstance(p,str) and urlsplit(p).scheme=='https' and bool(urlsplit(p).hostname) and not urlsplit(p).username and not urlsplit(p).password
+        if not text.strip() or any(not allowed(p) for p in photo_url):
             raise TelegramError('Проверьте подпись и размер фотографий.')
         photos=list(dict.fromkeys(photo_url))
         if len(photos)>1:
@@ -446,12 +550,12 @@ def send(text: str, photo_url: str | bytes | list[bytes] | None = None) -> int:
                 # With 11 left use 9+2, so all parts are valid media groups.
                 n=9 if len(photos)==11 else 10
                 batch,photos=photos[:n],photos[n:]
-                body,kind=_group_payload(chat,_caption(text) if first is None else '',batch)
+                body,kind=_group_payload(chat,_caption(text) if first is None else '',batch,reply_to or first)
                 try:
                     mid=_request(token,'sendMediaGroup',body,kind,len(batch))
                 except TelegramError:
                     if first is not None:
-                        raise TelegramError('Альбом передан частично.',uncertain=True) from None
+                        raise TelegramError('Альбом передан частично.',uncertain=True,message_id=first) from None
                     raise
                 if first is None:
                     first=mid
@@ -459,12 +563,12 @@ def send(text: str, photo_url: str | bytes | list[bytes] | None = None) -> int:
         photo_url=photos[0] if photos else None
     if photo_url:
         text=_caption(text)
-    body, content_type = _payload(chat, text, photo_url)
+    body, content_type = _payload(chat, text, photo_url,reply_to)
     method = "sendPhoto" if photo_url else "sendMessage"
     return _request(token,method,body,content_type)
 
 
-def _request(token,method,body,content_type,count=1):
+def _request(token,method,body,content_type,count=1,*,return_ids=False):
     conn = http.client.HTTPSConnection("api.telegram.org", timeout=60 if count>1 else 20)
     try:
         conn.request("POST", f"/bot{token}/{method}", body, {"Content-Type": content_type})
@@ -475,15 +579,75 @@ def _request(token,method,body,content_type,count=1):
                 rows=result["result"]
                 if len(rows)!=count or not all(m.get('message_id') for m in rows):
                     raise TelegramError('Не все фотографии подтверждены Telegram.',uncertain=True)
-                return int(rows[0]['message_id'])
-            return int(result["result"]["message_id"])
+                ids=[int(record['message_id']) for record in rows]
+                return ids if return_ids else ids[0]
+            mid=int(result['result']['message_id'])
+            return [mid] if return_ids else mid
         retry = result.get("parameters", {}).get("retry_after")
-        raise TelegramError("Telegram отклонил уведомление.",
+        description=str(result.get('description','')).casefold()
+        reason=('Telegram не смог загрузить фото.' if any(v in description for v in ('http url','failed to get','web page content','file identifier')) else
+                'Telegram отклонил размер или формат фото.' if any(v in description for v in ('photo_invalid','image_process','photo dimensions','file is too big','file too large')) else
+                'Исходное сообщение для ответа не найдено.' if 'message to be replied' in description else
+                'Telegram просит паузу.' if reply.status==429 else f'Telegram отклонил уведомление (HTTP {reply.status}).')
+        raise TelegramError(reason,
                             retry_after=retry if isinstance(retry, int) and retry > 0 else None,
-                            uncertain=reply.status >= 500)
+                            uncertain=reply.status >= 500 or result.get('ok') is not False)
     except TelegramError:
         raise
     except Exception:
         raise TelegramError("Исход отправки в Telegram неизвестен.", uncertain=True) from None
     finally:
         conn.close()
+
+def notification_history(limit=500):
+    """Read only previously generated alerts from the configured notification chat."""
+    config=_reader()
+    bot=_bot()
+    if not config or not bot:
+        raise TelegramError("Не подключен получатель или сессия Telegram.")
+    _,destination=bot
+
+    async def fetch():
+        from telethon import TelegramClient,utils
+        from telethon.errors import FloodWaitError
+        client=TelegramClient(*config,receive_updates=False,flood_sleep_threshold=0,
+                              request_retries=0,connection_retries=0,auto_reconnect=False,timeout=10)
+        client.session.save_entities=False
+        try:
+            async with asyncio.timeout(90):
+                await client.connect()
+                if not await client.is_user_authorized():
+                    raise TelegramError("Сессия Telegram не авторизована.")
+                target=None
+                if destination.startswith('@'):
+                    target=await client.get_entity(destination)
+                    if ('@'+str(getattr(target,'username',''))).lower()!=destination.lower():
+                        raise TelegramError("Получатель изменился.")
+                else:
+                    try:
+                        target=await client.get_entity(int(destination))
+                    except (ValueError,TypeError):
+                        async for dialog in client.iter_dialogs(limit=500):
+                            if dialog.id==int(destination):
+                                target=dialog.entity
+                                break
+                    if target is None or utils.get_peer_id(target)!=int(destination):
+                        raise TelegramError("Канал уведомлений недоступен через сессию.")
+                rows=[]
+                async for msg in client.iter_messages(target,limit=min(max(limit,1),1000)):
+                    text=msg.raw_text or ''
+                    if 'Заказать у продавца' not in text and '#figure/' not in text:
+                        continue
+                    urls=re.findall(r'https?://[^\s<>]+',text)
+                    rows.append(dict(id=msg.id,date=msg.date.astimezone(UTC).isoformat(),urls=urls,title=text.splitlines()[0]))
+                return rows
+        except FloodWaitError as exc:
+            raise TelegramError("Telegram запросил паузу.",retry_after=max(1,exc.seconds)) from None
+        finally:
+            await client.disconnect()
+
+    with _lock:
+        try:
+            return asyncio.run(fetch())
+        except (OSError,TimeoutError,ValueError) as exc:
+            raise TelegramError("Не удалось сверить историю канала уведомлений.") from None

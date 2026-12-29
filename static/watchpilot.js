@@ -75,7 +75,7 @@ function publicationRow({event,shop,title,facts,subject,price}){
   const matches=state.interests.filter(q=>subject.split(', ').includes(q.query))
   const interest=matches.find(q=>q.kind==='Персонаж')||matches[0]
   const offer=state.library.flatMap(g=>g.offers).find(d=>d.url===event.url&&d.photos?.length)
-  const photo=offer?'<img class="jr-photo" alt="" src="'+esc(offer.photos[0])+'" loading="lazy">':
+  const photo=offer?'<img class="jr-photo" alt="" '+photoAttribute(offer.photos[0])+' loading="lazy">':
     interest?.portrait?'<span title="'+esc('Интерес · '+interest.query)+'">'+interestArt(interest)+'</span>':''
   const receipt=state.watchpilot.delivery
   return '<article class="jr-event">'+photo+'<div class="jr-body">'+

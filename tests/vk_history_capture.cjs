@@ -32,6 +32,47 @@ const assert=require('node:assert/strict')
   assert((await page.evaluate(url=>figuresHubCollect(url,true,'-88'),source)).error)
   await page.evaluate(([url,id])=>figuresHubExpand(url,true,id),[source,owner])
   assert.equal(await page.evaluate(()=>Boolean(window.foreignClicked)),false)
+  await page.evaluate(()=>{
+    const panel=document.createElement('aside')
+    panel.innerHTML='<article style="position:fixed;top:200px;width:500px;height:52px">Community navigation</article>'
+    document.body.append(panel)
+    const composer=document.createElement('article')
+    composer.style.height='52px'
+    composer.innerHTML='<textarea placeholder="Write a post"></textarea>'
+    document.getElementById('feed').prepend(composer)
+    const sponsored=document.createElement('article')
+    sponsored.id='promo-fixture';sponsored.style.height='52px'
+    sponsored.innerText='Сторонняя реклама Подтверждённый бизнес · Действия Воспроизвести Включить звук Выбор реакции'
+    document.getElementById('feed').prepend(sponsored)
+    const unknown=document.createElement('article')
+    unknown.id='unknown-fixture'
+    unknown.style.height='52px';document.getElementById('feed').prepend(unknown)
+  })
+  const strictSample=await page.evaluate(([url,id])=>figuresHubCollect(url,true,id,true,true),[source,owner])
+  assert.equal(strictSample.blockers.filter(v=>v.reason==='unknown_card').length,1,'Unknown wall slot must block, generic navigation and editor must not')
+  assert.equal(strictSample.blockers.find(v=>v.reason==='unknown_card').sameRow,true)
+  assert.equal(strictSample.excluded[0].reason,'business_video_promo')
+  await page.evaluate(()=>{document.querySelector('aside').remove();document.querySelector('textarea').closest('article').remove();document.getElementById('unknown-fixture').remove();document.getElementById('promo-fixture').remove()})
+  await page.evaluate(()=>{
+    const feed=document.getElementById('feed')
+    for(const card of feed.querySelectorAll('article[id^="post-99_"]')){
+      const header=document.createElement('header');header.innerHTML='<a href="/example_store">Store</a>';card.prepend(header)
+    }
+    for(const [id,name,path,hasWall] of [
+      ['foreign-recommendation','Foreign publisher','/other',true],
+      ['foreign-no-permalink','TESS','/tess',false],
+      ['unknown-repost','Store','/example_store',true],
+      ['renamed-shop','Store renamed','/example_store',false]
+    ]){
+      const card=document.createElement('article');card.id=id;card.style.height='60px'
+      card.innerHTML='<a href="'+path+'">'+name+'</a> Верифицировано · Действия '+(hasWall?'<a href="/wall-88_45">Picture</a>':'Caption')
+      feed.prepend(card)
+    }
+  })
+  const recommendations=await page.evaluate(([url,id])=>figuresHubCollect(url,true,id,true,true),[source,owner])
+  assert.equal(recommendations.excluded.filter(v=>v.kind==='foreign_verified_card').length,2,'Verified foreign publisher may bridge a recommendation')
+  assert.equal(recommendations.blockers.filter(v=>v.reason==='unknown_card').length,2,'Unknown shop repost must still block')
+  await page.evaluate(()=>{document.getElementById('foreign-recommendation').remove();document.getElementById('unknown-repost').remove();document.getElementById('foreign-no-permalink').remove();document.getElementById('renamed-shop').remove()})
   await page.evaluate(()=>Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'}))
   const hidden=await page.evaluate(([url,id])=>figuresHubCollect(url,true,id,true),[source,owner])
   assert.equal(hidden.paused,true);assert.equal(hidden.records.length,0)

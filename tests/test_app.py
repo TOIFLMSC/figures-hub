@@ -24,6 +24,26 @@ class TestApp(TestCase):
     def state(self):
         return self.client.get('/api/state?demo=true').json()
 
+    def test_library_snapshot_can_be_read_during_a_write(self):
+        with s.db(self.path) as writer:
+            s.remember(writer,'notifications:hold',True)
+            response=self.client.get('/api/state?demo=true')
+            self.assertEqual(response.status_code,200)
+            self.assertIn('library',response.json())
+
+    def test_retry_initial_interest_when_database_is_busy(self):
+        import sqlite3
+        with s.db(self.path) as c:
+            q=dict(Settings(query='Hero',kind='Персонаж').model_dump(),revision='test')
+            q['id']=s.save(c,'interests',q)
+            s.enqueue(c,'interests',q['id'])
+        with patch.object(worker,'sources',side_effect=sqlite3.OperationalError('database is locked')):
+            worker.run_job(self.path)
+        with s.db(self.path) as c:
+            job=s.rows(c,'jobs')[0]
+            self.assertEqual(job['state'],'В очереди')
+            self.assertGreater(job['retry'],0)
+
     def post(self,route,**body):
         res=self.client.post('/api/'+route+'?demo=true',json=body,headers={'X-Tirazh':'1'})
         self.assertEqual(res.status_code,200,res.text)

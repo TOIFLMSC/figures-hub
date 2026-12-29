@@ -50,6 +50,18 @@ function area(){
   assert.equal(removed.length,3)
   assert(tabs.has(1),'ordinary user tab preserved')
   assert((await auto.status()).sources.every(s=>s.state==='success'&&s.posts===4&&s.due===time+900000))
+  const legacy=await auto.status()
+  delete legacy.intervalMigrated
+  await local.set({vkAuto:legacy})
+  await auto.resume()
+  assert.equal((await auto.status()).interval,120)
+  assert((await auto.status()).sources.every(s=>s.due===time+7200000))
+  await auto.tick()
+  assert.equal(opened.length,3)
+  await auto.start(sources,15)
+  await auto.resume()
+  assert.equal((await auto.status()).interval,15)
+  await local.set({vkAuto:{...legacy,intervalMigrated:true}})
   await auto.tick()
   assert.equal(opened.length,3)
 
@@ -120,5 +132,19 @@ function area(){
   release()
   await Promise.all([inflight,stopped])
   assert.equal(opened.length,openedBeforeStop,'stop must not open another wall')
+  auto=make(async()=>{throw Error('wall unavailable')})
+  await auto.start([sources[0]],120)
+  await auto.tick()
+  const failed=tabs.get(opened.at(-1))
+  failed.status='complete'
+  await auto.onTab(failed.id)
+  assert(!tabs.has(failed.id))
+  assert.equal((await auto.status()).sources[0].due,time+7200000)
+  time+=119*60000
+  await auto.tick()
+  assert(!tabs.has(opened.at(-1)))
+  time+=60000
+  await auto.tick()
+  assert(tabs.has(opened.at(-1)))
   console.log('VK autoscheduler: three sources, repeat alarms, restart, offline, pause, permission, changed source, user tab protection, stop')
 })().catch(e=>{console.error(e);process.exitCode=1})

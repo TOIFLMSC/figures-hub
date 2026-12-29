@@ -76,6 +76,36 @@ const {chromium}=require('playwright'), assert=require('node:assert/strict')
   const dated=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))
   assert.equal(dated.records[0].date,await p.evaluate(()=>new Date(2026,11,21,13,30).toISOString()))
   await p.evaluate(()=>{
+    document.body.innerHTML=[
+      '<article id="post-99_501"><header><a href="/wall-99_501">20 дек. · 13:30 (ред.)</a></header><div class="wall_post_text">Дата релиза 2027</div></article>',
+      '<article id="post-99_502"><header><button aria-label="Дата публикации: 20.12.2026, 11:15"></button></header><div class="wall_post_text">Предзаказ</div></article>',
+      '<article id="post-99_503" data-time="1797768000"><div class="wall_post_text">Title</div></article>',
+      '<article id="post-99_504"><header><span>позавчера в 13:30</span></header><div class="wall_post_text">Title</div></article>',
+      '<article id="post-99_505"><header><span>2 дня назад</span></header><div class="wall_post_text">Title</div></article>',
+      '<article id="post-99_506"><header><span>в субботу в 13:30</span></header><div class="wall_post_text">Title</div></article>',
+      '<article id="post-99_507"><div class="wall_post_text">Релиз: <time datetime="2025-06-01T12:00:00Z">1 июня 2025</time></div></article>',
+      '<article id="post-99_508"><header><span>20 декабря в неизвестное время</span></header><div class="wall_post_text">Title</div></article>',
+      '<article id="post-99_509"><header><a href="/wall-99_509">20 дек 2025</a></header><div class="wall_post_text">Title</div><span data-time="5">5 сек.</span></article>',
+      '<article id="post-99_510"><div class="wall_post_text">Срок релиза <a href="/wall-99_510">1.2</a></div></article>',
+      '<article id="post-99_511"><header><a href="/wall-99_511">5 д назад</a></header><div class="wall_post_text">Title</div></article>',
+      '<article id="post-99_512"><header><a href="/wall-99_512">5 д назад</a><a href="/wall-99_512" hidden>17 дек 2026 в 20:10</a></header><div class="wall_post_text">Title</div></article>'
+    ].join('')
+  })
+  const formats=(await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))).records
+  assert.equal(formats.length,12)
+  assert.equal(formats[0].date,await p.evaluate(()=>new Date(2026,11,20,13,30).toISOString()))
+  assert.equal(formats[1].date,await p.evaluate(()=>new Date(2026,11,20,11,15).toISOString()))
+  assert.equal(formats[2].date,new Date(1797768000*1000).toISOString())
+  assert.equal(formats[3].date,await p.evaluate(()=>{const d=new Date();d.setDate(d.getDate()-2);d.setHours(13,30,0,0);return d.toISOString()}))
+  assert.equal(formats[4].date,await p.evaluate(()=>{const d=new Date();d.setDate(d.getDate()-2);d.setHours(0,0,0,0);return d.toISOString()}))
+  assert.equal(formats[5].date,await p.evaluate(()=>{const d=new Date();const delta=(d.getDay()-6+7)%7||7;d.setDate(d.getDate()-delta);d.setHours(13,30,0,0);return d.toISOString()}))
+  assert.equal(formats[6].date,'','Release dates in the offer body are not publication dates')
+  assert.deepEqual(formats[7].dateLabels,['20 декабря в неизвестное время'])
+  assert.equal(formats[8].date,await p.evaluate(()=>new Date(2025,11,20).toISOString()))
+  assert.equal(formats[9].date,'','A post permalink inside its body is not a publication date')
+  assert.equal(formats[10].date,await p.evaluate(()=>{const d=new Date();d.setDate(d.getDate()-5);d.setHours(0,0,0,0);return d.toISOString()}))
+  assert.equal(formats[11].date,await p.evaluate(()=>new Date(2026,11,17,20,10).toISOString()))
+  await p.evaluate(()=>{
     document.body.innerHTML='<article id="post-99_401"><div class="vkuiTypography">Открыт предзаказ на фигурку Mira, Example Studio. Полная стоимость 10000 рублей.</div><div class="PostComments"><div class="wall_post_text">A comment</div><time datetime="2020-01-01T12:00:00Z"></time><button class="PostTextMore">Показать полностью…</button></div></article>'
   })
   const comment=await p.evaluate(()=>figuresHubCollect('https://vk.ru/example_store'))

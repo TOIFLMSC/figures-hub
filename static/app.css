@@ -6,6 +6,11 @@ nav{gap:clamp(12px,2vw,32px);margin-left:2vw;white-space:nowrap}
 .toolbar select,.history{max-width:100%;text-overflow:ellipsis}
 .toolbar #interest{max-width:min(250px,100%)}
 .section{margin-top:26px}
+.repost{overflow-wrap:anywhere}
+.repost .link{display:inline-block;margin:8px 0;font-size:14px}
+.repost .art img{width:100%;height:100%;object-fit:cover}
+.repost .badge{max-width:calc(100% - 68px)}
+@media(max-width:580px){.repost .badge{max-width:100%}}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
 .stack .choice input{width:18px;flex:none}
 .stack label,.stack select,.stack input{min-width:0}
@@ -35,7 +40,7 @@ button:disabled{opacity:.6}
 @media(max-width:650px){nav{flex-wrap:wrap;gap:0 16px;justify-content:flex-start;padding:8px 0}nav a{padding:5px 0}.toolbar{gap:8px;margin:18px 0}.toolbar select{font-size:13px;padding:6px;min-height:40px}.toolbar #interest{max-width:100%;width:100%}.tools{gap:12px}.number{font-size:19px}.two{grid-template-columns:1fr}.imprint{font-size:20px}.box .row .grow{flex-basis:100%}.section{margin-top:16px}.demo{font-size:12px}.top{gap:0 8px}.city svg{display:none}.details .art{max-height:45vh}.details .art img{object-fit:contain}.panel .choice{font-size:14px}}
 
 .logo img{border-radius:30%}.logo{white-space:nowrap;font-size:30px}.top{justify-content:space-between}
-@media(max-width:1150px){.top{flex-wrap:wrap;gap:0 10px;padding-top:14px}.logo{margin-right:auto}nav{width:100%;order:3;margin-left:0;justify-content:space-between}nav a{padding-block:12px}}
+@media(max-width:1250px){.top{flex-wrap:wrap;gap:0 10px;padding-top:14px}.logo{margin-right:auto}nav{width:100%;order:3;margin-left:0;justify-content:space-between}nav a{padding-block:12px}}
 @media(max-width:650px){.logo{font-size:25px}.logo img{width:32px;height:32px}nav{justify-content:flex-start}nav a{padding-block:5px}.top{gap:0 7px}.city{font-size:12px}}
 @media(max-width:375px){.top .city{display:none}}
 .qr{width:min(240px,100%);aspect-ratio:1;justify-self:center;background:white}.shopConnections{align-items:center}.shopConnections b{color:var(--ink)}.shopConnections .grow{min-width:130px}
@@ -49,6 +54,7 @@ button:disabled{opacity:.6}
 @media(max-width:560px){.shopConnections .btn{font-size:13px;padding:7px}.shopConnections>div{gap:8px}.shopConnections{font-size:14px}.shopState{font-size:14px}.shopState small{font-size:12px}.stores .row small{font-size:12px}.stores .row .grow strong{font-size:18px}.shops .row{gap:8px}}
 
 .purchase{font-size:15px;line-height:1.4;margin-top:8px}.imprint{justify-items:center;font:600 15px 'Segoe UI',sans-serif;gap:12px}.imprint svg{color:#a09b93}.shopState{align-self:center}.stats .grow{overflow-wrap:anywhere}.seller{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}.seller b{white-space:normal}
+.offer-bonus{display:block;color:var(--accent);font-weight:600;line-height:1.4;margin-top:4px}
 @media(max-width:580px){.purchase{font-size:14px}.stores .row .grow{flex-basis:100%}.shopState{display:flex;align-items:center;justify-content:space-between;width:100%}.shopState br{display:none}.shopState small{font-size:13px}.controls{flex-wrap:wrap}}
 
 /* The controls sit outside the card button, so switching photos never opens a lot. */
@@ -152,3 +158,18 @@ button:disabled{opacity:.6}
 .photo-assignment label:has(:checked){border-color:currentColor;box-shadow:inset 0 0 0 1px currentColor}
 .photo-assignment img{width:100%;aspect-ratio:1;object-fit:contain;border-radius:4px}
 .photo-assignment label span{font-size:.8em;white-space:nowrap}
+
+.photo-mode{display:flex;flex-wrap:wrap;gap:8px 16px;border:0;padding:6px 0;margin:8px 0}
+.photo-mode legend{font-weight:600;font-size:14px;padding:0}
+.photo-mode label{display:inline-flex;align-items:center;gap:6px;min-height:38px;font-size:14px}
+
+/* Personal collection lifecycle stays outside the clickable product card. */
+.card.has-collection-action{display:flex;flex-direction:column}
+.card.has-collection-action .item{flex:1;height:auto}
+.card-collection{padding:0 12px 12px;display:flex;align-items:stretch}
+.card-collection .btn,.card-collection select{width:100%;min-width:0;min-height:42px;font-size:.84rem}
+.card-collection .btn:disabled{opacity:.85;cursor:default}
+.collection-controls{display:flex;flex-wrap:wrap;align-items:end;gap:10px;margin:14px 0}
+.collection-label{display:grid;gap:5px;flex:1;min-width:150px;font-size:14px;color:var(--mute)}
+.collection-label select{min-height:40px}
+@media(max-width:520px){.card-collection{padding:0 7px 7px}.card-collection .btn,.card-collection select{font-size:.76rem;padding:8px 6px}}

@@ -142,9 +142,10 @@ function shopsPage() {
   }
 
   function report(shop) {
+    const active = config.collectionSources
     const sources = shop.sources.map(s => '<div class="row"><div class="grow">' +
       evidence(s.url) + '<br><small>' + networks[platform(s.url)] + '</small></div><strong>' +
-      esc(s.role) + '</strong></div>').join('')
+      esc(active && !active.includes(s.url) ? 'Сбор отключён' : s.role) + '</strong></div>').join('')
     const rules = (shop.rules || []).map(r => '<li>' + esc(r.text) + '<br>' + evidence(r.url) + '</li>').join('')
     const gaps = (shop.gaps || []).map(g => '<li>' + esc(g) + '</li>').join('')
     show('<h2 id="title">' + esc(shop.name) + '</h2><section class="shopResult">' +
@@ -168,7 +169,7 @@ function shopsPage() {
     const gaps = shop.gaps?.length
     const result = shop.summary ? 'Условия · '+shop.rules.length : 'Сводки пока нет'
     return '<button class="row" data-shop="' + i + '"><span class="grow"><strong>' + esc(shop.name) +
-      '</strong><br><small>' + counts(shop.sources) + '</small>'+(shop.purchase_note?'<p class="purchase">'+esc(shop.purchase_note)+'</p>':'')+'</span><span class="shopState">' +
+      '</strong><br><small>' + counts(shop.sources.filter(s=>!config.collectionSources||config.collectionSources.includes(s.url))) + '</small>'+(shop.purchase_note?'<p class="purchase">'+esc(shop.purchase_note)+'</p>':'')+'</span><span class="shopState">' +
       result + ' →'+(gaps?'<br><small>Требует уточнения · '+gaps+'</small>':'')+'</span></button>'
   }).join('')
   app.innerHTML = '<section class="box stores"><div class="line"><h1>Магазины</h1>' +

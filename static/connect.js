@@ -35,7 +35,7 @@ function mountConnections(){
     }
   }
   $('#vkImport').onclick=()=>{
-    const choices=state.shops.flatMap(shop=>shop.sources.filter(s=>s.url.startsWith('https://vk.ru/')&&!['Правила','Отзывы'].includes(s.role)).map(s=>[s.url,shop.name+' · '+s.url]))
+    const choices=state.shops.flatMap(shop=>shop.sources.filter(s=>s.url.startsWith('https://vk.ru/')&&!['Правила','Отзывы'].includes(s.role)&&(!c.collectionSources||c.collectionSources.includes(s.url))).map(s=>[s.url,shop.name+' · '+s.url]))
     popup('<h2 id="title">Импорт публикаций VK</h2><p>Загрузите JSON с публичными публикациями выбранного сообщества. Подходящие посты попадут в очередь, исторические уведомления не отправляются.</p>'+
       '<form id="vkImportForm" class="stack"><label>Сообщество<select id="vkSource">'+pick(Object.fromEntries(choices),'')+'</select></label>'+
       '<label>Файл JSON<input type="file" id="vkFile" accept=".json,application/json" required></label>'+
@@ -60,17 +60,34 @@ function mountConnections(){
     const states={waiting:'Ожидает браузер',scanning:'Собирается',visibility:'Ожидает видимости окна',boundary:'Граница периода достигнута',stalled:'Сбор неполный',removed:'Источник отключён'}
     const windowStates={waiting:'Ожидается выделенное окно',visible:'Окно видно, сбор активен',hidden:'Окно перекрыто или свёрнуто. Разместите его в свободной части экрана.',
       closed:'Окно закрыто',changed:'Окно изменено пользователем, сбор остановлен',error:'Ошибка открытия или чтения окна',completed:'Сбор завершён',stopped:'Сбор остановлен',incomplete:'Сбор неполный'}
+    const coverageLabels={browser_error:'ошибка браузера или связи',unknown_card:'карточка без подтверждённой разметки',unidentified_disappeared:'неопознанная область исчезла до чтения',server_coverage_check:'сервер не подтвердил непрерывность',photo_limit:'слишком много изображений',loading_wall:'загрузка стены',loading_card:'загрузка карточки',collapsed_text:'свёрнутый текст',pending_media:'загрузка ссылки на фото',no_text:'текст не найден',media_only_pending:'публикация без подписи',lost_viewport_overlap:'разрыв перекрытия',disappeared_before_read:'карточка исчезла до чтения',no_wall_cards:'карточки не отрисованы',unstable_viewport:'область меняется',wall_not_advancing:'стена не подгружается'}
+    const coverageText=v=>{
+      if(!history.verified)return v.missing?'<br>Непрочитанные карточки за пакет (макс.) '+esc(v.missing):''
+      const blocked=(v.coverage_blocked||[]).map(x=>coverageLabels[x.reason]||x.reason)
+      return '<br>Проверенных областей: '+esc(v.verified_viewports||0)+' · Без подписи: '+esc(v.media_only||0)+(v.window?'<br>Окно: '+esc(windowStates[v.window.state]||v.window.state):'')+(v.window?.detail?'<br>'+esc(v.window.detail):'')+(blocked.length?'<br>Остановка на непрочитанной области · '+esc([...new Set(blocked)].join(', ')):'')
+    }
     popup('<h2 id="title">Исторический сбор VK</h2><p>Сбор по активным интересам с их глубиной. Старые предложения попадают в библиотеку без рассылки. Автосбор свежих публикаций продолжается.</p>'+
       (history.mode==='visible'&&history.window?'<p role="status"><b>'+esc(windowStates[history.window.state]||'')+'</b></p>':'')+
+      (c.vkVerifiedPending?'<p role="status">Проверенный проход ожидает подключения VK Reader 1.5.4.</p>':'')+
       (c.vkHistoryPaused?'<p class="meta">Сбор приостановлен до разбора очереди. Свежие публикации имеют приоритет.</p>':'')+
-      entries.map(([source,v])=>'<div class="pair"><span><b>'+esc(source.split('/').at(-1))+'</b><br>'+esc(v.interests)+' интересов · '+(v.cutoff?'с '+esc(v.cutoff):'вся история')+
-        '<br>'+esc(v.state==='waiting'&&!c.vkHistoryReady?.includes(source)?'Ожидается первый автосбор':states[v.state]||'Ожидает запуска')+' · '+esc(v.posts||0)+' записей, '+esc(v.dated||0)+' с датой · '+esc(v.jobs||0)+' заданий'+
-        (v.oldest?'<br>Самая ранняя дата '+esc(v.oldest):'')+(v.scroll?'<br>Прокрутка '+esc(v.scroll.position)+' / '+esc(Math.max(0,v.scroll.extent-v.scroll.viewport))+' px · карточек на стене '+esc(v.scroll.rendered):'')+(v.missing?'<br>Непрочитанные карточки за пакет (макс.) '+esc(v.missing):'')+'</span></div>').join('')+
-      '<p class="meta">Для работы нужен открытый браузер с обновлённым расширением VK Reader 1.3.0. Пропуски и записи без даты учитываются отдельно. Лимиты Codex действуют и для исторических заданий.</p>'+
-      button(history.active?'Остановить сбор':'Начать / продолжить в отдельном окне','historyRun','btn primary')+button('Обновить','historyRefresh','btn')+(entries.some(([,v])=>v.state==='stalled')&&(!history.mode||history.active)?button('Повторить неполный сбор','historyRetry','btn'):'')+'<p id="historyStatus" role="status"></p>')
+      entries.map(([source,v])=>'<div class="pair"><span><b>'+esc(source.split('/').at(-1))+'</b><br>'+esc(history.active?(c.vkHistoryPlan?.[source]?.interests||0):v.interests)+' интересов · '+(v.cutoff?'с '+esc(v.cutoff):history.policy?.stop_on_past_estimate?'до 30 просроченных релизов подряд':'вся история')+
+        '<br>'+esc(v.state==='waiting'&&!c.vkHistoryReady?.includes(source)?'Ожидается первый автосбор':states[v.state]||'Ожидает запуска')+' · '+esc(v.posts||0)+' записей, '+esc(v.dated||0)+' с датой'+(v.replay_checked!=null?' · Повторно прочитано '+esc(v.replay_checked):'')+' · '+esc(v.jobs||0)+' заданий'+
+        (v.oldest?'<br>Самая ранняя дата '+esc(v.oldest):'')+(v.date_hints?.length?'<br>Нераспознанные даты: '+esc(v.date_hints.join(' · ')):'')+
+        (v.early_release?'<br>Подряд старых релизов: '+esc(v.early_release.confirmed)+' подтверждённых, '+esc(v.early_release.past)+' с истёкшим сроком'+(v.early_release.advisory?' · требуется сверка актуальности':''):'')+
+        (v.boundary_reason==='release'?'<br>Сбор завершён по серии подтверждённых давних релизов.':v.boundary_reason==='release_estimate'?'<br>Сбор завершён по 30 подряд истёкшим срокам релиза.':'')+(v.scroll?'<br>Прокрутка '+esc(v.scroll.position)+' / '+esc(Math.max(0,v.scroll.extent-v.scroll.viewport))+' px · карточек на стене '+esc(v.scroll.rendered):'')+coverageText(v)+'</span></div>').join('')+
+      '<p class="meta">Для работы нужен открытый браузер с обновлённым расширением VK Reader 1.5.4. Проверенный проход ожидает готовность карточек, сохраняет область до прокрутки и останавливается при разрыве. Записи без подписи требуют отдельной сверки. Лимиты Codex действуют и для исторических заданий.</p>'+
+      button(history.active?'Остановить сбор':'Начать / продолжить в отдельном окне','historyRun','btn primary')+button('Обновить','historyRefresh','btn')+(history.verified&&history.parallel!==3?button('Проверить три окна','historyParallel','btn'):'')+(history.verified&&history.parallel===3?button('Вернуть одно окно','historySequential','btn'):'')+(!history.verified?button('Начать проверенный проход с начала','historyVerified','btn'):'')+(entries.some(([,v])=>v.state==='stalled')&&(!history.mode||history.active||history.verified)?button('Повторить неполный сбор','historyRetry','btn'):'')+'<p id="historyStatus" role="status"></p>')
     $('#historyRefresh').onclick=async()=>{
       await reload()
       $('#vkHistory').click()
+    }
+    for(const [id,parallel] of [['historyParallel',3],['historySequential',1]])if($('#'+id))$('#'+id).onclick=async()=>{
+      $('#'+id).disabled=true
+      try{await change('vk/history/verified?parallel='+parallel,{});$('#vkHistory').click();tell(parallel===3?'Разместите три окна так, чтобы каждое было видно.':'Последовательный режим включён.')}catch(error){$('#historyStatus').textContent=error.message}
+    }
+    if($('#historyVerified'))$('#historyVerified').onclick=async()=>{
+      $('#historyVerified').disabled=true
+      try{await change('vk/history/verified',{});$('#vkHistory').click();tell('Проверенный проход начат. Собранные данные сохранены.')}catch(error){$('#historyStatus').textContent=error.message}
     }
     if($('#historyRetry'))$('#historyRetry').onclick=async()=>{
       $('#historyRetry').disabled=true

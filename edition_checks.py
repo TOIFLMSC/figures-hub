@@ -2,7 +2,8 @@
 from datetime import date, datetime
 import json
 import re
-from domain import MOSCOW, digest, norm
+from urllib.parse import urlsplit
+from domain import MOSCOW, digest, norm, dispatch_origin
 
 LABELS={'preview':'Анонс','ended':'Предзаказ завершён','sold':'Нет в наличии',
         'check':'Требует проверки','preorder':'Предзаказ','stock':'В наличии','order':'Под заказ'}
@@ -74,7 +75,20 @@ def parts(text):
     return {norm(v) for v in text.split(' / ') if v.strip()}
 
 
+def seller_catalog_sku(d):
+    url=urlsplit(d.get('url',''))
+    if url.hostname!='yumegram.ru' or not url.path.startswith('/catalog/'):return ''
+    match=re.search(r'-(\d+(?:-\d{2})?)/?$',url.path)
+    return match[1] if match else ''
+
+
 def incompatible(a,b):
+    if a.get('url') and a['url']==b.get('url') and legacy_post(a)!=legacy_post(b):
+        def numbers(item):
+            return set(re.findall(r'\b\d+\.\d+\b',(item.get('name') or '')+' '+(item.get('variant') or '')))
+        if numbers(a)!=numbers(b):return True
+    sku_a,sku_b=seller_catalog_sku(a),seller_catalog_sku(b)
+    if sku_a and sku_b and sku_a!=sku_b:return True
     for key in ('scale','jan','variant'):
         if a.get(key) and b.get(key) and a[key]!=b[key]:
             return True
@@ -104,17 +118,344 @@ def identity(a,b):
     return ''
 
 
+def post_heading(item):
+    return item.get('evidence','').startswith('Данные публикации.') and not item.get('variant')
+
+
+def _translated_pair(heading,offer):
+    """A legacy flattened bilingual cast needs both names in each title."""
+    if offer.get('variant') or not re.search(r'\bпарного издания\b',offer.get('evidence',''),re.I):return False
+    pairs=[norm(part) for part in heading.get('character','').split('/')]
+    if len(pairs)!=4 or len(set(pairs))!=4 or not all(pairs):return False
+    if not all(re.fullmatch(r'[а-яё ]+',n) for n in pairs[::2]):return False
+    if not all(re.fullmatch(r'[a-z ]+',n) for n in pairs[1::2]):return False
+    if norm(heading['name'])!=f'{pairs[0]} и {pairs[2]} парная композиция':return False
+    if norm(offer.get('character',''))!=f'{pairs[0]} и {pairs[2]}':return False
+    title=offer['name'].strip()
+    scale=re.search(r'\s+(1[:/]\d+)$',title)
+    if scale:
+        if scale.group(1).replace(':','/')!=offer.get('scale'):return False
+        title=title[:scale.start()]
+    cast=re.split(r'\s+&\s+',title)
+    return list(map(norm,cast))==pairs[1::2]
+
+
+def _source_reparse(c,heading,offer):
+    # Only an unlabelled header can inherit the already approved channel prior.
+    import nsfw_policy as policy
+    if (not legacy_post(heading) or heading.get('nsfw') or heading.get('nsfw_status')
+            or heading.get('nsfw_reason') or offer.get('nsfw_status')!='adult'
+            or offer.get('nsfw_reason')!=policy.SOURCE_RULE_REASON
+            or not policy.source_default(offer) or heading.get('price')!=offer.get('price')):return False
+    from storage import meta
+    if any(meta(c,prefix+policy.identity(d)) for d in (heading,offer) for prefix in
+           ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):return False
+    if meta(c,'nsfw:review:'+policy.identity(heading)):return False
+    reference=meta(c,'nsfw:review:'+policy.identity(offer))
+    if reference:
+        from storage import get
+        row=get(c,policy.REVIEW_KIND,reference)
+        if row.get('state')!='adult' or row.get('decision_origin')!='source-rule':return False
+    reviewed=policy.apply_source_prior(c,heading)
+    return reviewed.get('nsfw_status')=='adult' and same_post_reparse(reviewed,offer)
+
+
+def same_post_reparse(heading, offer):
+    """A single structured headline may omit details already known for this Telegram post."""
+    from domain import compatible_title, preorder_bonus
+    from nsfw_policy import article_number, explicit_age_conflict
+    if not post_heading(heading) or post_heading(offer) or not offer.get('source_photo_count'):
+        return False
+    if not all(offer.get(k) for k in ('source_fingerprint','shop_id','date','price','currency')):
+        return False
+    if not re.fullmatch(r'https://(?:t\.me|telegram\.me)/[\w]+/\d+/?',offer['url'],re.I):
+        return False
+    if any(heading.get(k)!=offer.get(k) for k in ('url','source_fingerprint','shop_id','date','currency','deposit','status','nsfw')):
+        return False
+    if any(d.get('identity_ambiguous') or d.get('source_superseded') or d.get('source_replaced')
+           or d.get('source_bulk_unattributed') or d.get('photo_scope')
+           or (d.get('nsfw_status')!='excluded' and explicit_age_conflict(d))
+           for d in (heading,offer)):
+        return False
+    if not heading.get('price') or (heading['price']!=offer['price'] and {heading['price'],offer['price']}!=stock_prices(offer)):
+        return False
+    if heading.get('nsfw_status') and heading['nsfw_status']!=offer.get('nsfw_status'):
+        return False
+    if any(heading.get(k) and heading[k]!=offer.get(k) for k in (
+            'source_photo_count','source_url','height_cm','expected_by','released_on','deadline','image','gallery_urls',
+            'gallery_cache','gallery_source','model_family','days','fee','shipping','defects','raw_costs')):
+        return False
+    if any(heading.get(k) not in (None,'','unknown',offer.get(k)) for k in ('condition','production')):
+        return False
+    if not manufacturer(heading) or manufacturer(heading)!=manufacturer(offer) or incompatible(heading,offer):
+        return False
+    if not compatible_title(heading.get('franchise',''),offer.get('franchise','')):
+        return False
+    if dispatch_origin(heading) and dispatch_origin(heading)!=dispatch_origin(offer):
+        return False
+    if preorder_bonus(heading) and preorder_bonus(heading)!=preorder_bonus(offer):
+        return False
+    if any(field(heading) and field(heading)!=field(offer) for field in (barcode,article_number)):
+        return False
+    title=' '+norm(heading['name'])+' '
+    scales={s.replace(':','/').replace(' ','') for s in re.findall(r'\b1\s*[:/]\s*\d+',heading['name'])}
+    if scales and scales!={offer.get('scale')}:return False
+    if not (offer.get('scale') or offer.get('height_cm')):return False
+    aliases={norm(alias) for alias in re.split(r'[/()]',heading.get('character','')) if norm(alias)}
+    if not any(' '+alias+' ' in title or any(len(token)>=4 and ' '+token+' ' in title for token in alias.split())
+               for alias in aliases):return False
+    label=norm(offer.get('variant',''))
+    # Extra words can denote a paid option even when the main variant is present.
+    words=set(title.split())
+    allowed=set('предзаказ открыт открыты фигурка статуя статуи набор из двух персонажей от в наличии preorder figure statue by'.split())
+    for field in ('character','maker','franchise'):
+        allowed.update(norm(heading.get(field,'')).split())
+        allowed.update(norm(offer.get(field,'')).split())
+    allowed.update(norm(offer.get('scale','')).split())
+    allowed.update(label.split())
+    if _translated_pair(heading,offer):return True
+    version=offer.get('variant') or ''
+    if re.fullmatch(r'\d+\.\d+',version) and re.search(r'(?i)\bверсия\s+'+re.escape(version)+r'$',heading['name']):
+        if not re.search(r'\s'+re.escape(version)+r'$',offer['name']):return False
+        if any(re.findall(r'\b\d+\.\d+\b',d['name'])!=[version] for d in (heading,offer)):return False
+        allowed.add('версия')
+    allowed.update(norm(offer['name']).split())
+    if 'eva' in words and 'evangelion' in allowed:allowed.add('eva')
+    if words-allowed or re.search(r'[+|]|\b(?:или|or|на выбор|отдельно|solo)\b',heading['name'],re.I):return False
+    if label=='набор из двух персонажей':
+        cast=offer.get('character','').split(',')
+        return (len(cast)==2 and all(norm(person) and set(norm(person).split())<=words for person in cast)
+                and any(same_post_characters(heading.get('character'),person) for person in cast)
+                and ' набор из двух персонажей ' in ' '+norm(offer.get('evidence',''))+' ')
+    if not same_post_characters(heading.get('character'),offer.get('character')):return False
+    if 'набор' in words:return False
+    if label and label not in ('обычная версия','стандартная версия','базовая версия'):
+        return ' '+label+' ' in title
+    return True
+
+
+def legacy_post(item):
+    return post_heading(item) and not item.get('source_photo_count')
+
+
+def same_post_characters(left,right):
+    """Compare complete casts, splitting translations only inside each member."""
+    def members(value):
+        names=[]
+        for person in re.split(r'\s*,\s*|\s+(?:&|и|and)\s+',value or '',flags=re.I):
+            aliases={' '.join(sorted(norm(part).split())) for part in re.split(r'[/()]',person) if norm(part)}
+            if not aliases:return []
+            names.append(aliases)
+        return names
+    first,second=members(left),members(right)
+    return (bool(first) and len(first)==len(second)
+            and all(sum(bool(person & other) for other in second)==1 for person in first)
+            and all(sum(bool(person & other) for other in first)==1 for person in second))
+
+
+def stock_prices(item):
+    """A seller lists two amounts; only the higher one has no stated condition."""
+    if item.get('status')!='stock' or item.get('currency')!='RUB' or item.get('deposit'):
+        return set()
+    if norm(item.get('variant','')) not in ('','обычная версия','стандартная версия','базовая версия'):return set()
+    if urlsplit(item.get('url','')).path.split('/')[1:2]!=['yumegraminstock']:return set()
+    match=re.search(r'(?i)две полные цены\s*[—–:-]\s*(\d[\d ]*)\s+и\s+(\d[\d ]*)\s*₽\.\s*Условия получения меньшей цены не раскрыты',
+                    item.get('evidence',''))
+    if not match:
+        match=re.search(r'(?i)две полные стоимости\s*[—–:-]\s*(\d[\d ]*)\s+и\s+(\d[\d ]*)\s*рублей\.\s*Использована меньшая указанная цена\.',item.get('evidence',''))
+    if not match:return set()
+    prices={int(value.replace(' ','')) for value in match.groups()}
+    return prices if len(prices)==2 and item.get('price') in prices and min(prices)>0 else set()
+
+
+def verified_stock_quote(item):
+    from domain import price_fields
+    prices=stock_prices(item)
+    if not prices or item['price']==max(prices):return item
+    evidence=item['evidence'].replace('Использована меньшая указанная цена.',
+        'Условия получения меньшей цены не раскрыты. Для расчёта взята большая сумма.')
+    result=dict(item,price=max(prices),evidence=evidence,total=None,total_range=None)
+    return dict(result,**price_fields(result))
+
+
+def same_post_offer(a,b):
+    """A repeated extraction of one commercial post, with one legacy headline."""
+    from domain import preorder_bonus
+    import families
+    import nsfw_policy
+    if bool(a.get('nsfw'))!=bool(b.get('nsfw')) and any(nsfw_policy.source_default(d) for d in (a,b)):return False
+    if legacy_post(a)==legacy_post(b) or not a.get('source_fingerprint') or not a.get('shop_id'):
+        return False
+    if not a.get('price') or not a.get('date') or urlsplit(a['url']).hostname not in ('t.me','telegram.me'):
+        return False
+    if any(a.get(k)!=b.get(k) for k in ('url','source_fingerprint','shop_id','date','deposit','currency','status','scale')):
+        return False
+    if a['price']!=b['price'] and {a['price'],b['price']}!=stock_prices(b if legacy_post(a) else a):
+        return False
+    if any(d.get('variant') or d.get('identity_ambiguous') or d.get('source_superseded') or d.get('source_replaced')
+           or d.get('photo_scope')=='shared' or families.version_suffix(d.get('name',''))
+           or re.search(r'\b(?:верси\w*|вариант\w*|комплектаци\w*|version|ver|edition|type|deluxe|standard|regular|bonus|DX|EX|summer|winter|red|blue|black|white|pink|green|красн\w*|син\w*|черн\w*|бел\w*|розов\w*)\b',d.get('name',''),re.I)
+           for d in (a,b)):
+        return False
+    if not (a.get('scale') or a.get('height_cm') and b.get('height_cm')):
+        return False
+    if not manufacturer(a) or manufacturer(a)!=manufacturer(b) or incompatible(a,b) or not same_post_characters(a.get('character'),b.get('character')):
+        return False
+    old,current=(a,b) if legacy_post(a) else (b,a)
+    if dispatch_origin(a)!=dispatch_origin(b) or preorder_bonus(old) and preorder_bonus(old)!=preorder_bonus(current):
+        return False
+    if a.get('nsfw_status') and b.get('nsfw_status') and a['nsfw_status']!=b['nsfw_status']:
+        return False
+    if a.get('expected_by') and b.get('expected_by') and a['expected_by']!=b['expected_by']:
+        return False
+    for field in (barcode,nsfw_policy.article_number):
+        if field(a) and field(b) and field(a)!=field(b):
+            return False
+    return True
+
+
+def detailed_post_offer(a,b):
+    """A single complete extraction of the same post can fill in a heading's missing option."""
+    from domain import compatible_title, preorder_bonus
+    from nsfw_policy import article_number
+    if legacy_post(a)==legacy_post(b):return False
+    old,current=(a,b) if legacy_post(a) else (b,a)
+    if not current.get('variant') or not current.get('source_photo_count') or not current.get('source_fingerprint'):
+        return False
+    if not current.get('shop_id') or not current.get('price') or not current.get('date') or not current.get('height_cm'):
+        return False
+    if urlsplit(current['url']).hostname!='t.me':return False
+    fields=('url','source_fingerprint','shop_id','date','price','deposit','currency','status','scale','height_cm','nsfw_status')
+    if any(old.get(k)!=current.get(k) for k in fields):return False
+    if any(d.get('identity_ambiguous') or d.get('source_superseded') or d.get('source_replaced')
+           or d.get('photo_scope') or d.get('nsfw') for d in (old,current)):return False
+    if not manufacturer(old) or incompatible(old,current) or not same_post_characters(old.get('character'),current.get('character')):
+        return False
+    if not compatible_title(old.get('franchise',''),current.get('franchise','')):return False
+    if dispatch_origin(old)!=dispatch_origin(current) or preorder_bonus(old) and preorder_bonus(old)!=preorder_bonus(current):return False
+    if any(field(old) and field(old)!=field(current) for field in (barcode,article_number)):return False
+    if old.get('expected_by') and old['expected_by']!=current.get('expected_by'):return False
+    label=norm(current['variant'])
+    name=norm(old['name'])
+    if re.search(r'\b(?:deluxe|bonus|limited|exclusive|ограниченн\w*|бонус\w*|расширенн\w*)\b',name):return False
+    if label in ('rabbit ears','bunny girl','q ver'):return ' '+label+' ' in ' '+name+' '
+    if label=='парная статуя':return ',' in old['character'] and ',' in current['character'].replace(' и ', ',')
+    if label=='без маски':
+        return not re.search(r'\b(?:маск\w*|mask|ver|верси\w*|вариант\w*)\b',name)
+    if label=='обычная версия с большой подставкой':
+        return not re.search(r'\b(?:подставк\w*|base|deluxe|bonus|ver|верси\w*|вариант\w*)\b',name)
+    return False
+
+
+def repeated_import(item,stored):
+    """A second extraction of the same priced option must not create a new lot."""
+    from domain import preorder_bonus, dispatch_label
+    import nsfw_policy
+    if not item.get('source_fingerprint') or not item.get('shop_id') or not item.get('price'):return False
+    if not item.get('date') or not stored.get('source_photo_count'):return False
+    if any(d.get('identity_ambiguous') or d.get('source_superseded') or d.get('source_replaced')
+           or d.get('source_bulk_unattributed') or nsfw_policy.explicit_age_conflict(d) for d in (item,stored)):
+        return False
+    if any(item.get(field)!=stored.get(field) for field in ('url','source_fingerprint','shop_id','date',
+           'currency','price','deposit','status','scale','height_cm','expected_by','deadline','defects',
+           'rate','fee','shipping','total','total_range','condition','production','source_photo_count',
+           'gallery_urls','gallery_cache','image','photo_scope','nsfw','nsfw_status','nsfw_reason',
+           'source_url','released_on','days','raw_costs','evidence','tags','source_observed','gallery_source',
+           'character','model_family')):return False
+    if dispatch_label(item)!=dispatch_label(stored) or preorder_bonus(item)!=preorder_bonus(stored):return False
+    if any(fn(item)!=fn(stored) for fn in (barcode,nsfw_policy.article_number,seller_catalog_sku)):return False
+    if not manufacturer(item) or manufacturer(item)!=manufacturer(stored):return False
+    if not same_post_characters(item.get('character'),stored.get('character')):return False
+    if not item.get('franchise') or norm(item['franchise'])!=norm(stored.get('franchise','')):return False
+    if not item.get('variant') or item['variant'].casefold().strip()!=(stored.get('variant') or '').casefold().strip():return False
+    # A differently worded title may carry a paid option missing from the variant field.
+    def heading(d):
+        text=re.sub(r'\b(?:версия|version|ver)\b\.?\s*',' ',d['name'].casefold())
+        return ' '.join(text.split())
+    return heading(item)==heading(stored)
+
+
+def _separated(c,first,second):
+    import families
+    keys=(first,second)
+    return families.separation_reason(c,keys) or families.separation_reason(
+        c,[families.membership(c,k)['family'] for k in keys])
+
+
 def resolve(c,d,extra=()):
     """A resolved key keeps stable edition links even if sellers spell a name differently."""
-    from storage import meta
+    from storage import meta,remember
     original=d['key']
-    manual=meta(c,'manual-edition:'+d['lot'])
+    manual=meta(c,'manual-catalog-model:'+digest(d['url'])) if seller_catalog_sku(d) else None
+    if not manual:manual=meta(c,'manual-edition:'+d['lot'])
     if manual and c.execute('SELECT 1 FROM editions WHERE key=?',(manual['key'],)).fetchone():
         d.update(key=manual['key'],lot=manual['lot'],matched_by='Связь подтверждена вручную')
+        if manual.get('label'):d.update(name=manual['label'],model_family=manual['label'])
+        for field in ('character','variant'):
+            if field in manual:d[field]=manual[field]
         return d
-    key=meta(c,'edition:'+original) or original
-    rows=[json.loads(r[0]) for r in c.execute('SELECT value FROM listings')]
-    rows.extend(dict(row) for row in extra)
+    verified=meta(c,'verified-source-edition:'+d['lot'],{})
+    if verified and verified.get('original_key')==original and not meta(c,'edition:ambiguous:'+original):
+        from nsfw_policy import identity as source_identity
+        conflict=c.execute('SELECT decision FROM duplicate_feedback WHERE left_key=? AND right_key=?',sorted((original,verified['key']))).fetchone()
+        saved=c.execute('SELECT value FROM listings WHERE lot=? AND edition=?',(verified['lot'],verified['key'])).fetchone()
+        if saved and (not conflict or conflict[0]=='same') and verified['identity']==source_identity(d)==source_identity(json.loads(saved[0])):
+            d.update(key=verified['key'],lot=verified['lot'],matched_by='Совпадение комплектации и полной галереи')
+            return d
+    ambiguous=bool(meta(c,'edition:ambiguous:'+original))
+    key=digest('ambiguous source edition',original,d['url'],norm(d['vendor'])) if ambiguous else meta(c,'edition:'+original) or original
+    rows=[json.loads(r[0]) for r in c.execute("""SELECT value FROM listings
+        WHERE NOT coalesce(json_extract(value,'$.source_replaced'),0)
+          AND NOT coalesce(json_extract(value,'$.source_disabled'),0)""")]
+    import sale_policy
+    rows.extend(dict(row) for row in extra if not row.get('source_disabled') and not sale_policy.source_disabled(c,row.get('url')))
+    if d.get('source_fingerprint') and d.get('shop_id') and not ambiguous:
+        same_url=[other for other in rows if other['url']==d['url'] and not other.get('source_superseded')]
+        if not any(other.get('lot')==d['lot'] for other in same_url):
+            equivalent=[other for other in same_url if other.get('lot') and repeated_import(d,other)]
+            if len(equivalent)==1:
+                old=equivalent[0]
+                prior=c.execute('SELECT decision FROM duplicate_feedback WHERE left_key=? AND right_key=?',
+                                sorted((old['key'],original))).fetchone()
+                if (key in (original,old['key']) and (not prior or prior[0]=='same')
+                        and not meta(c,'manual-edition:'+old['lot']) and not meta(c,'edition:ambiguous:'+old['key'])):
+                    if _separated(c,original,old['key']):return d
+                    d.update(old,matched_by='Повторное предложение из того же поста')
+                    return d
+        if len(same_url)==1 and (same_post_reparse(d,same_url[0]) or same_post_reparse(same_url[0],d)
+                or _source_reparse(c,same_url[0],d) or _source_reparse(c,d,same_url[0])
+                or same_post_offer(d,same_url[0]) or (
+                legacy_post(d) and detailed_post_offer(d,same_url[0])) or (
+                same_url[0].get('post_original_key')==original and same_url[0].get('shop_id')==d['shop_id']
+                and not incompatible(d,same_url[0]) and d.get('variant')==same_url[0].get('variant')
+                and same_post_characters(d.get('character'),same_url[0].get('character'))
+                and dispatch_origin(d)==dispatch_origin(same_url[0]))):
+            old=same_url[0]
+            veto=c.execute("SELECT 1 FROM duplicate_feedback WHERE left_key=? AND right_key=? AND decision!='same'",
+                           sorted((old['key'],original))).fetchone()
+            if (old.get('lot') and key in (original,old['key']) and not veto
+                    and not meta(c,'manual-edition:'+old['lot']) and not meta(c,'edition:ambiguous:'+old['key'])):
+                if _separated(c,original,old['key']):return d
+                if post_heading(d):
+                    d.update(verified_stock_quote(old))
+                    if d['price']!=old['price']:
+                        d['matched_by']='Уточнена полная цена того же объявления'
+                        return d
+                else:
+                    d.update(verified_stock_quote(d))
+                    d.update(key=old['key'],lot=old['lot'],post_original_key=original)
+                d['matched_by']='Повторный разбор одного объявления'
+                return d
+    sku=seller_catalog_sku(d)
+    if sku:
+        same={(other['key'],other['lot']) for other in rows if other.get('lot') and seller_catalog_sku(other)==sku
+              and other['url']==d['url'] and not incompatible(d,other)}
+        if len(same)==1:
+            stored_key,stored_lot=next(iter(same));d.update(key=stored_key,lot=stored_lot,matched_by='Точный артикул и ссылка магазина')
+            return d
+        if any(other['key']==key and seller_catalog_sku(other) and seller_catalog_sku(other)!=sku for other in rows):
+            remember(c,'edition:ambiguous:'+original,True)
+            key=digest('catalog SKU',original,sku);ambiguous=True
     conflicts=set()
     candidates={}
     for other in rows:
@@ -129,12 +470,16 @@ def resolve(c,d,extra=()):
             candidates[other['key']]=reason
     valid={k:r for k,r in candidates.items() if k not in conflicts}
     if key in conflicts:
-        key=digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'))
+        key=digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'),sku) if sku else digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'))
     exact={k for k,v in valid.items() if v=='JAN'}
     keys=exact or set(valid)
-    if len(keys)==1 and not any(other['key']==key for other in rows):
-        key=next(iter(keys))
+    if len(keys)==1 and (not ambiguous or exact) and not any(other['key']==key for other in rows):
+        candidate=next(iter(keys))
+        if _separated(c,original,candidate):return d
+        key=candidate
         d['matched_by']=valid[key]
+        ambiguous=False
+    if ambiguous:d['identity_ambiguous']=True
     if key!=original:
         d.update(key=key,lot=digest(key,d['url'],norm(d['vendor'])))
     d['lot']=meta(c,'lot:'+d['lot'],d['lot'])

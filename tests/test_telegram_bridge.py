@@ -241,6 +241,20 @@ class ReadTests(unittest.TestCase):
         self.assertEqual([p["id"] for p in batch], [21])
         self.assertEqual(tg.poll("@gallery", cursor), ([], 21))
 
+    def test_acknowledge_only_the_committed_ids_in_one_channel(self):
+        self.client.send_read_acknowledge = AsyncMock(return_value=True)
+        self.client.return_value = AsyncMock(return_value=SimpleNamespace(dialogs=[
+            SimpleNamespace(peer=types.PeerChannel(7), read_inbox_max_id=17, unread_count=2)
+        ]))()
+        self.assertEqual(tg.acknowledge("@gallery", 17, 7), dict(through=17, unread=2, peer=7))
+        self.client.send_read_acknowledge.assert_awaited_once_with(self.peer, max_id=17)
+        self.client.send_read_acknowledge.reset_mock()
+        for url, cursor, channel in [("@gallery",0,7), ("@gallery",True,7),
+                                     ("t.me/gallery/12",12,7), ("@gallery",17,9)]:
+            with self.assertRaises(tg.TelegramError):
+                tg.acknowledge(url, cursor, channel)
+        self.client.send_read_acknowledge.assert_not_awaited()
+
     def test_no_protected_photo(self):
         self.peer.noforwards = True
         self.assertIsNone(tg.photo("@gallery", 5))
@@ -367,3 +381,11 @@ class BotTests(unittest.TestCase):
         self.assertTrue(exc.exception.uncertain)
         self.assertNotIn(self.token, str(exc.exception))
         self.conn.request.assert_called_once()
+
+
+    def test_missing_bot_ack_is_uncertain(self):
+        self.reply.status=200
+        self.reply.read.return_value=b'{}'
+        with self.assertRaises(tg.TelegramError) as exc:
+            tg.send("Test")
+        self.assertTrue(exc.exception.uncertain)

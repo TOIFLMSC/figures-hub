@@ -10,6 +10,15 @@ from fastapi.testclient import TestClient
 from sample import fixtures
 
 
+def photo(color):
+    from io import BytesIO
+    from PIL import Image
+    out=BytesIO()
+    Image.new('RGB',(30,30),color).save(out,'PNG')
+    return out.getvalue()
+
+
+
 class ReleaseTests(TestCase):
     def setUp(self):
         self.root=Path(self.enterContext(TemporaryDirectory()))
@@ -31,6 +40,7 @@ class ReleaseTests(TestCase):
         send=self.enterContext(patch.object(worker.tg,'send'))
         url='https://t.me/test_shop/100'
         with s.db(self.path) as c:
+            s.remember(c,'notifications:settings',dict(delivery_interval=0))
             s.save(c,'shops',dict(name='Shop',sources=[dict(url=url,role='Товары')]))
             for _ in range(count):
                 q=dict(Settings(query='Каэдэ',notify=True).model_dump(),revision='test')
@@ -40,13 +50,27 @@ class ReleaseTests(TestCase):
 
     def test_shared_album_once_and_scoped(self):
         send=self.queue_album(2)
-        photos=[b'one',b'two']
+        photos=[photo('red'),photo('blue')]
         with patch.object(worker.tg,'album',return_value=photos) as read:
             worker.deliver(self.path)
             worker.deliver(self.path)
             read.assert_called_once_with('https://t.me/test_shop/100',100)
         send.assert_called_once()
         self.assertEqual(send.call_args.args[1],photos)
+
+    def test_notification_hold_preserves_pending_notices(self):
+        send=self.queue_album()
+        with s.db(self.path) as c:
+            s.remember(c,'notifications:hold',True)
+        with patch.object(worker.tg,'album',return_value=[photo('red'),photo('blue')]) as read:
+            worker.deliver(self.path)
+            send.assert_not_called()
+            read.assert_not_called()
+            with s.db(self.path) as c:
+                self.assertEqual(c.execute('SELECT status FROM notices').fetchone()[0],'Ожидает')
+                s.remember(c,'notifications:hold',False)
+            worker.deliver(self.path)
+            send.assert_called_once()
 
     def test_download_delay_before_sending(self):
         send=self.queue_album()
@@ -57,7 +81,7 @@ class ReleaseTests(TestCase):
             read.assert_called_once()
         with s.db(self.path) as c:
             self.assertEqual(c.execute('SELECT status FROM notices').fetchone()[0],'Ожидает')
-        with patch.object(worker.tg,'album',return_value=[b'photo']),patch.object(worker.time,'time',return_value=10**11):
+        with patch.object(worker.tg,'album',return_value=[photo('red')]),patch.object(worker.time,'time',return_value=10**11):
             worker.deliver(self.path)
         send.assert_called_once()
 
@@ -66,7 +90,7 @@ class ReleaseTests(TestCase):
         def disable(*args):
             with s.db(self.path) as c:
                 s.save(c,'interests',dict(s.rows(c,'interests')[0],paused=True))
-            return [b'jpeg']
+            return [photo('red')]
         with patch.object(worker.tg,'album',side_effect=disable):
             worker.deliver(self.path)
         send.assert_not_called()
@@ -137,7 +161,7 @@ class ReleaseTests(TestCase):
               patch.object(worker.tg,'reader_enabled',return_value=True),
               patch.object(worker.tg,'poll',return_value=(posts,100)),
               patch.object(worker.tg,'recheck',return_value=(posts,[])) as recheck,
-              patch.object(worker.tg,'album',return_value=[b'photo',b'angle']),
+              patch.object(worker.tg,'album',return_value=[photo('red'),photo('green')]),
               patch.object(worker.ai,'enabled',return_value=True),
               patch.object(worker.ai,'run',return_value=dict(items=[item])) as run,
               patch.object(worker.tg,'send') as send):
@@ -148,7 +172,7 @@ class ReleaseTests(TestCase):
             send.assert_called_once()
             recheck.assert_called_once_with(url, [100])
             self.assertIn(item['url'],send.call_args.args[0])
-            self.assertEqual(send.call_args.args[1],[b'photo',b'angle'])
+            self.assertEqual(send.call_args.args[1],[photo('red'),photo('green')])
         with s.db(self.path) as c:
             self.assertEqual(s.meta(c,'cursor:'+url),100)
 

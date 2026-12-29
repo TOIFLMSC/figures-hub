@@ -1,0 +1,60 @@
+(fh_web_proxy) {
+        request_header -X-Forwarded-*
+        reverse_proxy 127.0.0.1:19453 {
+            header_up Host figures.example.invalid
+            header_up -Authorization
+            header_up -Forwarded
+            header_up -X-Real-IP
+            header_up -X-Hub-*
+            header_up X-Forwarded-Proto https
+            header_up X-Forwarded-Host figures.example.invalid
+            header_up X-Forwarded-For {http.request.remote.host}
+            header_up X-Figures-IP {http.request.remote.host}
+            transport http {
+                dial_timeout 3s
+                response_header_timeout 45s
+            }
+        }
+}
+
+figures.example.invalid {
+    header Cache-Control "private, no-store"
+    @assets {
+        host figures.example.invalid
+        header Host figures.example.invalid
+        method GET
+        not header Upgrade *
+        path / /marin-16.png /marin-32.png /access.js /access.css /app.webmanifest /icon-180.png /icon-192.png /icon-512.png /static/marin.png /static/atlas.png /access/state
+    }
+    @photo {
+        host figures.example.invalid
+        header Host figures.example.invalid
+        method GET
+        not header Upgrade *
+        path_regexp fh_photo ^/photo/[0-9a-f]{32}$
+    }
+    @actions {
+        host figures.example.invalid
+        header Host figures.example.invalid
+        method POST
+        not header Upgrade *
+        path /hub /access/unlock /access/lock /access/sleep /access/resume /access/active /access/check /access/devices /access/revoke /access/logout
+    }
+    handle @assets {
+        import fh_web_proxy
+    }
+    handle @photo {
+        import fh_web_proxy
+    }
+    handle @actions {
+        import fh_web_proxy
+    }
+    handle {
+        respond 404
+    }
+    handle_errors {
+        header Cache-Control "private, no-store"
+        header Content-Type "text/plain; charset=utf-8"
+        respond "Figures Hub временно недоступен. Проверьте связь с домашним ПК и повторите попытку." 503
+    }
+}

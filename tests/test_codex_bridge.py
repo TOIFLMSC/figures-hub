@@ -49,6 +49,17 @@ class CodexBridgeTests(unittest.TestCase):
                 bridge.run("expand", payload, thread)
         self.cli.assert_not_called()
 
+    def test_feed_model_profile_and_reasoning_effort(self):
+        self.cli.return_value=cli_response(dict(items=[],gaps=[]))
+        with patch.dict(os.environ,FIGURES_HUB_FEED_MODEL='gpt-6.2-sol',FIGURES_HUB_FEED_EFFORT='high'):
+            bridge.run('extract_feed',dict(posts=[],interests=[]))
+            cmd=self.cli.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--model')+1],'gpt-6.2-sol')
+            self.assertIn('model_reasoning_effort="high"',cmd)
+            bridge.run('discover',{})
+            cmd=self.cli.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--model')+1],'gpt-6.3-astra')
+
     def test_usage_from_cli_not_model_or_history(self):
         response = dict(items=[], gaps=[])
         readings = dict(input_tokens=2900, cached_input_tokens=1100, output_tokens=95,

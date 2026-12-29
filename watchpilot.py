@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel
 
 import storage as s
+import collection_sources
 import telegram_bridge as tg
 from domain import digest, match_score, norm, now
 
@@ -23,7 +24,7 @@ class Command(BaseModel):
 
 
 def _sources(c):
-    return {v['url'].lower(): shop for shop in s.rows(c, 'shops')
+    return {v['url'].lower(): shop for shop in collection_sources.shops(c)
             for v in shop['sources'] if v['role'] not in ('Отзывы', 'Правила')
             and re.fullmatch(r'https://t\.me/[A-Za-z][A-Za-z0-9_]{2,31}', v['url'])}
 
@@ -38,14 +39,16 @@ def report(c):
     sources = _sources(c)
     import schedule
     if schedule.read(c)['monitor']:
-        sources.update({v['url']:shop for shop in s.rows(c,'shops') for v in shop['sources']
+        sources.update({v['url']:shop for shop in collection_sources.shops(c) for v in shop['sources']
                         if v['role'] not in ('Правила','Отзывы') and v['url'].startswith('https://vk.ru/')
                         and not v['url'].split('/')[-1].startswith(('topic','wall','album','market','product'))})
     rows = []
     for url, shop in sources.items():
         state = channels.get(url, {})
+        receipt = s.meta(c,'tg:read:'+url,{}) if s.meta(c,'tg:read-sources',{}).get(url)==shop['id'] else {}
+        error = state.get('error') or ('Отметка о прочтении · '+receipt['error'] if receipt.get('error') else None)
         rows.append(dict(url=url, shop=shop.get('name','Магазин'), checked=state.get('checked'),
-                         error=state.get('error'), captions=state.get('captions', 0),
+                         error=error, readThrough=receipt.get('through'), captions=state.get('captions', 0),
                          hits=state.get('hits', 0), sample=state.get('sample', False),
                          pending=state.get('run') != data.get('run')))
     return dict(active=data.get('active', False), interests=len(_interests(c)), channels=rows,
@@ -68,7 +71,7 @@ def record_live(c,url,shop,posts,cursor,sample=False):
     s.remember(c,KEY,data)
 
 
-def routes(app, path):
+def routes(app, path, *, remote=False):
     @app.post('/api/watchpilot')
     def command(data: Command, demo: bool = False):
         if demo:
@@ -76,7 +79,8 @@ def routes(app, path):
         with s.db(path) as c:
             state = s.meta(c, KEY, {})
             if data.mode != 'stop':
-                if not tg.reader_enabled():
+                from private_config import account_presence
+                if not tg.reader_enabled() and not (remote and account_presence()['telegram']):
                     raise HTTPException(409, 'Сначала подключите Telegram.')
                 if not _sources(c) or not _interests(c):
                     raise HTTPException(409, 'Добавьте канал магазина и активный интерес.')
@@ -151,13 +155,14 @@ def _batch(url, cursor, replay):
 
 
 def _events(url, posts, shop, interests, previous, sample):
+    import sale_policy
     matchers = _matchers(interests, shop['id'])
     events = []
     for post in posts:
         valid=(post['url'] == url+'/'+str(post['id']) or
                (post.get('source')==url and url.startswith('https://vk.ru/') and
                 bool(re.fullmatch(r'https://vk.ru/wall-[1-9]\d*_'+str(post['id']),post['url']))))
-        if not post['text'].strip() or not valid:
+        if not post['text'].strip() or not valid or sale_policy.bookari_live_photo(post):
             continue
         if re.search(r'\b(?:брелок|брелоки|брелки|значок|постер|футболка|keychain|keyring)\b',post['text'].strip().splitlines()[0],re.I):
             continue
@@ -235,6 +240,9 @@ def send_once(path, event_id, expected_chat, *, approved=False, album_test=False
                 or tg._bot() != (saved.get('token'), expected_chat)):
             raise ValueError('Проверьте сохранённого получателя.')
         with s.db(path) as c:
+            import forum
+            if forum.active(c):
+                raise ValueError('Рассылка настроена по темам Figures Hub.')
             if (s.meta(c, 'bot_test', {}).get('state') != 'Доставлено в Telegram'
                     or s.meta(c, receipt_key)):
                 raise ValueError('Получатель не проверен или попытка уже выполнялась.')

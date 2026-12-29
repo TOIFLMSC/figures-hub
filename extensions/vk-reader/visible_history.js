@@ -2,13 +2,13 @@
 
 // The owner explicitly dedicates this window. Chrome's active tab may change
 // inside it, but the OS window is never programmatically focused.
-function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,limit=3}){
-  const KEY='vkVisibleHistory', CREATED='vkVisibleGeneration'
+function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,limit=3,lane=0,windowBounds=null}){
+  const KEY='vkVisibleHistory'+(lane?':'+lane:''), CREATED='vkVisibleGeneration'+(lane?':'+lane:'')
   const markerBase=chrome.runtime.getURL('history-window.html')
   let running=Promise.resolve(),opening=null
   const load=async()=>(await chrome.storage.session.get(KEY))[KEY]
   const save=async value=>value?chrome.storage.session.set({[KEY]:value}):chrome.storage.session.remove(KEY)
-  const marker=plan=>markerBase+'#'+plan.generation
+  const marker=plan=>markerBase+'#'+plan.generation+(lane?'~'+lane:'')
   const address=tab=>tab.pendingUrl||tab.url||''
   function matches(tab,record){
     try{
@@ -65,7 +65,9 @@ function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,
     const remote=await listSources(),plan=remote.history
     let job=await load()
     if(job&&(!plan?.active||plan.mode!=='visible'||job.generation!==plan.generation)){
-      await release(job,true);job=null
+      if(plan?.verified&&plan.window?.state==='incomplete'&&job.generation===plan.generation)return false
+      const reuse=Boolean(plan?.verified&&plan.active&&job.generation!==plan.generation&&(plan.previous_generation===job.generation&&plan.run===job.run||!lane&&plan.parallel!==3))
+      await release(job,!reuse);job=null
     }
     if(!plan?.active||plan.mode!=='visible'||!remote.monitorAllowed)return
     const pending=pendingEntries(remote,plan)
@@ -78,10 +80,29 @@ function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,
     }
     if(!job){
       const windows=await chrome.windows.getAll({windowTypes:['normal'],populate:true})
-      const candidates=windows.filter(w=>!w.incognito&&w.tabs?.some(t=>address(t)===marker(plan)))
+      let candidates=windows.filter(w=>!w.incognito&&w.tabs?.some(t=>address(t)===marker(plan)))
+      // An explicitly restarted verified pass may reuse the user's existing
+      // dedicated collector window and its screen placement. Never touch a
+      // window containing tabs outside the configured walls and marker.
+      if(!candidates.length&&plan.verified&&(!lane||plan.previous_generation)){
+        const allowed=configuredEntries(remote,plan)
+        const previousMarker=plan.previous_generation?marker({...plan,generation:plan.previous_generation}):null
+        const isPrevious=t=>previousMarker?address(t)===previousMarker:!lane&&address(t).startsWith(markerBase+'#')
+        const old=windows.filter(w=>!w.incognito&&w.tabs?.some(isPrevious)&&w.tabs.length<=limit+1&&w.tabs.filter(t=>!isPrevious(t)).every(t=>allowed.some(v=>matches(t,v))))
+        if(old.length===1){
+          const win=old[0],marks=win.tabs.filter(isPrevious)
+          if(marks.length===1){
+            await chrome.tabs.update(marks[0].id,{url:marker(plan)})
+            const renewed=await readWindow(win.id)
+            if(renewed?.tabs?.some(t=>address(t)===marker(plan)))candidates=[renewed]
+            else return true
+          }
+        }
+      }
       if(candidates.length){
         job=candidates.length===1?adopt(plan,candidates[0],configuredEntries(remote,plan)):null
         if(!job){await status(plan,'changed');return}
+        await chrome.storage.local.set({[CREATED]:plan.generation})
       }else{
         // A manually closed window stays closed until a new explicit start.
         if((await chrome.storage.local.get(CREATED))[CREATED]===plan.generation){
@@ -90,14 +111,14 @@ function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,
         opening=new Set(windows.map(w=>w.id))
         try{
           await chrome.storage.local.set({[CREATED]:plan.generation})
-          const win=await chrome.windows.create({focused:false,type:'normal',width:1100,height:850,url:marker(plan)})
+          const win=await chrome.windows.create({focused:false,type:'normal',width:1100,height:850,...(windowBounds||{}),url:marker(plan)})
           if(!win?.id)throw Error('Окно не открыто')
           const tabs=await chrome.tabs.query({windowId:win.id})
           if(tabs.length!==1){await status(plan,'changed');return}
           job={run:plan.run,generation:plan.generation,windowId:win.id,markerId:tabs[0].id,
             marker:marker(plan),tabs:[],activeSource:null,turn:0}
           await save(job)
-          return
+          return true
         }catch{await status(plan,'error');return}
         finally{opening=null}
       }
@@ -115,7 +136,8 @@ function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,
     // Completed walls relinquish a slot; uncompleted ones keep their
     // scroll position while a different active tab is processed.
     for(const record of [...job.tabs]){
-      if(pending.some(v=>v.source===record.source))continue
+      const needsSlot=pending.some(v=>!job.tabs.some(t=>t.source===v.source))&&job.tabs.length>=limit
+      if(pending.some(v=>v.source===record.source)||plan.verified&&plan.sources[record.source]?.state==='stalled'&&!needsSlot)continue
       if(!owned(job,await readWindow(job.windowId))){await status(plan,'changed');await release(job);return}
       const recordTab=await chrome.tabs.get(record.id)
       if(recordTab.status!=='complete'||!matches(recordTab,record))return
@@ -130,8 +152,9 @@ function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,
       job.tabs.push({...record,id:tab.id,served:0,progress:{}})
       await save(job)
     }
-    const next=job.tabs.find(v=>v.source===job.activeSource)||
-      [...job.tabs].sort((a,b)=>a.served-b.served)[0]
+    const available=job.tabs.filter(v=>pending.some(p=>p.source===v.source))
+    const next=available.find(v=>v.source===job.activeSource)||
+      [...available].sort((a,b)=>a.served-b.served)[0]
     if(!next)return
     const tab=await chrome.tabs.get(next.id)
     if(!owned(job,await readWindow(job.windowId))||!matches(tab,next))return
@@ -148,15 +171,16 @@ function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,
     if(live.status!=='complete'){
       next.loadingSince=next.loadingSince||clock()
       if(clock()-next.loadingSince>180000){await status(plan,'error');await release(job);return}
-      next.served=++job.turn;job.activeSource=null;await save(job);return
+      next.served=++job.turn;job.activeSource=null;await save(job);return false
     }
     delete next.loadingSince
+    if(plan.sources[next.source].state==='waiting'&&next.progress?.state==='stalled')next.progress={}
     try{
-      const result=await collect(live,plan.sources[next.source],{...next.progress,source:next.source,owner:next.owner,run:plan.run},guard,true)
+      const result=await collect(live,plan.sources[next.source],{...next.progress,source:next.source,owner:next.owner,run:plan.run,generation:plan.generation,verified:plan.verified===true},guard,true)
       if(!await guard(false))return
       next.progress=result
       if(result.state==='backpressure'){
-        await save(job);return
+        await save(job);return true
       }else if(result.state==='visibility'){
         await status(plan,'hidden')
       }else{
@@ -165,9 +189,19 @@ function createVisibleHistory({chrome,listSources,collect,report,clock=Date.now,
         job.activeSource=null
       }
       await save(job)
+      return result.state==='scanning'||result.state==='boundary'
     }catch(error){
       // User activity and a hidden window are retried without taking focus.
       if(!await guard())return
+      if(plan.verified&&['TimeoutError','TypeError','AbortError','TransientVKError'].includes(error.name)){
+        await save(job);return true
+      }
+      if(plan.verified){
+        const detail=String(error?.message||error||'Ошибка чтения области').slice(0,500)
+        await report(plan,'error',{source:next.source,detail})
+        next.progress={...next.progress,state:'stalled'};next.served=++job.turn;job.activeSource=null
+        await save(job);return true
+      }
       await status(plan,'error')
       await release(job,true)
     }

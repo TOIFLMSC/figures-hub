@@ -23,6 +23,7 @@ def retain_match(c,q,d):
 
 
 def _watched(c,q):
+    import sale_policy
     # A saved association is required. Other interests and manual saves are not candidates.
     rows=c.execute("""SELECT l.value FROM listings l JOIN (
         SELECT lot FROM matches WHERE interest=?
@@ -31,7 +32,7 @@ def _watched(c,q):
     filters=dict(q,budget=None,minimum=None)
     for row in rows:
         d=json.loads(row[0])
-        if accepts(filters,d) and s.within(q,d):
+        if sale_policy.supported(d) and accepts(filters,d) and s.within(q,d):
             yield d
 
 
