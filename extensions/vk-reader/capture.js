@@ -24,10 +24,11 @@
       return wallId(url.pathname.replace(/^\//,''))||wallId(url.searchParams.get('w'))||wallId(url.searchParams.get('z'))
     }catch{return null}
   }
-  function wallMatches(source){
+  function wallMatches(source,owner=''){
     const page=new URL(location.href),selected=new URL(source)
+    const path=page.pathname.replace(/\/$/,'').toLowerCase()
     return ['https://vk.ru','https://vk.com'].includes(page.origin)&&
-      page.pathname.replace(/\/$/,'').toLowerCase()===selected.pathname.replace(/\/$/,'').toLowerCase()
+      (path===selected.pathname.replace(/\/$/,'').toLowerCase()||(/^-[1-9]\d*$/.test(owner)&&path==='/wall'+owner))
   }
   function closedWall(){
     return [...document.querySelectorAll('header,[data-testid*="group-header"],[data-testid*="community-header"],.page_top')]
@@ -92,7 +93,7 @@
       const key=id.owner+'_'+id.id
       if(!candidates.has(key))candidates.set(key,{root,id})
     }
-    return {roots,cards:[...candidates.values()]}
+    return {roots,cards:[...candidates.values()],rejected}
   }
   const commentSelector='[class*="Comment"],[data-testid*="comment"],[class*="Reply"],[data-testid*="reply"]'
   const chromeSelector='header,footer,nav,[role="toolbar"],[role="menu"],[class*="ContextMenu"],[class*="PostHeader"],[class*="PostFooter"],[class*="Avatar"],[class*="Author"],[class*="PostActions"],'+commentSelector
@@ -130,10 +131,66 @@
       (node.contains(control)||control.previousElementSibling===node||control.parentElement===node.parentElement||
         control.matches('.wall_post_more,[class*="PostTextMore"],[class*="showMore"]')))
   }
-  function expand(source){
-    if(!wallMatches(source)||closedWall()||location.search||location.hash)return 0
+  // VK may render the wall inside a scrollable SPA container. Choose an
+  // ancestor shared by verified wall cards rather than an arbitrary scroller.
+  function wallScroller(cards){
+    const counts=new Map()
+    for(const {root} of cards){
+      for(let node=root.parentElement;node&&node!==document.documentElement;node=node.parentElement){
+        if(node===document.scrollingElement||!node.clientHeight||node.scrollHeight<=node.clientHeight+1)continue
+        if(/^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY))
+          counts.set(node,(counts.get(node)||0)+1)
+      }
+    }
+    return [...counts].sort((a,b)=>b[1]-a[1])[0]?.[0]||document.scrollingElement
+  }
+  function historyMetrics(cards){
+    const target=wallScroller(cards)
+    return {position:Math.round(target.scrollTop),extent:Math.round(target.scrollHeight),
+      viewport:Math.round(target.clientHeight),target:target===document.scrollingElement?'document':'element',
+      rendered:cards.length,page:/^\/wall-[1-9]\d*\/?$/.test(location.pathname)?'wall':'profile',visibility:document.visibilityState==='visible'?'visible':'hidden'}
+  }
+  function historyStatus(source,owner=''){
+    if(!wallMatches(source,owner)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
+    const cards=candidateCards().cards.filter(v=>!owner||String(v.id.owner)===owner)
+    return historyMetrics(cards)
+  }
+  const usable=scroll=>scroll.visibility==='visible'&&scroll.viewport>=120
+  function historyStep(source,owner='',visibleOnly=false,fraction=.8){
+    if(!wallMatches(source,owner)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
+    const cards=candidateCards().cards.filter(v=>!owner||String(v.id.owner)===owner)
+    const target=wallScroller(cards)
+    if(visibleOnly&&!usable(historyMetrics(cards)))return {...historyMetrics(cards),paused:true}
+    target.scrollBy({top:Math.max(20,target.clientHeight*Math.max(.2,Math.min(.8,fraction))),behavior:'instant'})
+    return historyMetrics(cards)
+  }
+  function historySeek(source,owner,position){
+    if(!wallMatches(source,owner)||closedWall()||location.search||location.hash)return {error:'Стена недоступна.'}
+    const cards=candidateCards().cards.filter(v=>!owner||String(v.id.owner)===owner)
+    const target=wallScroller(cards)
+    if(!usable(historyMetrics(cards)))return {...historyMetrics(cards),paused:true}
+    target.scrollTo({top:Math.max(0,position),behavior:'instant'})
+    return historyMetrics(cards)
+  }
+  function inViewport(root,target){
+    const r=root.getBoundingClientRect(),top=target===document.scrollingElement?0:target.getBoundingClientRect().top
+    const height=target===document.scrollingElement?innerHeight:target.clientHeight
+    return r.bottom>top+1&&r.top<top+height-1&&r.width>0&&r.height>0
+  }
+  function nearViewport(root,target){
+    const r=root.getBoundingClientRect()
+    if(!target||target===document.scrollingElement)return r.bottom>=-innerHeight&&r.top<=innerHeight*2
+    const viewport=target.getBoundingClientRect(),height=target.clientHeight
+    return r.bottom>=viewport.top-height&&r.top<=viewport.bottom+height
+  }
+  function expand(source,history=false,owner='',visibleOnly=false){
+    if(!wallMatches(source,history?owner:'')||closedWall()||location.search||location.hash)return 0
     let count=0
-    for(const {root,id} of candidateCards().cards){
+    const cards=candidateCards().cards.filter(v=>!history||!owner||String(v.id.owner)===owner)
+    const target=history?wallScroller(cards):null
+    if(visibleOnly&&!usable(historyMetrics(cards)))return 0
+    for(const {root,id} of cards){
+      if(history&&!nearViewport(root,target))continue
       if(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]'))continue
       const node=textNode(root,id)
       if(!node)continue
@@ -157,8 +214,13 @@
     else window.scrollBy({top:Math.min(900,innerHeight*.85),behavior:'instant'})
     return true
   }
+  function cleanDateLabel(value){
+    return String(value||'').trim().replace(/[\u00a0\u202f]/g,' ').replace(/[\u200b\u200e\u200f]/g,'').replace(/\s+/g,' ').toLowerCase()
+      .replace(/^(?:дата публикации|опубликовано|published)\s*:?\s*/i,'')
+      .replace(/\s*(?:\(\s*(?:ред\.?|изменено|отредактировано)\s*\)|[·•,]\s*(?:ред\.?|изменено|отредактировано))$/i,'')
+  }
   function labelDate(value){
-    const text=String(value||'').trim().replace(/\u00a0/g,' ').replace(/\s+/g,' ').toLowerCase()
+    const text=cleanDateLabel(value)
     if(!text||text.length>90)return ''
     const now=new Date()
     const relative=text.match(/^(\d{1,3})\s+(сек(?:\.|унд(?:а|ы)?)?|мин(?:\.|ут(?:а|ы|у)?)?|ч(?:\.|ас(?:а|ов)?)?)\s+назад$/i)
@@ -166,50 +228,90 @@
       const unit=relative[2].startsWith('ч')?3600000:relative[2].startsWith('мин')?60000:1000
       return new Date(+now-(Number(relative[1])+1)*unit).toISOString()
     }
-    if(/^(только что|минуту назад|час назад)$/.test(text))
+    if(/^(только что|минуту назад|час назад)$/.test(text)){
       return new Date(+now-(text==='час назад'?7200000:60000)).toISOString()
-    const time='(?:\\s*(?:,|в)?\\s*([01]?\\d|2[0-3]):([0-5]\\d))?'
-    const day=text.match(new RegExp('^(сегодня|вчера)'+time+'$','i'))
-    if(day){
+    }
+    const time='(?:\\s*(?:[,·•]|в)?\\s*(?:в\\s*)?([01]?\\d|2[0-3]):([0-5]\\d))?'
+    const day=text.match(new RegExp('^(сегодня|вчера|позавчера)'+time+'$','i'))
+    const relativeDay=text.match(/^(\d{1,3})\s+(день|дня|дней|д\.?|сутки|суток|неделю|недели|недель|нед\.?|н\.?)\s+назад$/)
+    const weekdays=['воскресенье','понедельник','вторник','среду','четверг','пятницу','субботу']
+    const weekday=text.match(new RegExp('^(?:в(?:о)?\\s+)?('+weekdays.join('|')+'|среда|пятница|суббота)'+time+'$','i'))
+    if(day||relativeDay||weekday){
       const d=new Date(now)
-      if(day[1]==='вчера')d.setDate(d.getDate()-1)
-      d.setHours(Number(day[2]||0),Number(day[3]||0),0,0)
+      let offset=day?['сегодня','вчера','позавчера'].indexOf(day[1]):relativeDay?Number(relativeDay[1])*(relativeDay[2].startsWith('н')?7:1):0
+      if(weekday){
+        const name=({среда:'среду',пятница:'пятницу',суббота:'субботу'})[weekday[1]]||weekday[1]
+        offset=(now.getDay()-weekdays.indexOf(name)+7)%7||7
+      }
+      d.setDate(d.getDate()-offset)
+      const timed=day||weekday
+      d.setHours(Number(timed?.[2]||0),Number(timed?.[3]||0),0,0)
       return +d<=+now?d.toISOString():''
     }
     const months=['янв','фев','мар','апр','ма','июн','июл','авг','сен','окт','ноя','дек']
-    const named=text.match(new RegExp('^(\\d{1,2})\\s+(янв(?:аря)?|фев(?:раля)?|мар(?:та)?|апр(?:еля)?|май|мая|июн(?:я)?|июл(?:я)?|авг(?:уста)?|сен(?:тября)?|окт(?:ября)?|ноя(?:бря)?|дек(?:абря)?)\\.?\\s*(?:(\\d{4})(?:\\s*г\\.?)?)?'+time+'$','i'))
-    const numeric=text.match(new RegExp('^(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})'+time+'$'))
+    const named=text.match(new RegExp('^(\\d{1,2})\\s+(янв(?:аря)?|фев(?:раля)?|мар(?:та)?|апр(?:еля)?|май|мая|июн(?:я)?|июл(?:я)?|авг(?:уста)?|сен(?:т(?:ября)?)?|окт(?:ября)?|ноя(?:бря)?|дек(?:абря)?)\\.?\\s*(?:(\\d{4})(?:\\s*г\\.?)?)?'+time+'$','i'))
+    const numeric=text.match(new RegExp('^(\\d{1,2})\\.(\\d{1,2})(?:\\.(\\d{4}))?'+time+'$'))
     if(!named&&!numeric)return ''
     const match=named||numeric
     const month=named?months.findIndex(m=>match[2].startsWith(m)):Number(match[2])-1
     const date=Number(match[1]),year=Number(match[3]||now.getFullYear())
+    if(month<0||month>11||date<1||date>31)return ''
     let d=new Date(year,month,date,Number(match[4]||0),Number(match[5]||0))
     if(!match[3]&&+d>+now)d=new Date(year-1,month,date,Number(match[4]||0),Number(match[5]||0))
     return d.getMonth()===month&&d.getDate()===date&&+d<=+now?d.toISOString():''
   }
+  const timestampSelector='time[datetime],[data-time],[data-timestamp],[data-post-time]'
+  const dateLabelsSelector=dateSelector+',.rel_date,[data-testid*="date" i],[data-testid*="timestamp" i],[class*="PostTime"],[class*="PostDate"],time'
+  const dateAttributes=['title','aria-label','data-tooltip','data-title','data-original-title']
+  function dateCandidates(root,id){
+    const body=textNode(root,id)
+    const outsideBody=v=>!commentArea(root,v)&&!v.closest('[class*="Attachment"],[class*="Player"],[data-testid*="video" i],[data-testid*="photo" i]')&&(!body||(!body.contains(v)&&!v.contains(body)))
+    const outside=v=>visible(v)&&outsideBody(v)
+    const owned=own(root,'a[href],'+dateLabelsSelector+','+timestampSelector,id)
+    // A hidden full-date tooltip linked to this exact post is still useful.
+    // Other hidden labels and foreign/reposted post dates are excluded.
+    const strong=owned.filter(v=>outsideBody(v)&&(sameId(permalink(v),id)||visible(v)&&v.matches(dateLabelsSelector)))
+    const fallback=()=>own(root,'span,div,p,time,button,[role="button"],a,[title],[aria-label],[data-tooltip]',id).filter(outside)
+    return {strong,fallback,timestamps:[root,...owned.filter(v=>v.matches(timestampSelector)&&
+      (outside(v)||strong.some(n=>n===v||n.contains(v))))]}
+  }
+  function labelValues(node){
+    return [...dateAttributes.map(a=>node.getAttribute(a)),node.innerText].filter(Boolean)
+  }
   function dateOf(root,id){
-    const time=own(root,'time[datetime],[data-time],[data-timestamp]',id).find(v=>visible(v)&&!commentArea(root,v))
-    if(time){
-      const value=time.getAttribute('datetime')||time.getAttribute('data-time')||time.getAttribute('data-timestamp')||''
-      const d=/^\d{10,13}$/.test(value)?new Date(Number(value)*(value.length===10?1000:1)):new Date(value)
-      if(Number.isFinite(+d)&&+d>0)return d.toISOString()
-    }
-    const strong=own(root,'a[href],'+dateSelector+',.rel_date,[data-testid*="date"],[class*="PostTime"]',id)
-      .filter(v=>visible(v)&&!commentArea(root,v)&&(v.matches(dateSelector+',.rel_date,[data-testid*="date"],[class*="PostTime"]')||sameId(permalink(v),id)))
-    for(const label of strong){
-      for(const value of [label.getAttribute('title'),label.getAttribute('aria-label'),label.innerText]){
-        const parsed=labelDate(value)
-        if(parsed)return parsed
+    const {strong,fallback,timestamps}=dateCandidates(root,id)
+    for(const node of timestamps){
+      for(const attr of ['datetime','data-time','data-timestamp','data-post-time']){
+        const value=node.getAttribute(attr)||''
+        if(!value)continue
+        const d=/^\d{10}$/.test(value)?new Date(Number(value)*1000):/^\d{13}$/.test(value)?new Date(Number(value)):
+          /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}.*)?$/.test(value)?new Date(value):null
+        if(d&&Number.isFinite(+d)&&d.getUTCFullYear()>=2006&&+d<=Date.now()+60000)return d.toISOString()
       }
     }
-    // SPA typography may have no date-specific class. Accept a single
-    // date-like label outside the body, never a date written in the offer.
-    const body=textNode(root,id)
-    const dates=new Set(own(root,'span,div,p,time',id)
-      .filter(v=>visible(v)&&!commentArea(root,v)&&(!body||(!body.contains(v)&&!v.contains(body))))
-      .map(v=>labelDate(v.innerText)).filter(Boolean))
-    if(dates.size===1)return [...dates][0]
-    return ''
+    let relativeDate=''
+    for(const label of strong){
+      const values=labelValues(label)
+      if(sameId(permalink(label),id))values.push(label.textContent,...[...label.querySelectorAll('span,time')].flatMap(labelValues))
+      for(const value of values){
+        const parsed=labelDate(value)
+        if(!parsed)continue
+        const relative=/назад$|^только что|^сегодня|^вчера|^позавчера|^(?:в(?:о)?\s+)?(?:понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)/i.test(cleanDateLabel(value))
+        if(!relative)return parsed
+        relativeDate ||= parsed
+      }
+    }
+    if(relativeDate)return relativeDate
+    // Unlabelled SPA typography: prefer unambiguous calendar days. A tooltip
+    // and its visible date can differ in precision but must refer to one day.
+    const dates=new Map()
+    for(const node of fallback()){
+      for(const value of labelValues(node)){
+        const parsed=labelDate(value)
+        if(parsed)dates.set(new Date(parsed).toLocaleDateString('sv-SE',{timeZone:'Europe/Moscow'}),parsed)
+      }
+    }
+    return dates.size===1?[...dates.values()][0]:''
   }
   function photoUrl(link){
     try{
@@ -219,18 +321,49 @@
     return ''
   }
   function dateHint(root,id){
-    const body=textNode(root,id)
-    const labels=own(root,'a[href],span,time,[data-testid*="date"],[class*="Date"]',id)
-      .filter(v=>visible(v)&&!commentArea(root,v)&&(!body||(!body.contains(v)&&!v.contains(body))))
+    const {strong,fallback,timestamps}=dateCandidates(root,id)
     const found=new Set()
-    for(const label of labels){
-      for(const v of [label.innerText,label.getAttribute('title'),label.getAttribute('aria-label')]){
-        const value=String(v||'').trim().replace(/\s+/g,' ')
-        if(value.length<=70&&/^(?:\d{1,2}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек)|\d{1,3}\s+(?:мин|час|сек)|сегодня|вчера|только что|\d{1,2}\.\d{1,2}\.\d{4})/i.test(value))
+    for(const node of [...strong,...timestamps,...fallback()].filter(v=>v!==root)){
+      for(const v of labelValues(node)){
+        const value=cleanDateLabel(v)
+        if(value.length<=90&&/^(?:\d{1,3}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек|мин|час|сек|день|дня|дней|д\.?|сут|нед|н\.?)|сегодня|вчера|позавчера|только что|минуту назад|час назад|(?:в(?:о)?\s+)?(?:понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)|\d{1,2}\.\d{1,2})/i.test(value))
           found.add(value)
+        if(found.size>=3)return [...found]
       }
     }
-    return [...found].slice(0,3).join(' / ')
+    if(found.size)return [...found]
+    // A short diagnostic from the rendered header only. This is evidence
+    // for the date parser, never a date inferred from the offer body.
+    const body=textNode(root,id),start=root.getBoundingClientRect().top,
+      end=body&&body!==root?body.getBoundingClientRect().top:start+140
+    const raw=[]
+    for(const node of [root,...root.querySelectorAll('a[href],span,button,time,[title],[aria-label],[data-testid],[data-time],[data-timestamp]')]){
+      const label=node.getAttribute('data-testid')||[...node.classList].filter(v=>/date|time|header/i.test(v)).slice(0,1).join('.')
+      const values=[node.textContent,node.getAttribute('title'),node.getAttribute('aria-label'),node.getAttribute('datetime'),node.getAttribute('data-time'),node.getAttribute('data-timestamp')]
+        .map(v=>String(v||'').trim().replace(/\s+/g,' ')).filter(v=>v&&v.length<=60)
+      const direct=sameId(permalink(node),id)
+      const isDate=/date|time/i.test(label)||node.matches('time,[data-time],[data-timestamp]')
+      const dateValues=values.filter(v=>/\d{1,2}\s*(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек)|\d{1,2}[:.]\d{2}|вчера|сегодня|назад/i.test(v))
+      if(direct||isDate||dateValues.length){
+        const short=[...new Set(direct||isDate?values:dateValues)].join(' / ').slice(0,50)
+        raw.push({score:(direct?5:0)+(isDate?4:0)+(dateValues.length?3:0),value:((body?.contains(node)?'BODY ':'OUT ')+node.tagName+' '+label+' '+short).slice(0,90)})
+      }
+    }
+    if(raw.length)return [...new Set(raw.sort((a,b)=>b.score-a.score).map(v=>v.value))].slice(0,3)
+    const headerNodes=[...root.querySelectorAll('a,span,time,button,[title],[aria-label],[data-testid]')]
+      .filter(v=>visible(v)&&!commentArea(root,v)&&v.getBoundingClientRect().top<Math.min(start+160,end+8)&&
+        (!body||!body.contains(v))&&!v.closest('[class*="Attachment"],[class*="Player"]'))
+    const diagnostics=[]
+    for(const node of headerNodes){
+      const values=[node.getAttribute('title'),node.getAttribute('aria-label'),node.getAttribute('datetime'),node.textContent,node.innerText]
+        .map(v=>String(v||'').trim().replace(/\s+/g,' ')).filter(v=>v&&v.length<=80)
+      if(!values.length)continue
+      const short=[...new Set(values)].join(' / ').slice(0,65)
+      const klass=[...node.classList].filter(v=>/date|time|header/i.test(v)).slice(0,1).join('.')
+      const score=(/\d|сегодня|вчера|назад|yesterday|today/i.test(short)?3:0)+(klass?2:0)
+      diagnostics.push({score,value:(node.tagName+(klass?'.'+klass:'')+' '+short).slice(0,90)})
+    }
+    return [...new Set(diagnostics.sort((a,b)=>b.score-a.score).map(v=>v.value))].slice(0,3)
   }
   function diagnostics(roots,cards,stats){
     // Only structural counters and UI component names; no page text, IDs,
@@ -253,28 +386,114 @@
       .slice(0,3).map(label).join(', '):hints
     return 'Контейнеры '+roots.length+'; ID '+stats.ids+'; без текста '+stats.noText+'; свёрнуто '+stats.collapsed+'; фото '+stats.lazy+'; '+shape
   }
-  function collect(source){
-    if(!wallMatches(source))return {error:'Откройте выбранное сообщество VK.'}
+  function collect(source,history=false,owner='',visibleOnly=false,strict=false){
+    if(!wallMatches(source,history?owner:''))return {error:'Откройте выбранное сообщество VK.'}
     if(closedWall())return {error:'Закрытое сообщество пропущено.'}
     const slug=new URL(source).pathname.replace(/\/$/,'').toLowerCase()
-    const {roots,cards}=candidateCards()
+    const {roots,cards:foundCards,rejected}=candidateCards()
+    if(!history&&new Set(foundCards.filter(v=>!v.root.querySelector('[data-testid="ad-label"]')).map(v=>v.id.owner)).size>1)
+      return {error:'На странице обнаружены записи разных стен.'}
+    const cards=foundCards.filter(v=>!history||!owner||String(v.id.owner)===owner)
+    if(visibleOnly&&!usable(historyMetrics(cards)))return {records:[],candidateIds:[],scroll:historyMetrics(cards),paused:true}
     const records=[],stats={ids:cards.length,noText:0,collapsed:0,lazy:0,other:0}
     const dateHints=new Set()
-    for(const {root,id} of cards){
-      if(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]')){stats.other++;continue}
+    const target=history?wallScroller(cards):null
+    const selected=history?cards.filter(v=>strict?inViewport(v.root,target):nearViewport(v.root,target)):cards
+    const blockers=[],mediaOnly=[],coreIds=[],geometry={},excluded=[]
+    const blockerGeometry=root=>{const r=root.getBoundingClientRect(),top=target===document.scrollingElement?0:target.getBoundingClientRect().top;return {top:Math.round(r.top-top),bottom:Math.round(r.bottom-top)}}
+    const isAd=root=>Boolean(root.querySelector('a[href*="ads.vk"],[data-testid="ad-label"]'))
+    const skeleton='[aria-busy="true"],[data-testid*="skeleton" i],[class*="Skeleton" i]'
+    if(strict){
+      const recognised=cards.map(v=>v.root),column=cards[0]?.root.getBoundingClientRect()
+      const publisher=root=>{
+        const top=root.getBoundingClientRect().top
+        const match=[...root.querySelectorAll('a[href]')].map(a=>({a,text:String(a.innerText||a.textContent||'').trim()}))
+          .find(({a,text})=>visible(a)&&a.getBoundingClientRect().top<top+145&&text.length>=2&&text.length<=120&&
+            !permalink(a)&&!/^(верифицировано|подтвержд[её]нный бизнес|действия)$/i.test(text))
+        if(!match)return {text:'',link:''}
+        let link=''
+        try{
+          const u=new URL(match.a.href,location.href)
+          if(['https:','http:'].includes(u.protocol)&&u.pathname!=='/')
+            link=([ 'vk.ru','vk.com' ].includes(u.hostname)?'vk.ru':u.hostname)+u.pathname.replace(/\/$/,'').toLowerCase()
+        }catch{}
+        return {text:match.text.toLowerCase(),link}
+      }
+      const shopPublishers=recognised.map(publisher)
+      const publishers=new Set(shopPublishers.map(v=>v.text).filter(Boolean))
+      const publisherLinks=new Set(shopPublishers.map(v=>v.link).filter(Boolean))
+      for(const root of [...new Set([...rejected,...roots.filter(v=>v.matches(semanticSelector))])]){
+        if(!inViewport(root,target)||isAd(root)||recognised.some(v=>v===root||v.contains(root)||root.contains(v)))continue
+        const id=directId(root)
+        if(id&&String(id.owner)!==owner)continue
+        const r=root.getBoundingClientRect()
+        const aligned=column&&Math.min(r.right,column.right)-Math.max(r.left,column.left)>=Math.min(r.width,column.width)*.5&&r.height>=45
+        const explicitPost=root.matches('[data-testid="post"],[data-testid="wall-post"],[data-testid="wall_post"],.post,._post,.feed_row')
+        const hasPostEvidence=Boolean(explicitPost||id||rejected.includes(root)||root.matches(skeleton)||root.querySelector(textSelector+','+dateSelector+','+skeleton))
+        // The generic article role is also used by VK outside its actual feed.
+        // An unidentified slot in the wall's row structure still blocks progress.
+        const sameRow=recognised.some(v=>v.parentElement===root.parentElement||
+          v.parentElement?.parentElement===root.parentElement?.parentElement&&
+          v.parentElement?.parentElement!==document.body)
+        const composer=!hasPostEvidence&&Boolean(root.querySelector('textarea,[contenteditable="true"],[role="textbox"]'))
+        const cardText=String(root.innerText||'').replace(/\s+/g,' ')
+        const links=[...root.querySelectorAll('a[href]')].map(permalink).filter(Boolean),wallLinks=links.length
+        const wallOwners=[...new Set(links.map(v=>v.owner))]
+        const authorInfo=publisher(root),author=authorInfo.text
+        const businessVideo=!hasPostEvidence&&!wallLinks&&/Подтвержд[её]нный бизнес/i.test(cardText)&&
+          /(?:Воспроизвести|Приостановить)/i.test(cardText)&&/(?:Включить|Выключить) звук/i.test(cardText)&&/Выбор реакции/i.test(cardText)
+        // A foreign verified publisher with its own profile link is also
+        // a recommendation when VK omits the wall permalink entirely.
+        const foreignIdentity=wallOwners.length>0||Boolean(authorInfo.link&&publisherLinks.size>0&&!publisherLinks.has(authorInfo.link))
+        const foreignVerified=!hasPostEvidence&&sameRow&&aligned&&foreignIdentity&&wallOwners.every(v=>String(v)!==owner)&&
+          author&&publishers.size>0&&!publishers.has(author)&&cardText.toLowerCase().startsWith(author)&&
+          /(?:Верифицировано|Подтвержд[её]нный бизнес)\s*·\s*Действия/i.test(cardText)
+        if(businessVideo||foreignVerified){
+          const key=(foreignVerified?author+' '+(wallOwners.length?wallOwners.join(','):authorInfo.link):cardText.split(/Подтвержд[её]нный бизнес/i)[0]).trim().slice(0,120)
+          // Keep the existing wire reason for verified non-wall anchors;
+          // kind records whether the insertion is a video or foreign card.
+          if(key){excluded.push({reason:'business_video_promo',kind:foreignVerified?'foreign_verified_card':'business_video',key,...blockerGeometry(root)});continue}
+        }
+        if(hasPostEvidence||aligned&&sameRow&&!composer){
+          const describe=node=>node?{tag:node.tagName,classes:[...node.classList].filter(v=>/^[a-zA-Z_-][a-zA-Z0-9_-]{1,70}$/.test(v)).slice(0,4),testId:(node.getAttribute('data-testid')||'').replace(/[^a-zA-Z_-]/g,'').slice(0,60)}:null
+          blockers.push({reason:'unknown_card',...blockerGeometry(root),shape:describe(root),parent:describe(root.parentElement),sameRow,hasPostEvidence,
+            children:[...root.children].slice(0,5).map(describe),textLength:String(root.innerText||'').length,
+            wallLinks,wallOwners,publisher:author,publisherMatches:publishers.has(author),publisherLink:authorInfo.link,publisherLinkMatches:publisherLinks.has(authorInfo.link),images:root.querySelectorAll('img').length,
+            preview:String(root.innerText||'').trim().replace(/\s+/g,' ').slice(0,180)})
+        }
+      }
+      // A loading row can precede the appearance of its article wrapper.
+      if(column){
+        const scope=target===document.scrollingElement?document:target
+        for(const node of scope.querySelectorAll(skeleton)){
+          const r=node.getBoundingClientRect()
+          if(r.height>=80&&r.width>=Math.min(120,column.width*.4)&&r.right>column.left&&r.left<column.right&&inViewport(node,target)&&!recognised.some(v=>v.contains(node))){blockers.push({reason:'loading_wall',...blockerGeometry(node)});break}
+        }
+      }
+    }
+    for(const {root,id} of selected){
+      if(isAd(root)){stats.other++;continue}
+      const url='https://vk.ru/wall'+id.owner+'_'+id.id
+      if(strict){
+        coreIds.push(url)
+        const rect=root.getBoundingClientRect(),top=target===document.scrollingElement?0:target.getBoundingClientRect().top
+        geometry[url]=[Math.round(rect.top-top),Math.round(rect.bottom-top)]
+      }
       const node=textNode(root,id)
-      if(!node){stats.noText++;continue}
-      if(textControls(root,id,node).length){stats.collapsed++;continue}
-      const text=String(node.innerText||'').trim()
-      if(!text||text.length>60000){stats.noText++;continue}
+      const text=String(node?.innerText||'').trim()
+      if(!strict&&!text||text.length>60000){stats.noText++;if(strict)blockers.push({url,reason:'no_text'});continue}
+      if(node&&textControls(root,id,node).length){stats.collapsed++;if(strict)blockers.push({url,reason:'collapsed_text'});continue}
       const media=postMedia(root,id)
+      const sources=img=>[img.currentSrc,img.getAttribute('src'),img.getAttribute('data-src'),img.getAttribute('data-original')].map(photoUrl).find(Boolean)||''
+      if(strict&&(root.matches(skeleton)||[...root.querySelectorAll(skeleton)].some(v=>visible(v)&&bodyElement(root,v)))){stats.lazy++;blockers.push({url,reason:'loading_card'});continue}
       // Fully loaded photos are preferred; let the next attempt bring
       // an incomplete album into view instead of silently losing photos.
-      if(media.some(img=>!img.complete||img.naturalWidth===0)){stats.lazy++;continue}
+      if(media.some(img=>strict?(!img.complete||img.naturalWidth===0)&&!sources(img):!img.complete||img.naturalWidth===0)){stats.lazy++;if(strict)blockers.push({url,reason:'pending_media'});continue}
       const urls=[]
       for(const img of media){
-        if(img.naturalWidth>=100&&img.naturalHeight>=100){
-          const link=photoUrl(img.currentSrc||img.src)
+        const rect=img.getBoundingClientRect()
+        if(img.naturalWidth>=100&&img.naturalHeight>=100||strict&&sources(img)&&(!img.complete||!img.naturalWidth||rect.width>=75&&rect.height>=75)){
+          const link=strict?sources(img):photoUrl(img.currentSrc||img.src)
           if(link)urls.push(link)
         }
       }
@@ -286,23 +505,31 @@
         if(link)urls.push(link)
       }
       const date=dateOf(root,id)
-      if(!date){
-        const hint=dateHint(root,id)
-        if(hint)dateHints.add(hint)
-      }
-      records.push({origin:'browser-visible',url:'https://vk.ru/wall'+id.owner+'_'+id.id,
-                    ownerId:id.owner,ownerScreenName:slug.slice(1),text,date,photoUrls:[...new Set(urls)]})
-      if(records.length>=100)break
+      const labels=date?[]:dateHint(root,id)
+      for(const label of labels)dateHints.add(label)
+      const pinned=own(root,'[data-testid*="pinned" i],[class*="Pinned" i],header span',id).some(v=>/закрепл[её]н|pinned/i.test(v.innerText||v.getAttribute('aria-label')||''))
+      const record={origin:'browser-visible',url,ownerId:id.owner,ownerScreenName:slug.slice(1),text,date,photoUrls:[...new Set(urls)],pinned,...(labels.length?{dateLabels:labels}:{})}
+      if(strict&&record.photoUrls.length>20){blockers.push({url,reason:'photo_limit'});continue}
+      if(strict&&!text){
+        if(record.photoUrls.length||own(root,'video,[data-testid*="video" i]',id).length)mediaOnly.push({...record,text_state:'media-only'})
+        else blockers.push({url,reason:'no_text'})
+      }else records.push(record)
+      if(!strict&&records.length>=100)break
     }
     const owners=new Set(records.map(v=>v.ownerId))
     if(owners.size>1)return {error:'На странице найдены разные стены. Откройте основную стену магазина.'}
     const skipped=stats.noText+stats.collapsed+stats.lazy+stats.other
     return {records,skipped,source,visible:cards.length,
-      candidateIds:cards.map(({id})=>'https://vk.ru/wall'+id.owner+'_'+id.id),
+      ...(history?{scroll:historyMetrics(cards)}:{}),
+      candidateIds:selected.map(({id})=>'https://vk.ru/wall'+id.owner+'_'+id.id),
+      ...(strict?{coreIds,blockers,mediaOnly,geometry,excluded}:{}),
       dateHints:[...dateHints].slice(0,3),
       diagnostic:skipped||!records.length?diagnostics(roots,cards,stats):''}
   }
   globalThis.figuresHubCollect=collect
   globalThis.figuresHubExpand=expand
   globalThis.figuresHubAdvance=advance
+  globalThis.figuresHubHistoryStep=historyStep
+  globalThis.figuresHubHistorySeek=historySeek
+  globalThis.figuresHubHistoryStatus=historyStatus
 })()

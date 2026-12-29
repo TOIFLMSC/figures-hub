@@ -1,0 +1,445 @@
+"""Owner-confirmed category decisions and a bounded set of examples for shared extraction."""
+from domain import Item, digest, norm, now
+import storage as s
+import sale_policy
+import json
+import re
+from urllib.parse import urlsplit
+
+REVIEW_KIND='nsfw_reviews'
+ADULT_TELEGRAM_CHANNELS={'sugoitoysuncensored','bookarinsfw'}
+SOURCE_RULE_KEY='nsfw:source-default-approved-v1'
+SOURCE_RULE_REASON='Категория NSFW по подтверждённому владельцем правилу специализированного Telegram-канала.'
+MODEL_RULE_REASON='Категория по контрольной выборке пакета автоматической сверки.'
+OWNER_CATEGORY_REASON='Категория NSFW подтверждена владельцем'
+OWNER_EXCLUSION_REASON='Не соответствует категории'
+
+
+def explicit_age_conflict(item):
+    """Detect concrete contradictory evidence while allowing an unspecified age."""
+    reason=str(item.get('nsfw_reason') or '').casefold()
+    reason=re.sub(r'(?<!\w)сведений о несовершеннолетнем персонаже или изображении нет(?=\s*[.!?]|\s*$)','',reason)
+    reason=re.sub(r'(?<!\w)в публикации нет указаний на несовершеннолетнее изображение(?=\s*[.!?]|\s*$)','',reason)
+    return (any(word in reason for word in ('несовершеннолет','малолет','underage','детский персонаж','ребёнок','ребенок'))
+            or bool(re.search(r'\b(?:[0-9]|1[0-7])\s*(?:лет|год(?:а)?)\b',reason)))
+
+
+def source_default(item,post=None):
+    """Owner-designated specialist channels provide an explicit positive prior."""
+    def username(url):
+        try:parsed=urlsplit(url or '')
+        except ValueError:return ''
+        if parsed.scheme not in ('http','https') or parsed.hostname not in ('t.me','telegram.me'):return ''
+        parts=parsed.path.strip('/').casefold().split('/')
+        return parts[1] if len(parts)>1 and parts[0]=='s' else parts[0]
+    explicit=(post or {}).get('source') or item.get('source_url')
+    origin=username(item.get('url'));source=username(explicit) if explicit else origin
+    return source in ADULT_TELEGRAM_CHANNELS and origin==source
+
+
+def apply_source_prior(c,item,post=None):
+    """Use the approved specialist-channel category rule, retaining manual decisions."""
+    if not source_default(item,post) or not sale_policy.supported(item,post):return item
+    key=identity(item);feedback=s.meta(c,'nsfw:feedback:'+key,{})
+    if explicit_age_conflict(item):return dict(item,nsfw=False,nsfw_status='review')
+    if item.get('nsfw_status') in ('adult','excluded') or s.meta(c,'nsfw:veto:'+key) or s.meta(c,'nsfw:conflict:'+key) or feedback.get('decision') in ('adult','excluded') and not feedback.get('sale_unverified'):
+        return item
+    existing=s.meta(c,'nsfw:review:'+key)
+    if existing:
+        previous=s.get(c,REVIEW_KIND,existing)
+        if previous.get('state')=='family-resolved':
+            import family_category
+            try:candidate=review_candidate(item,post)
+            except ValueError:return item
+            if family_category.review_still_covered(c,previous,candidate):
+                return dict(item,nsfw=False,nsfw_status='review')
+    if s.meta(c,SOURCE_RULE_KEY,{}).get('approved') is True:return dict(item,nsfw=True,nsfw_status='adult',nsfw_reason=SOURCE_RULE_REASON)
+    if item.get('nsfw_status')=='review':return item
+    return dict(item,nsfw=False,nsfw_status='review',nsfw_reason='Специализированный Telegram-канал NSFW: категория предполагается по источнику.')
+
+
+def source_review_eligible(c,row):
+    if row['state']!='pending' or not sale_policy.supported(row['item']):return False
+    if any(s.meta(c,prefix+row['key']) for prefix in ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):return False
+    items=[item for item in row.get('items',[row['item']]) if sale_policy.supported(item)]
+    return bool(items and not any(item.get('nsfw_status')=='excluded' for item in items)
+                and any(source_default(item) for item in items))
+
+
+def model_signature(c,item,post=None):
+    import albums
+    import discovery
+    source=(post or {}).get('source') or item.get('source_url') or item['url'].rsplit('/',1)[0]
+    latest=s.meta(c,'feed:latest:'+digest(source,item['url']),'')
+    if post and 'text' in post and 'url' in post:latest=discovery.fingerprint(post)
+    fingerprint=digest(post['text']) if post and 'text' in post else item.get('source_fingerprint','')
+    urls=(post or {}).get('images') or item.get('gallery_urls') or []
+    count=len((post or {}).get('photo_ids') or urls) or item.get('source_photo_count') or 0
+    return digest(item['url'],identity(item),fingerprint or item.get('evidence',''),latest,str(count),*sorted(albums.photo_url_key(url) for url in urls))
+
+
+def model_review_eligible(c,row):
+    if row['state']!='pending' or not sale_policy.supported(row['item']) or any(s.meta(c,prefix+row['key']) for prefix in ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):return False
+    for item in row.get('items',[row['item']]):
+        if item.get('nsfw_status')=='excluded':return False
+        old=existing_offer(c,item)
+        if old and item.get('source_fingerprint') and old.get('source_fingerprint') and item['source_fingerprint']!=old['source_fingerprint']:return False
+    return True
+
+
+def identity(item):
+    parts=[norm(str(item.get(k) or '')) for k in ('character','franchise','maker','name','variant','scale')]
+    return digest(*parts, item.get('url','') if not all(parts[:4]) else '')
+
+
+def article_number(item):
+    articles=set(re.findall(r'(?i)\b(?:артикул|sku)\s*[:№#-]?\s*(\d{4,}(?:-\d{2})?)\b',str(item.get('evidence') or '')))
+    from edition_checks import seller_catalog_sku
+    catalog=seller_catalog_sku(item)
+    if catalog:articles.add(catalog)
+    return next(iter(articles)) if len(articles)==1 else ''
+
+
+def accessory_gallery_variant(item):
+    label=str(item.get('variant') or '').strip().casefold()
+    if re.fullmatch(r'(?:обычная|стандартная|базовая) версия',label):return 'base'
+    if re.fullmatch(r'бонусная версия с (?:иллюстрированной )?(?:открыткой|карточкой|значком|монетой|буклетом)',label):return 'bonus'
+    return ''
+
+
+def shared_base_gallery(items):
+    """Reuse a commercial album only when explicit versions differ by a separate printed/merchandise extra."""
+    if len({identity(item) for item in items})<2:return False
+    articles={article_number(item) for item in items}
+    if len(articles)!=1 or '' in articles:return False
+    for field in ('character','franchise','maker','scale'):
+        values={norm(str(item.get(field) or '')) for item in items}
+        if len(values)!=1 or '' in values:return False
+    return {accessory_gallery_variant(item) for item in items}=={'base','bonus'}
+
+
+def same_seller(c,a,b):
+    if a.get('source_url') and a['source_url']==b.get('source_url') and a.get('vendor') and norm(a['vendor'])==norm(b.get('vendor','')):return True
+    from tariffs import item_sources
+    shops=s.rows(c,'shops')
+    def owners(item):
+        urls=item_sources(item)
+        return {shop['id'] for shop in shops if any(v['url'].lower() in urls and v['role'] not in ('Правила','Отзывы') for v in shop['sources'])}
+    left=owners(a);return len(left)==1 and left==owners(b)
+
+
+def duplicate_promotion(c,item):
+    """An unpriced promotional mention adds no new offer to an exact verified article."""
+    alias=s.meta(c,'nsfw:review-alias:'+identity(item),{})
+    return bool(alias and alias.get('url')==item.get('url') and alias.get('article')==article_number(item)
+                and not item.get('price') and not item.get('deposit'))
+
+
+def link_promotional_review(c,source_id,target_id,article):
+    """Merge a product in a promotional collage into its exact independent seller offer."""
+    source=s.get(c,REVIEW_KIND,source_id);target=s.get(c,REVIEW_KIND,target_id);a=source['item'];b=target['item']
+    if source['state']!='pending' or target['state']!='pending' or source_id==target_id:
+        raise ValueError('Состав карточек для сверки изменился.')
+    if (not article or article_number(a)!=article or article_number(b)!=article or a.get('photo_scope')!='shared'
+        or b.get('photo_scope')=='shared' or a['url']==b['url'] or not same_seller(c,a,b)
+        or a.get('price') or a.get('deposit') or not b.get('price')
+        or any(not a.get(field) or norm(a[field])!=norm(b.get(field,'')) for field in ('character','maker'))
+        or any(a.get(field) and b.get(field) and norm(a[field])!=norm(b[field]) for field in ('franchise','variant','scale'))
+        or (not a.get('franchise') and norm(a['name'])!=norm(b['name']))
+        or len(source.get('items',[a]))!=1 or not sale_policy.supported(a) or not sale_policy.supported(b)):
+        raise ValueError('Тождество позиции в подборке с отдельным предложением не подтверждено.')
+    if any(s.meta(c,prefix+row['key']) for row in (source,target) for prefix in ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):
+        raise ValueError('Есть прежняя разметка категории, нужна отдельная проверка.')
+    alias=dict(url=a['url'],article=article,key=target['key'],target_id=target_id)
+    s.remember(c,'nsfw:review-alias:'+source['key'],alias)
+    s.save(c,REVIEW_KIND,dict(source,state='duplicate',duplicate_of=target_id,reason=f'Один артикул {article} у одного продавца; отдельная публикация содержит точную комплектацию.',updated=now()))
+    return target_id
+
+
+def confirmed(item):
+    return bool(item.get('nsfw') and item.get('nsfw_status')=='adult')
+
+
+def apply_feedback(c,item,post=None):
+    item=dict(item)
+    key=identity(item)
+    decision=s.meta(c,'nsfw:feedback:'+key,{})
+    if decision.get('sale_unverified'):decision={}
+    veto=s.meta(c,'nsfw:veto:'+key)
+    model=s.meta(c,'nsfw:model-feedback:'+key,{})
+    state=item.get('nsfw_status')
+    model_matches=bool(model and model_signature(c,item,post) in model.get('signatures',[]))
+    if model and not model_matches and not decision and not veto and item.get('nsfw_reason')!=SOURCE_RULE_REASON:
+        item.update(nsfw=False,nsfw_status='review',nsfw_reason='Новые сведения после автоматической сверки требуют новой проверки.');state='review'
+    if state=='excluded' or veto:
+        item.update(nsfw=False,nsfw_status='excluded',nsfw_reason=veto or item.get('nsfw_reason',''))
+    elif explicit_age_conflict(item):
+        item.update(nsfw=False,nsfw_status='review')
+    elif decision.get('decision')=='excluded':
+        item.update(nsfw=False,nsfw_status='excluded',nsfw_reason=decision.get('reason',''))
+    elif s.meta(c,'nsfw:conflict:'+key) and state not in ('excluded',):
+        item.update(nsfw=False,nsfw_status='review',nsfw_reason=item.get('nsfw_reason') or 'Новая сверка противоречит прежней классификации')
+    elif decision.get('decision')=='adult' and state!='review':
+        item.update(nsfw=True,nsfw_status='adult',nsfw_reason=decision.get('reason') or 'Категория подтверждена владельцем')
+    elif model and not decision and item.get('nsfw_reason')!=SOURCE_RULE_REASON:
+        if model_matches:
+            item.update(nsfw=model['decision']=='adult',nsfw_status=model['decision'],nsfw_reason=MODEL_RULE_REASON)
+        else:item.update(nsfw=False,nsfw_status='review',nsfw_reason='Новые сведения после автоматической сверки требуют новой проверки.')
+    elif state=='adult' and (not item.get('nsfw') or not item.get('nsfw_reason')):
+        item.update(nsfw=False,nsfw_status='review')
+    elif state=='review':
+        item['nsfw']=False
+    return item
+
+
+def existing_offer(c,item):
+    """Category changes never create a second listing for an exact seller variant."""
+    from domain import dispatch_origin
+    key=identity(item)
+    matches=[]
+    for row in c.execute("SELECT value FROM listings WHERE json_extract(value,'$.url')=?",(item['url'],)):
+        current=json.loads(row[0])
+        if current.get('source_replaced') or not sale_policy.supported(current):continue
+        if identity(current)==key and norm(current.get('vendor',''))==norm(item.get('vendor','')) and dispatch_origin(current)==dispatch_origin(item):
+            matches.append(current)
+    return matches[0] if len(matches)==1 else None
+
+
+def invalidate_matches(c,item,state):
+    """Suspend a prior adult classification when the same offer is contradicted."""
+    nsfw_ids=[q['id'] for q in s.rows(c,'interests') if q['kind']=='NSFW']
+    affected=False
+    for row in c.execute("SELECT lot,value FROM listings WHERE json_extract(value,'$.url')=?",(item['url'],)).fetchall():
+        old=json.loads(row['value'])
+        if identity(old)!=identity(item) or not confirmed(old):continue
+        affected=True
+        old.update(nsfw=False,nsfw_status=state,nsfw_reason=item.get('nsfw_reason',''))
+        c.execute('UPDATE listings SET value=? WHERE lot=?',(s.dump(old),row['lot']))
+        for interest in nsfw_ids:
+            c.execute('DELETE FROM matches WHERE lot=? AND interest=?',(row['lot'],interest))
+            c.execute("UPDATE notices SET status='Отменено' WHERE lot=? AND interest=? AND status='Ожидает'",(row['lot'],interest))
+    return affected
+
+
+def merge_candidates(old,candidate):
+    from domain import dispatch_origin
+    def quote_key(d):return d['url'],norm(d.get('vendor','')),dispatch_origin(d)
+    source=quote_key(candidate)[:2]
+    revision=candidate.get('source_fingerprint')
+    by_source={quote_key(d):d for d in old if quote_key(d)[:2]!=source or not revision or d.get('source_fingerprint')==revision}
+    by_source[quote_key(candidate)]=candidate
+    return list(by_source.values())
+
+
+def review_candidate(item,post=None):
+    candidate=Item.model_validate(item).model_dump()
+    if item.get('sale_history_verified'):candidate['sale_history_verified']=True
+    if post:
+        candidate['source_url']=post.get('source','')
+        candidate['source_fingerprint']=digest(post['text'])
+        if post.get('date'):candidate['date']=post['date'][:10]
+        candidate['gallery_urls']=post.get('images',[])
+        candidate['source_photo_count']=len(post.get('images',[]) or post.get('photo_ids',[]))
+    return candidate
+
+
+def remember_review(c,item,post=None):
+    if sale_policy.source_disabled(c,item.get('url')):return
+    if sale_policy.replaced_heading(c,item,post):return
+    if not sale_policy.supported(item,post) or sale_policy.bulk_excluded_item(c,item,post) or duplicate_promotion(c,item):return
+    item=apply_feedback(c,apply_source_prior(c,item,post),post)
+    key=identity(item);existing=s.meta(c,'nsfw:review:'+key)
+    feedback=s.meta(c,'nsfw:feedback:'+key,{})
+    if feedback.get('sale_unverified'):feedback={}
+    state=item.get('nsfw_status')
+    previous=s.get(c,REVIEW_KIND,existing) if existing else {}
+    review_key='nsfw:review:'+key
+    if previous.get('state')=='family-resolved' and state=='review' and item.get('photo_scope')=='shared':
+        old=previous['item']
+        try:candidate=review_candidate(item,post)
+        except ValueError:return
+        if (candidate['url']!=old['url'] and article_number(candidate) and article_number(candidate)==article_number(old)
+                and same_seller(c,candidate,old) and candidate.get('date','')>old.get('date','')
+                and not explicit_age_conflict(candidate)):
+            # Keep the accepted source intact until all variants of the later post are verified.
+            review_key='nsfw:repeat-review:'+digest(key,item['url'])
+            existing=s.meta(c,review_key)
+            previous=s.get(c,REVIEW_KIND,existing) if existing else {}
+    if previous.get('state')=='family-resolved':
+        import family_category
+        try:candidate=review_candidate(item,post)
+        except ValueError:return
+        if family_category.review_still_covered(c,previous,candidate):return
+        if previous.get('family_category'):family_category.invalidate_review(c,previous['family_category'])
+        if state not in ('adult','excluded'):
+            item=dict(item,nsfw=False,nsfw_status='review',nsfw_reason=item.get('nsfw_reason') or 'Изменились данные проверенного семейства.')
+            state='review'
+    if item.get('nsfw_reason')==MODEL_RULE_REASON and model_signature(c,item,post) in s.meta(c,'nsfw:model-feedback:'+key,{}).get('signatures',[]):return
+    if state=='excluded':
+        affected=invalidate_matches(c,item,'excluded')
+        if affected or feedback.get('decision')!='excluded':
+            s.remember(c,'nsfw:veto:'+key,item.get('nsfw_reason') or 'Позиция исключена по актуальной проверке')
+            if existing:
+                q=s.get(c,REVIEW_KIND,existing)
+                s.save(c,REVIEW_KIND,dict(q,item=Item.model_validate(item).model_dump(),state='resolved',updated=now()))
+        return
+    if confirmed(item):
+        if existing:
+            q=s.get(c,REVIEW_KIND,existing)
+            if q['state']=='pending':
+                if item.get('nsfw_reason')==SOURCE_RULE_REASON and source_default(item,post):
+                    ordinary=[candidate for candidate in q.get('items',[q['item']]) if not source_default(candidate)]
+                    if ordinary:
+                        s.save(c,REVIEW_KIND,dict(q,item=ordinary[-1],items=ordinary,updated=now()))
+                    else:
+                        s.save(c,REVIEW_KIND,dict(q,state='adult',reason=SOURCE_RULE_REASON,decision_origin='source-rule',updated=now()))
+                else:s.save(c,REVIEW_KIND,dict(q,item=Item.model_validate(item).model_dump(),state='resolved',updated=now()))
+        return
+    if feedback.get('decision')=='excluded':return
+    if not (item.get('nsfw') or state=='review'):return
+    try:candidate=review_candidate(item,post)
+    except ValueError:return
+    if sale_policy.media_archived(c,candidate,post):return
+    if state=='review' and (invalidate_matches(c,item,'review') or feedback.get('decision')=='adult'):
+        s.remember(c,'nsfw:conflict:'+key,True)
+    candidates=merge_candidates([d for d in previous.get('items',[previous['item']] if previous else []) if sale_policy.supported(d)],candidate)
+    row=dict(key=key,state='pending',item=candidate,items=candidates,updated=now())
+    if previous.get('non_sale_items'):row['non_sale_items']=previous['non_sale_items']
+    if previous.get('bulk_excluded_items'):row['bulk_excluded_items']=previous['bulk_excluded_items']
+    if existing:row['id']=existing
+    number=s.save(c,REVIEW_KIND,row)
+    s.remember(c,review_key,number)
+    if post and candidate.get('photo_scope')=='shared':
+        import source_gallery_proof
+        source_gallery_proof.remember(c,candidate,post)
+
+
+def seed_existing(c):
+    import json
+    for row in c.execute("SELECT value FROM listings WHERE json_extract(value,'$.nsfw')=1").fetchall():
+        remember_review(c,json.loads(row[0]))
+
+
+def pending(c,limit=50,*,review=None):
+    total=c.execute("SELECT count(*) FROM records WHERE kind=? AND json_extract(value,'$.state')='pending'",(REVIEW_KIND,)).fetchone()[0]
+    if not limit or not total:return dict(total=total,items=[])
+    import review_priority
+    rows=[dict(json.loads(r['value']),id=r['id']) for r in c.execute("SELECT id,value FROM records WHERE kind=? AND json_extract(value,'$.state')='pending' ORDER BY id DESC",(REVIEW_KIND,))]
+    priorities=review_priority.review_ranks(c,rows=rows)
+    rows.sort(key=lambda row:(row['id']!=review,priorities[row['id']]))
+    if limit>0:rows=rows[:limit]
+    return dict(total=total,items=[dict(id=q['id'],priority=priorities[q['id']],name=q['item']['name'],character=q['item']['character'],
+        franchise=q['item']['franchise'],maker=q['item']['maker'],variant=q['item']['variant'],
+        url=q['item']['url'],reason=q['item'].get('nsfw_reason') or 'Нужна проверка признаков категории')
+        for q in rows if sale_policy.supported(q['item'])])
+
+
+def examples(c,limit=12,posts=None):
+    result=[]
+    rows=[row for row in s.rows(c,REVIEW_KIND) if row.get('decision_origin') not in ('source-rule','model-rule')]
+    if posts:
+        from nsfw_review_learning import relevant_examples
+        rows=relevant_examples(rows,posts,limit)
+    for row in rows:
+        if row['state'] not in ('adult','excluded'):continue
+        item=row['item']
+        if sale_policy.source_disabled(c,item.get('url')):continue
+        result.append(dict(**{k:item.get(k,'')[:160] for k in ('name','character','franchise','maker','variant')},
+                           decision=row['state'],reason=row.get('reason','')[:200]))
+        if len(result)>=limit:break
+    return result
+
+
+def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
+    if decision not in ('adult','excluded'):raise ValueError('Неизвестное решение')
+    row=s.get(c,REVIEW_KIND,number)
+    if not row:raise LookupError()
+    if source_rule and (decision!='adult' or s.meta(c,SOURCE_RULE_KEY,{}).get('approved') is not True or not source_review_eligible(c,row)):
+        raise ValueError('Карточка не соответствует подтверждённому правилу источника.')
+    model_approval=s.meta(c,'nsfw:model-batch-approved:'+model_batch,{}) if model_batch else {}
+    if model_batch and (source_rule or not model_review_eligible(c,row) or model_approval.get('decisions',{}).get(str(number))!=decision):
+        raise ValueError('Карточка не входит в подтверждённый пакет автоматической сверки.')
+    item=dict(row['item'])
+    if row['state']=='bulk_excluded' or sale_policy.bulk_excluded_item(c,item):
+        raise ValueError('Фотографии этой позиции не привязаны к отдельной фигурке. Категория не изменена.')
+    if row['state']=='non_sale' or not sale_policy.supported(item):
+        raise ValueError('Продажа этой фигурки не подтверждена. Категория не изменена.')
+    if decision=='adult' and (item.get('nsfw_status')=='excluded' or s.meta(c,'nsfw:veto:'+row['key'])):
+        raise ValueError('Позиция исключена по возрасту или содержанию.')
+    label=reason.strip()[:500] or (OWNER_CATEGORY_REASON if decision=='adult' else OWNER_EXCLUSION_REASON)
+    shadow=[]
+    signatures=set()
+    if source_rule:
+        label=SOURCE_RULE_REASON
+        s.remember(c,'nsfw:source-rule:'+row['key'],dict(at=now(),sources=sorted({candidate['url'] for candidate in row.get('items',[item]) if source_default(candidate)})))
+    elif model_batch:
+        label=MODEL_RULE_REASON
+        for candidate in row.get('items',[item]):
+            if not sale_policy.supported(candidate):continue
+            signatures.add(model_signature(c,candidate))
+            old=existing_offer(c,candidate)
+            if old:signatures.add(model_signature(c,old))
+        s.remember(c,'nsfw:model-feedback:'+row['key'],dict(decision=decision,batch=model_batch,at=now(),signatures=sorted(signatures)))
+    else:
+        import nsfw_shadow
+        shadow=nsfw_shadow.record_owner_decision(c,row,decision)
+        s.remember(c,'nsfw:feedback:'+row['key'],dict(decision=decision,reason=label,at=now()))
+    s.remember(c,'nsfw:conflict:'+row['key'],False)
+    origin='source-rule' if source_rule else 'model-rule' if model_batch else 'owner'
+    s.save(c,REVIEW_KIND,dict(row,state=decision,reason=label,decision_origin=origin,updated=now()))
+    item.update(nsfw=decision=='adult',nsfw_status=decision,nsfw_reason=label)
+    item=apply_feedback(c,item)
+    from domain import score,accepts
+    interests=[q for q in s.rows(c,'interests') if q['kind']=='NSFW' and not q.get('paused')]
+    # Existing sellers retain their own current price, lot, gallery and identity.
+    matches=[json.loads(r[0]) for r in c.execute('SELECT value FROM listings') if identity(json.loads(r[0]))==row['key']]
+    for d in matches:
+        if not sale_policy.supported(d):continue
+        if source_rule and (not source_default(d) or d.get('nsfw_status')=='excluded'):continue
+        if model_batch and (model_signature(c,d) not in signatures or d.get('nsfw_status')=='excluded'):continue
+        d.update(nsfw=item['nsfw'],nsfw_status=item['nsfw_status'],nsfw_reason=label)
+        c.execute('UPDATE listings SET value=? WHERE lot=?',(s.dump(d),d['lot']))
+        for q in interests:
+            rank=score(q,d)
+            if rank and accepts(q,d) and s.within(q,d):
+                s.remember_interest(c,q,d,rank,local=True)
+            else:
+                c.execute('DELETE FROM matches WHERE lot=? AND interest=?',(d['lot'],q['id']))
+                c.execute("UPDATE notices SET status='Отменено' WHERE lot=? AND interest=? AND status='Ожидает'",(d['lot'],q['id']))
+    if decision=='adult':
+        import stores
+        for candidate in row.get('items',[row['item']]):
+            if source_rule and not source_default(candidate):continue
+            if existing_offer(c,candidate):continue
+            candidate=apply_feedback(c,dict(candidate,nsfw=True,nsfw_status='adult',nsfw_reason=label))
+            for q in interests:s.transfer(c,'interests',q,[stores.prepare(candidate,s.rows(c,'shops'))],live=False)
+    if source_rule:
+        candidates=row.get('items',[row['item']]);ordinary=[candidate for candidate in candidates if not source_default(candidate)]
+        if ordinary:
+            s.save(c,REVIEW_KIND,dict(row,state='pending',item=ordinary[-1],items=ordinary,
+                   source_classified_items=[candidate for candidate in candidates if source_default(candidate)],updated=now()))
+    if model_batch:
+        remaining=dict(model_approval['decisions']);remaining.pop(str(number))
+        s.remember(c,'nsfw:model-batch-approved:'+model_batch,dict(model_approval,decisions=remaining))
+    import reposts
+    approved=[d for d in row.get('items',[row['item']]) if not source_rule or source_default(d)]
+    reposts.on_decision(c,dict(row,items=approved,reason=label),decision)
+    return dict(ok=True,id=number,state=decision,shadow=shadow)
+
+
+def decide_listing(c,lot,decision,reason):
+    found=c.execute('SELECT value FROM listings WHERE lot=?',(lot,)).fetchone()
+    if not found:raise LookupError()
+    item=json.loads(found[0]);key=identity(item)
+    if not sale_policy.supported(item):raise ValueError('Продажа этой фигурки не подтверждена.')
+    number=s.meta(c,'nsfw:review:'+key)
+    if not number:
+        number=s.save(c,REVIEW_KIND,dict(key=key,state='pending',item=item,updated=now()))
+        s.remember(c,'nsfw:review:'+key,number)
+    else:
+        previous=s.get(c,REVIEW_KIND,number)
+        if previous['state'] in ('non_sale','bulk_excluded'):
+            s.save(c,REVIEW_KIND,dict(previous,state='pending',item=item,items=[item],updated=now()))
+        elif previous['item'].get('nsfw_status')!='excluded':
+            s.save(c,REVIEW_KIND,dict(previous,item=item,updated=now()))
+    return decide(c,number,decision,reason)

@@ -1,0 +1,489 @@
+"""Exercise the original UI and the protected interface on one synthetic database."""
+
+import asyncio
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+import uvicorn
+
+import albums
+import app
+from domain import Settings
+from fh_web.hub import ACTIONS, OPTIONAL, READS, Hub
+from fh_web.portal import Portal
+import storage
+import test_fh_web as gate
+
+
+def fixture(folder):
+    f = gate.Fixture(folder, 4)
+    f.path = f.path.rename(Path(folder) / "personal.sqlite")
+    f.files = [albums.cache(folder, Path("static", name).read_bytes()) for name in ("marin.png", "atlas.png")]
+    with storage.db(f.path) as db:
+        db.execute("UPDATE albums SET files=?", (json.dumps(f.files),))
+        db.execute("UPDATE editions SET manual=1 WHERE favorite=0")
+        db.execute("UPDATE editions SET manual=0 WHERE rowid=4")
+        storage.save(db, "interests", dict(Settings(query="Марин").model_dump(),
+                     paused=False, created="2026-01-01", gaps=[], revision="interest"))
+        storage.save(db, "shops", dict(name="Тестовый магазин", sources=[
+            {"url": "https://t.me/example_shop", "role": "Товары"},
+            {"url": "https://vk.ru/club321", "role": "Товары"}], tariffs=[], revision="shop"))
+        storage.remember(db, "vk:extension-key", "private-marker")
+        storage.remember(db, "watchpilot", {"active": True})
+        storage.remember(db, "bot_test", {"token": "private-marker"})
+    f.app = Portal(f.owner, f.path, monotonic=lambda: f.mono, hub=Hub(f.path))
+    return f
+
+
+class HubTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, FIGURES_HUB_HOME=folder))
+        self.f = fixture(folder)
+        self.addCleanup(lambda: self.f.app.hub.close())
+        self.client = self.f.client()
+        self.addAsyncCleanup(self.client.aclose)
+        self.assertEqual((await self.client.post("/hub", json={})).status_code, 401)
+        self.headers = await gate.Web.unlock(self)
+
+    begin = gate.Web.begin
+
+    async def request(self, action, body, **extra):
+        return await self.client.post("/hub", headers=self.headers,
+                                      json=dict(action=action, body=body, **extra))
+
+    async def test_grants_follow_only_current_window_photos(self):
+        initial = (await self.request("state", {})).json()["media"]
+        retained, removed = ("/api/media/" + name for name in self.f.files)
+        with storage.db(self.f.path) as db:
+            db.execute("UPDATE albums SET files=?", (json.dumps(self.f.files[:1]),))
+        current = (await self.request("state", {})).json()["media"]
+        self.assertEqual(current, {retained: initial[retained]})
+        for path, status in ((retained, 200), (removed, 404)):
+            reply = await self.client.get("/photo/" + initial[path], headers=self.headers)
+            self.assertEqual(reply.status_code, status)
+        await self.client.post("/access/lock", headers=self.headers, json={})
+        reply = await self.client.get("/photo/" + initial[retained], headers=self.headers)
+        self.assertEqual(reply.status_code, 401)
+
+    async def test_interface(self):
+        layout = await self.client.post("/hub", headers=self.headers, json={})
+        self.assertIn("static/app.js", layout.json()["html"])
+        repeated = await self.client.post("/hub", headers=self.headers, json={})
+        self.assertEqual(layout.headers.get_list("cache-control"), repeated.headers.get_list("cache-control"))
+        state = (await self.request("state", {})).json()
+        self.assertEqual(len(state["library"]), 4)
+        self.assertEqual(state["config"]["permissions"], [])
+        self.assertNotIn("schedule", self.f.app.hub.handlers)
+        self.assertNotIn("notifications/settings", self.f.app.hub.handlers)
+        self.assertNotIn("watchpilot", self.f.app.hub.handlers)
+        self.assertNotIn("private-marker", str(state["config"]))
+        self.assertEqual((await self.request("state", {"demo": True})).status_code, 422)
+        for action in ("bot/save", "vk/pair", "rebuild/forum/cleanup", "telegram/qr",
+                       "compare", "interest/refresh", "notify", "../state"):
+            self.assertEqual((await self.request(action, {})).status_code, 403)
+        for path in ("/api/state", "/static/app.js", "/api/media/" + self.f.files[0]):
+            self.assertEqual((await self.client.get(path, headers=self.headers)).status_code, 404)
+        grant = state["media"]["/api/media/" + self.f.files[0]]
+        self.assertEqual((await self.client.get("/photo/" + grant)).status_code, 401)
+        self.assertEqual((await self.client.get("/photo/" + grant, headers=self.headers)).status_code, 200)
+        await self.client.post("/access/sleep", headers=self.headers, json={})
+        self.assertEqual((await self.request("state", {})).status_code, 401)
+
+    async def test_full_profile_required_for_listener(self):
+        from fh_web import cli
+        profile = "write settings jobs monitoring history categories vk-import"
+        with patch.object(cli, "owner_store", return_value=self.f.owner), patch.object(
+                cli.uvicorn, "run") as run, patch.object(sys, "argv", ["cli", "serve"]):
+            for permissions in ("", "write", profile + " unknown"):
+                with patch.dict(os.environ, FH_WEB_PRIVATE=str(self.f.folder), TIRAZH_DATA=str(self.f.folder),
+                                FH_WEB_PERMISSIONS=permissions), self.assertRaises(SystemExit):
+                    cli.main()
+            run.assert_not_called()
+            with patch.dict(os.environ, FH_WEB_PRIVATE=str(self.f.folder), TIRAZH_DATA=str(self.f.folder),
+                            FH_WEB_PERMISSIONS=profile):
+                cli.main()
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0].hub.permissions, set(profile.split()))
+            self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")
+
+    async def test_default_denies_all_writes(self):
+        hub = self.f.app.hub
+        self.assertEqual(set(hub.handlers), READS)
+        with storage.db(self.f.path, read_only=True) as db:
+            before = list(db.iterdump())
+        for action in (*ACTIONS, *(a for group in OPTIONAL.values() for a in group)):
+            for extra in ({}, {"pin": gate.PIN, "challenge": "invalid"}):
+                response = await self.request(action, {}, **extra)
+                self.assertEqual(response.status_code, 403, action)
+                self.assertNotIn("challenge", response.json())
+        with storage.db(self.f.path, read_only=True) as db:
+            self.assertEqual(before, list(db.iterdump()))
+        for permission in (*OPTIONAL, "unknown"):
+            with self.assertRaises(ValueError):
+                Hub(self.f.path, (permission,))
+        with closing(Hub(self.f.path, ("write",))) as writable:
+            self.assertEqual(set(writable.actions), set(ACTIONS))
+
+    async def test_reads_preserve_storage(self):
+        media = self.f.folder / "media"
+        detail = media / ".detail-v1"
+        detail.mkdir()
+        for name in self.f.files:
+            (media / ".fingerprints" / (name + ".json")).write_text('[100,"0000"]')
+            (detail / name).write_bytes(b"truncated")
+        albums.file_fingerprint.cache_clear()
+        def snapshot():
+            with storage.db(self.f.path, read_only=True) as db:
+                return list(db.iterdump()), {p: p.read_bytes() for p in media.rglob("*") if p.is_file()}
+        before = snapshot()
+        state = (await self.request("state", {})).json()
+        offer = next(g for g in state["library"] if g["favorite"])["offers"][0]
+        for action, body in (("markets", {"query": "Марин"}), ("estimate", {"lot": offer["lot"]}),
+                             ("nsfw/reviews", {})):
+            self.assertEqual((await self.request(action, body)).status_code, 200, action)
+        grant = state["media"]["/api/media/" + self.f.files[0]]
+        self.assertEqual((await self.client.get("/photo/" + grant, headers=self.headers)).status_code, 200)
+        self.assertEqual(snapshot(), before)
+
+    async def test_service_flags_and_monitoring(self):
+        import private_config
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write", "monitoring"))
+        with patch.dict(os.environ, TIRAZH_CODEX="1", FIGURES_HUB_ALERTS="1"), patch.object(
+                private_config, "read", side_effect=AssertionError):
+            for name in ("application.json", "reader.session", "bot.json", "vk.json"):
+                (self.f.folder / name).touch()
+            state = (await self.request("state", {})).json()
+            for flag in ("codex", "telegram", "bot", "vk", "alerts"):
+                self.assertTrue(state["config"][flag], flag)
+            for mode in ("start", "stop"):
+                body = {"mode": mode}
+                challenge = (await self.request("watchpilot", body)).json()["challenge"]
+                result = await self.request("watchpilot", body, challenge=challenge, pin=gate.PIN)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual((await self.request("state", {})).json()["watchpilot"]["active"], mode == "start")
+
+    async def test_vk_import(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write", "jobs", "vk-import"))
+        source = "https://vk.ru/club123"
+        with storage.db(self.f.path) as db:
+            storage.save(db, "shops", dict(name="VK", sources=[dict(url=source, role="Товары")],
+                                          revision="test", tariffs=[]))
+        record = {"url": "https://vk.ru/wall-123_42", "text": "Марин", "date": "2026-01-02T10:00:00Z"}
+        body = {"source": source, "records": [record]}
+        self.assertEqual((await self.request("vk/import", dict(body, watch=True))).status_code, 422)
+        challenge = (await self.request("vk/import", body)).json()["challenge"]
+        result = await self.request("vk/import", body, challenge=challenge, pin=gate.PIN)
+        self.assertEqual(result.json()["posts"], 1)
+        with storage.db(self.f.path, read_only=True) as db:
+            self.assertIsNone(storage.meta(db, "vk:browser-cursor:" + source))
+            self.assertTrue(storage.rows(db, "jobs"))
+        self.assertEqual((await self.request("vk/extension/import", body)).status_code, 403)
+        for action in ("bot/save", "vk/pair", "vk/connect", "telegram/start", "bot/test",
+                       "notifications/reconcile", "notifications/verify-reply"):
+            self.assertEqual((await self.request(action, {})).status_code, 403, action)
+
+    async def test_vk_import_preserves_live_job(self):
+        import feed_queue
+        from domain import now
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write", "jobs", "vk-import"))
+        source = "https://vk.ru/club321"
+        post = dict(url="https://vk.ru/wall-321_7", text="Марин", date=now(), id=7, source=source)
+        with storage.db(self.f.path) as db:
+            feed_queue.enqueue(db, source, storage.rows(db, "shops")[0], [post])
+            self.assertTrue(storage.rows(db, "jobs"))
+            before = list(db.iterdump())
+        body = {"source": source, "records": [dict(post, text="Изменённый текст")]}
+        challenge = (await self.request("vk/import", body)).json()["challenge"]
+        result = await self.request("vk/import", body, challenge=challenge, pin=gate.PIN)
+        self.assertEqual(result.status_code, 422)
+        with storage.db(self.f.path, read_only=True) as db:
+            self.assertEqual(list(db.iterdump()), before)
+
+    async def test_refresh_after_job(self):
+        state = (await self.request("state", {})).json()
+        revision = {"revision": state["revision"]}
+        self.assertEqual((await self.request("state", revision)).json(), {"unchanged": True})
+        with storage.db(self.f.path) as db:
+            job = storage.enqueue(db, "shops", state["shops"][0]["id"])
+        pending = (await self.request("state", revision)).json()
+        self.assertEqual(pending["jobs"][0]["state"], "В очереди")
+        with storage.db(self.f.path) as db:
+            storage.save(db, "jobs", dict(storage.get(db, "jobs", job), state="Готово"))
+        final = (await self.request("state", {"revision": pending["revision"]})).json()
+        self.assertEqual(final["jobs"][0]["state"], "Готово")
+
+    async def test_busy_and_large_state(self):
+        import gzip
+        self.f.app.hub.busy.acquire()
+        try:
+            self.assertEqual((await self.request("state", {})).status_code, 202)
+        finally:
+            self.f.app.hub.busy.release()
+        with storage.db(self.f.path) as db:
+            for index in range(220):
+                storage.save(db, "reports", dict(shop=1, summary="Тариф" * 120, checked="2026-01-01"))
+        response = await self.request("state", {})
+        self.assertEqual(response.headers["content-type"], "application/gzip")
+        self.assertEqual(len(json.loads(gzip.decompress(response.content))["reports"]), 220)
+
+    async def test_write_binding(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write",))
+        state = (await self.request("state", {})).json()
+        family = next(iter(state["collection"]))
+        body = {"key": family, "status": "want"}
+        async def confirm():
+            challenge = (await self.request("collection", body)).json()["challenge"]
+            return dict(challenge=challenge, pin=gate.PIN)
+        proof = await confirm()
+        self.assertEqual((await self.request("collection", dict(body, status="remove"), **proof)).status_code, 409)
+        self.assertEqual((await self.request("collection", body, **proof)).status_code, 409)
+        proof = await confirm()
+        self.f.mono += 60
+        self.assertEqual((await self.request("collection", body, **proof)).status_code, 409)
+        proof = await confirm()
+        self.assertEqual((await self.request("collection", body, **proof)).status_code, 200)
+        self.assertEqual((await self.request("collection", body, **proof)).status_code, 409)
+        state = (await self.request("state", {})).json()
+        self.assertEqual(state["collection"][family]["status"], "want")
+        self.assertFalse(state["jobs"])
+        self.assertEqual((await self.request("collection", body, **dict(await confirm(), pin="987654"))).status_code, 403)
+
+    async def test_repost_preview_pin_and_job_permissions(self):
+        with storage.db(self.f.path) as db:
+            db.execute("""INSERT INTO forum_inbox(id,album,url,state,photo)
+                          VALUES(42,'42','https://t.me/example_shop/42','Ожидает',?)""",(self.f.files[0],))
+        state=(await self.request("state",{})).json()
+        preview=state["pendingFavorites"][0]
+        self.assertEqual(preview["id"],42)
+        self.assertIn(preview["photos"][0],state["media"])
+        self.assertEqual((await self.request("repost/dismiss",{"id":42})).status_code,403)
+        self.f.app.hub.close()
+        self.f.app.hub=Hub(self.f.path,("write",))
+        self.assertEqual((await self.request("repost/choose",{"id":42,"key":"x"})).status_code,403)
+        prompt=(await self.request("repost/dismiss",{"id":42})).json()
+        self.assertEqual(len((await self.request("state",{})).json()["pendingFavorites"]),1)
+        reply=await self.request("repost/dismiss",{"id":42},challenge=prompt["challenge"],pin=gate.PIN)
+        self.assertEqual(reply.status_code,200)
+        self.assertEqual((await self.request("state",{})).json()["pendingFavorites"],[])
+
+    async def test_repost_choice_requires_confirmation_and_replaces_preview(self):
+        from domain import Item
+        url="https://t.me/example_shop/55"
+        with storage.db(self.f.path) as db:
+            db.execute("""INSERT INTO forum_inbox(id,album,url,state)
+                          VALUES(55,'55',?,'Ожидает')""",(url,))
+            for variant in ("Standard","Deluxe"):
+                item=Item(name="Forest Hero "+variant,character="Hero",franchise="Forest",
+                          vendor="Shop",variant=variant,price=1700,url=url).normalized()
+                storage.store_item(db,item)
+        self.f.app.hub.close()
+        self.f.app.hub=Hub(self.f.path,("write","jobs"))
+        state=(await self.request("state",{})).json()
+        choices=state["pendingFavorites"][0]["choices"]
+        self.assertEqual(len(choices),2)
+        body={"id":55,"key":choices[0]["key"]}
+        challenge=(await self.request("repost/choose",body)).json()["challenge"]
+        result=await self.request("repost/choose",body,challenge=challenge,pin=gate.PIN)
+        self.assertEqual(result.status_code,200)
+        state=(await self.request("state",{})).json()
+        self.assertEqual(state["pendingFavorites"],[])
+        self.assertTrue(any(group["key"]==body["key"] and group["favorite"] for group in state["library"]))
+        self.assertTrue(any(job.get("repost") for job in state["jobs"]))
+
+    async def test_card_actions(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write",))
+        async def save(action, body, status=200):
+            challenge = (await self.request(action, body)).json()["challenge"]
+            response = await self.request(action, body, challenge=challenge, pin=gate.PIN)
+            self.assertEqual(response.status_code, status, action)
+
+        state = (await self.request("state", {})).json()
+        card = next(g for g in state["library"] if g["favorite"])
+        offer = card["offers"][0]
+        await save("family/favorite", {"key": card["key"]})
+        await save("family/favorite", {"key": card["key"]})
+        await save("verify", {"lot": offer["lot"], "version": "obsolete", "verified": True}, 409)
+        await save("listing/photos", {"lot": offer["lot"], "version": "obsolete", "positions": [1]}, 422)
+        await save("listing/photos", {"lot": offer["lot"], "version": storage.digest(*offer["photos"]),
+                                      "positions": [1]})
+        await save("family/move", {"edition": card["key"], "target": "", "single_edition": True})
+        await save("listing/move", {"lot": offer["lot"], "target": state["library"][0]["key"]})
+        await save("interests", {"query": "Синтетический интерес"})
+        state = (await self.request("state", {})).json()
+        interest = next(q for q in state["interests"] if q["query"] == "Синтетический интерес")
+        await save("interest/pause", {"id": interest["id"]})
+        await save("interest/remove", {"id": interest["id"]})
+        state = (await self.request("state", {})).json()
+        self.assertNotIn(interest["id"], [item["id"] for item in state["interests"]])
+        self.assertEqual(state["jobs"], [])
+        with storage.db(self.f.path, read_only=True) as db:
+            self.assertEqual(storage.meta(db, "photo-assignment:" + offer["lot"]), offer["photos"][:1])
+
+    async def test_optional_actions(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write", "settings", "jobs", "monitoring", "history", "categories", "vk-import"))
+        async def save(action, body, status=200):
+            challenge = (await self.request(action, body)).json()["challenge"]
+            response = await self.request(action, body, challenge=challenge, pin=gate.PIN)
+            self.assertEqual(response.status_code, status, action)
+
+        await save("schedule", {"hour": 17, "monitor": False, "active": False})
+        await save("notifications/settings", {"hold": True, "price_rub": 123})
+        await save("watchpilot", {"mode": "stop"})
+        initial = (await self.request("state", {})).json()
+        await save("research", {"id": initial["shops"][0]["id"]})
+        await save("interest/refresh", {"id": initial["interests"][0]["id"]})
+        await save("vk/history/stop", {})
+        await save("interests", {"kind": "NSFW", "query": "Проверка", "months": 0})
+        state = (await self.request("state", {})).json()
+        self.assertEqual(state["config"]["schedule"]["hour"], 17)
+        self.assertTrue(state["config"]["notificationsHeld"])
+        self.assertEqual(state["config"]["notificationSettings"]["settings"]["price_rub"], 123)
+        self.assertFalse(state["watchpilot"]["active"])
+        self.assertEqual(len(state["jobs"]), 2)
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write",))
+        category = next(q for q in state["interests"] if q["kind"] == "NSFW")
+        body = {"id": category["id"], "kind": "Тема", "query": "Проверка"}
+        await save("interests", body, 403)
+        self.assertIn(category, (await self.request("state", {})).json()["interests"])
+
+    async def test_sleep_during_write(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write",))
+        hub = self.f.app.hub
+        family = next(iter((await self.request("state", {})).json()["collection"]))
+        body = {"key": family, "status": "remove"}
+        challenge = (await self.request("collection", body)).json()["challenge"]
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        original = hub.execute
+
+        def paused(*args):
+            started.set()
+            try:
+                release.wait(4)
+                return original(*args)
+            finally:
+                finished.set()
+
+        with patch.object(hub, "execute", paused):
+            write = asyncio.create_task(self.request("collection", body, challenge=challenge, pin=gate.PIN))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                for action in ("sleep", "resume"):
+                    response = await self.client.post("/access/" + action, headers=self.headers, json={})
+                    self.assertEqual(response.status_code, 200)
+            finally:
+                release.set()
+            self.assertEqual((await write).status_code, 401)
+            self.assertTrue(await asyncio.to_thread(finished.wait, 3))
+        self.assertIn(family, (await self.request("state", {})).json()["collection"])
+
+    async def test_restrict_media_grants(self):
+        name = "/api/media/" + "a" * 64 + ".png"
+        with storage.db(self.f.path) as db:
+            db.execute("UPDATE editions SET note=?", (name,))
+        state = (await self.request("state", {})).json()
+        self.assertNotIn(name, state["media"])
+        self.assertEqual(len(state["media"]), 2)
+
+    async def test_expiry_rolls_back(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write",))
+        hub = self.f.app.hub
+        state = (await self.request("state", {})).json()
+        family = next(iter(state["collection"]))
+        operation = hub.prepare("collection", {"key": family, "status": "remove"})
+        self.assertEqual(hub.execute("collection", operation, iter([True, False]).__next__).status_code, 401)
+        self.assertIn(family, (await self.request("state", {})).json()["collection"])
+
+
+async def chrome():
+    with tempfile.TemporaryDirectory() as folder, socket.socket() as listener, patch.dict(
+            os.environ, FIGURES_HUB_HOME=folder, TIRAZH_DATA=folder, TIRAZH_CODEX="0",
+            FIGURES_HUB_ALERTS="0", TIRAZH_TG_SESSION="", TIRAZH_TG_API_ID="",
+            TIRAZH_TG_API_HASH="", TIRAZH_BOT_TOKEN="", TIRAZH_CHAT_ID=""):
+        f = fixture(folder)
+        local = Path(folder) / "local"
+        local.mkdir()
+        baseline = fixture(local)
+        baseline.app.hub.close()
+        original = app.create_app(local, background=False)
+        if "--write" in sys.argv:
+            f.app.hub.close()
+            f.app.hub = Hub(f.path, ("write",))
+        if "--permissions" in sys.argv:
+            f.app.hub.close()
+            f.app.hub = Hub(f.path, ("write", "settings", "jobs", "monitoring", "history", "categories", "vk-import"))
+        listener.bind(("127.0.0.1", 0))
+
+        async def finish_test_job():
+            # Simulate a separate worker completing a queued test job.
+            while not server.should_exit:
+                await asyncio.sleep(0.25)
+                with storage.db(f.path, read_only=True) as db:
+                    jobs = [job for job in storage.rows(db, "jobs") if job["kind"] == "feed"]
+                if jobs:
+                    await asyncio.sleep(2)
+                    with storage.db(f.path) as db:
+                        storage.save(db, "jobs", dict(jobs[0], state="Готово"))
+                    return
+
+        async def serve(scope, receive, send):
+            target = original if dict(scope["headers"]).get(b"host") == b"127.0.0.1:8787" else f.app
+            await target(scope, receive, send)
+
+        server = uvicorn.Server(uvicorn.Config(serve, lifespan="off", ws="none", proxy_headers=False,
+                                               access_log=False, log_level="critical"))
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        job = asyncio.create_task(finish_test_job())
+        try:
+            while not server.started:
+                if task.done():
+                    raise RuntimeError("fixture failed")
+                await asyncio.sleep(.02)
+            env = dict(os.environ, FH_TEST_PORT=str(listener.getsockname()[1]),
+                       FH_TEST_WRITE=str(int("write" in f.app.hub.permissions)),
+                       FH_TEST_OPTIONAL=str(int("--permissions" in sys.argv)),
+                       FH_TEST_AUTH=json.dumps(dict(f.credentials(), backup=f.codes[0])))
+            result = await asyncio.to_thread(subprocess.run, [shutil.which("node"), "tests/fh_hub.cjs"],
+                env=env, capture_output=True, timeout=150, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            print(result.stdout.decode('utf8'), result.stderr.decode('utf8'), flush=True)
+            result.check_returncode()
+            if "write" in f.app.hub.permissions:
+                def saved(path):
+                    with storage.db(path, read_only=True) as db:
+                        return (list(map(tuple, db.execute("SELECT key,note FROM editions ORDER BY key"))),
+                                list(map(tuple, db.execute("SELECT family,status FROM collection_items"))),
+                                [(shop["name"], shop["tariffs"]) for shop in storage.rows(db, "shops")],
+                                storage.meta(db, "notifications:settings"), storage.meta(db, "notifications:hold"))
+                assert saved(baseline.path) == saved(f.path)
+                print("Database parity OK")
+        finally:
+            server.should_exit = True
+            await task
+            await job
+            f.app.hub.close()
+
+
+if __name__ == "__main__":
+    if "--chrome" in sys.argv:
+        asyncio.run(chrome())
+    else:
+        unittest.main()

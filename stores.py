@@ -50,7 +50,10 @@ def snapshot(c,q):
 
 
 def upsert(c,data,enqueue=True):
+    import sale_policy
     urls={source.url for source in data.sources}
+    if any(sale_policy.source_disabled(c,url) for url in urls):
+        raise ValueError('Для YumeGram используются только источники Telegram и VK.')
     if len(urls)!=len(data.sources):
         raise ValueError("Адрес повторяется")
     for row in s.rows(c,"shops"):
@@ -141,7 +144,7 @@ def _reprice(c,allowed):
     changed=0
     for row in c.execute("SELECT value FROM listings").fetchall():
         old=json.loads(row[0])
-        if not item_sources(old).intersection(allowed):
+        if old.get('source_disabled') or not item_sources(old).intersection(allowed):
             continue
         d=reprice_item(old,shops)
         if (s.signature(old)!=s.signature(d) or old['evidence']!=d['evidence']

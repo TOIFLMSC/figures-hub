@@ -1,7 +1,10 @@
 """Serial research worker with separate, idempotent notification delivery."""
 import json
 import os
+import sqlite3
+import review_priority
 import time
+from collections import deque
 from datetime import datetime
 from threading import Event, Thread
 
@@ -20,14 +23,18 @@ import edition_checks
 import local_extract
 import vk_bridge
 import exchange
+import feed_queue
 import catalog_bridge
-from domain import now, MOSCOW, since, match_score, accepts, score
+import collection_sources
+import sale_policy
+from domain import Item, now, MOSCOW, since, match_score, accepts, score
 from sample import fixtures
 
 
 def config(demo):
+    model,effort=ai.profile('extract_feed')
     return dict(demo=demo,codex=not demo and ai.enabled(),telegram=not demo and tg.reader_enabled(),
-                bot=not demo and tg.bot_enabled())
+                bot=not demo and tg.bot_enabled(),feedModel=dict(model=model,effort=effort) if not demo else None)
 
 
 def vk_only(entries):
@@ -49,17 +56,20 @@ def configured_posts(path,q,links,terms,mode,gaps):
         return posts
     if mode not in ('initial','refresh','daily','more'):
         return posts
+    with s.db(path,read_only=True) as c:
+        rule=collection_sources.policy(c)
     for source in vk_only(links):
+        owner=rule['walls'][source] if rule else None
         try:
             # Check all aliases in bounded pages; report the remainder explicitly.
             if mode=='daily':
                 with s.db(path) as c:
                     known=[d['url'] for d in discovery._watched(c,q) if d.get('source_url')==source]
-                batch=vk_bridge.recheck(source,known) if known else []
+                batch=vk_bridge.recheck(source,known,expected_owner=owner) if known else []
                 more=len(known)>100
                 bounded=False
             else:
-                batch,more,bounded=vk_bridge.search(source,terms,since(q['months']))
+                batch,more,bounded=vk_bridge.search(source,terms,since(q['months']),expected_owner=owner)
             posts.extend(batch)
             if more or bounded:
                 gaps.append(source+' · часть историю или вариантов поиска нужно проверить отдельно.')
@@ -96,16 +106,7 @@ def reuse_catalog_identity(c,item):
 
 
 def prune_feed(c):
-    for job in s.rows(c,'jobs'):
-        if job.get('mode')!='feed' or job['state']!='В очереди':
-            continue
-        try:
-            q=s.get(c,'interests',job['target'])
-        except LookupError:
-            q={}
-        if q.get('revision')!=job['revision'] or q.get('paused'):
-            s.save(c,'jobs',dict(job,state='Отменено',posts=[],gaps=['Интерес изменён или приостановлен.']))
-
+    feed_queue.migrate_and_prune(c)
 
 def sources(shops):
     return [source for shop in shops for source in shop['sources'] if source['role'] not in ('Правила','Отзывы')]
@@ -115,31 +116,300 @@ def tg_only(entries):
     return list(dict.fromkeys(x["url"] for x in entries if x["url"].startswith('https://t.me/')))
 
 
+def run_shared_feed(path,job,shops,demo=False,direct=False):
+    """Parse each distinct publication, then apply each interest's local filters."""
+    rebuilding=bool(job.get('rebuild_generation'))
+    gaps=[]
+    decisions=list(job.get('decisions',[]))
+    hits=set()
+    prior_count=job.get('count',0)
+    pending=[]
+    parsed={}
+    import vk_dataset,nsfw_policy,sale_policy
+    with s.db(path,read_only=True) as c:
+        rule=collection_sources.policy(c)
+        posts=[vk_dataset.enriched_post(c,post) for post in job['posts'] if collection_sources.allows(rule,post)]
+        if len(posts)>1:
+            priorities=review_priority.url_ranks(c,review_priority.ranks(c),{p['url'] for p in posts})
+            posts.sort(key=lambda p:priorities.get(p['url'].lower(),3))
+        bulk_urls={post['url'] for post in posts if sale_policy.bulk_excluded_item(c,post,post) and not sale_policy.bulk_source_protected(c,post['url'])}
+        adult_targets={post['url'] for post in posts if any(q.get('nsfw_confirmed_only') for q in feed_queue.current_targets(c,post))}
+    extracted={}
+    for post in posts:
+        if post['url'] in bulk_urls or sale_policy.preview_post(post) or sale_policy.mixed_sale_reason(post):
+            parsed[post['url']]=[]
+            continue
+        shop=next((v for v in shops if post['source'] in {r['url'] for r in v['sources']}),None)
+        result,_=local_extract.extract(post,shop) if shop and 'date' in post else (None,'Недостаточно сведений о публикации')
+        if result:extracted[post['url']]=result
+    with s.db(path,read_only=True) as c:
+        for post in posts:
+            if post['url'] in parsed:continue
+            result=extracted.get(post['url'])
+            if result:
+                result=nsfw_policy.apply_feedback(c,result,post)
+                if post['url'] not in adult_targets or result.get('nsfw_status') in ('adult','excluded'):
+                    parsed[post['url']]=[dict(result,_structured=True)]
+                    continue
+            # A text-only broad category needs semantic classification even
+            # when prices and dimensions were parsed by the local extractor.
+            pending.append(post)
+    def commit(batch,items):
+        attached={}
+        if rebuilding:
+            invalid_urls=set()
+            for item in items:
+                try:Item.model_validate(item)
+                except ValueError:invalid_urls.add(item['url'])
+            if invalid_urls:
+                gaps.extend(url+' · Некорректная позиция; разбор публикации повторится.' for url in sorted(invalid_urls))
+                batch=[post for post in batch if post['url'] not in invalid_urls]
+                items=[item for item in items if item['url'] not in invalid_urls]
+        with s.db(path) as c:
+            batch=[vk_dataset.enriched_post(c,p) for p in batch]
+            source_by_post={p['url']:p for p in batch}
+            valid={p['url'] for p in batch if feed_queue.current_targets(c,p)}
+            excluded=sale_policy.excluded_bulk_publications(c,[p for p in batch if p['url'] in valid],items)
+            # When a protected source blocks exclusion, an empty extraction
+            # is not evidence that previously reviewed offers disappeared.
+            preserved={p['url'] for p in batch if p['url'] in valid and p['url'] not in excluded
+                       and (p['url'] in bulk_urls or sale_policy.mixed_sale_reason(p))}
+            valid.difference_update(excluded | preserved)
+            local_extract.recover_quotes(source_by_post,items)
+            classified=[]
+            for item in items:
+                if item['url'] not in valid:continue
+                post=source_by_post.get(item['url'])
+                if not sale_policy.supported(item,post) or sale_policy.generic_heading(item) and sale_policy.replaced_heading(c,item,post):continue
+                if nsfw_policy.duplicate_promotion(c,item):continue
+                item=nsfw_policy.apply_feedback(c,nsfw_policy.apply_source_prior(c,item,post),post)
+                if item['url'] in adult_targets:
+                    nsfw_policy.remember_review(c,item,post)
+                    if item.get('nsfw_status')=='review' or item.get('nsfw') and not nsfw_policy.confirmed(item):
+                        continue
+                classified.append(item)
+        items=classified
+        for item in items:
+            post=source_by_post.get(item['url'])
+            if not post:
+                continue
+            item['source_fingerprint']=s.digest(post['text'])
+            item['source_url']=post['source']
+            if post.get('photo_ids'):
+                item['source_photo_count']=len(post['photo_ids'])
+            if post.get('origin')=='browser-visible':
+                item['source_observed']=post['observed']
+                item['source_photo_count']=len(post.get('images',[]))
+                item['gallery_urls']=post.get('images',[])
+                if post.get('date'):item['date']=post['date'][:10]
+            if post.get('images') and post['url'] not in attached:
+                try:
+                    attached[post['url']]=[albums.cache(path.parent,blob) for blob in vk_bridge.album(post)]
+                except (vk_bridge.VKError,ValueError,OSError):
+                    gaps.append(post['url']+' · Не удалось получить фотографии VK.')
+            if post.get('images') and not item.get('image'):
+                item['image']=post['images'][0]
+        with s.db(path) as c:
+            latest_shops=collection_sources.shops(c)
+            processed=set()
+            gallery_urls=set()
+            for post in batch:
+                targets=feed_queue.current_targets(c,post,latest_shops)
+                if post['url'] in preserved:
+                    processed.add(feed_queue.version_key(post))
+                    decisions.append(dict(url=post['url'],state='Сохранены защищённые предложения подборки'))
+                    continue
+                if rebuilding:feed_queue.record_discarded(c,job,post,{str(q['id']):q['revision'] for q in targets})
+                prefs=schedule.read(c)
+                live=not job.get('historical',False) and (direct or prefs['active'] and prefs['monitor'])
+                offers=[stores.prepare(reuse_catalog_identity(c,item),latest_shops)
+                        for item in items if item['url']==post['url']] if targets else []
+                found=set();invalid=0;matched_by_interest={}
+                for q in targets:
+                    # Broad semantic fallback requires the model to identify this interest.
+                    matched,bad=s.transfer(c,'interests',q,offers,semantic='feed',
+                                           live=live,update_tracked=rebuilding)
+                    matched_by_interest[q['id']]={d['lot'] for d in matched}
+                    for d in matched:
+                        found.add(d['lot'])
+                        if attached.get(d['url']):
+                            albums.attach(c,d['lot'],attached[d['url']])
+                            gallery_urls.add(d['url'])
+                    if bad:
+                        gaps.append(f'Некорректных строк: {bad}.')
+                        invalid+=bad
+                hits.update(found)
+                if invalid and rebuilding:continue
+                if rebuilding and targets:
+                    s.supersede_source(c,post['url'],s.digest(post['text']))
+                    feed_queue.mark_verified(c,post,targets)
+                for q in targets:
+                    if rebuilding:
+                        confirmed=matched_by_interest[q['id']]
+                        for old in c.execute('''SELECT l.value FROM listings l JOIN matches m ON m.lot=l.lot
+                            WHERE m.interest=? AND json_extract(l.value,'$.url')=?''',(q['id'],post['url'])).fetchall():
+                            previous=json.loads(old[0])
+                            if previous['lot'] not in confirmed:s._unlink(c,q,previous)
+                    s.remember(c,discovery.seen_key(q,post),True)
+                    s.save(c,'interests',dict(q,checked=now()))
+                processed.add(feed_queue.version_key(post))
+                decisions.append(dict(url=post['url'],state='Добавлено' if found else
+                                      'Пропущено по фильтрам или нет подтверждённого лота'))
+            hits.difference_update(sale_policy.reconcile_headings(c,gallery_urls))
+            hits.difference_update(s.reconcile_post_duplicates(c,gallery_urls))
+            if gallery_urls:
+                import dispatch_routes
+                dispatch_routes.reconcile(c,path.parent,urls=gallery_urls)
+            remaining=[p for p in job['posts'] if feed_queue.version_key(p) not in processed]
+            state='В работе' if remaining else 'Частично' if gaps else 'Готово'
+            update=dict(job,posts=remaining,state=state,decisions=decisions,count=prior_count+len(hits),gaps=gaps)
+            if rebuilding:update['rebuild_coverage_complete']=not remaining
+            s.save(c,'jobs',update)
+        job['posts']=remaining
+    invalid_count=0
+    try:
+        structured=[p for p in posts if p['url'] in parsed]
+        if structured:
+            commit(structured,[d for p in structured for d in parsed[p['url']]])
+        if config(demo)['codex']:
+            batches=deque(discovery.batches(pending))
+            while batches:
+                batch=batches.popleft()
+                limit=job.get('feed_batch_limit',len(batch))
+                if len(batch)>limit:
+                    batches.appendleft(batch[limit:])
+                    batch=batch[:limit]
+                with s.db(path,read_only=True) as c:
+                    active={}
+                    for post in batch:
+                        targets=feed_queue.current_targets(c,post)
+                        post['interest_ids']=[q['id'] for q in targets]
+                        active.update({q['id']:q for q in targets})
+                if not active:
+                    commit(batch,[])
+                    continue
+                # A fresh shared request does not replay the conversation of any one interest.
+                wanted=[p for p in batch if p['interest_ids']]
+                # Matching uses the full alias set locally. Keep model context compact.
+                context=[dict(id=q['id'],query=q['query'],kind=q['kind'],franchise=q.get('franchise','')[:180],
+                              aliases=[v[:100] for v in q.get('aliases',[])[:8]]) for q in active.values()]
+                payload=dict(posts=wanted,interests=context)
+                if rebuilding:payload['verify_coverage']=True
+                if any(q.get('nsfw_confirmed_only') for q in active.values()):
+                    with s.db(path,read_only=True) as c:payload['nsfw_examples']=nsfw_policy.examples(c,posts=wanted)
+                try:
+                    ai._prompt('extract_feed',payload)
+                except ValueError:
+                    for row in context:
+                        row['aliases']=[]
+                    ai._prompt('extract_feed',payload)
+                try:
+                    response=budget.invoke(path,job,'extract_feed',payload)
+                except ai.InvalidFeedResponse:
+                    invalid_count+=1
+                    if len(batch)>1:
+                        middle=len(batch)//2
+                        job['feed_batch_limit']=middle
+                        batches.extendleft((batch[middle:],batch[:middle]))
+                    else:
+                        gaps.append(batch[0]['url']+' · Ответ не прошёл проверку. Публикация оставлена для повтора.')
+                    if invalid_count>=3:
+                        break
+                    continue
+                gaps.extend(response.get('gaps',[]))
+                if rebuilding:
+                    checks={}
+                    duplicates=set()
+                    for check in response.get('checks',[]):
+                        url=check['url']
+                        if url in checks:duplicates.add(url)
+                        checks[url]=check
+                    returned={item['url'] for item in response['items']}
+                    verified=[]
+                    for post in batch:
+                        url=post['url'];check=checks.get(url,{})
+                        if not post['interest_ids'] or (url not in duplicates and (check.get('status')=='parsed' and url in returned or check.get('status')=='no_match' and url not in returned)):
+                            verified.append(post)
+                        else:
+                            gaps.append(url+' · Разбор публикации не подтверждён; повтор в очереди.')
+                    verified_urls={post['url'] for post in verified}
+                    commit(verified,[item for item in response['items'] if item['url'] in verified_urls])
+                else:
+                    commit(batch,response['items'])
+    except sqlite3.OperationalError:
+        # Use the last committed checkpoint, not a partially processed in-memory batch.
+        raise
+    except RuntimeError as exc:
+        gaps.append(str(exc))
+    except Exception:
+        gaps.append('Проверьте источники и параметры задания.')
+    with s.db(path) as c:
+        retry=bool(job['posts'])
+        update=dict(job,state='В очереди' if retry else 'Частично' if gaps else 'Готово',
+                            needs_model=retry,retry=time.time()+(3600 if invalid_count else 300) if retry else 0,
+                            gaps=list(dict.fromkeys(gaps)),decisions=decisions,
+                            count=prior_count+len(hits),ended=now())
+        if rebuilding:update['rebuild_coverage_complete']=not retry
+        s.save(c,'jobs',update)
+    return True
+
+
+def retry_busy_job(path,job):
+    with s.db(path,timeout=45) as c:
+        saved=s.get(c,'jobs',job['id'])
+        if saved['state']!='В работе' or saved.get('revision')!=job.get('revision'):return
+        if saved.get('mode')=='feed' and not saved.get('posts'):return
+        s.save(c,'jobs',dict(saved,state='В очереди',retry=time.time()+30,
+                             gaps=list(dict.fromkeys([*saved.get('gaps',[]),'База занята. Задание будет повторено.']))))
+
+
 def run_job(path,demo=False,feed=None):
     with s.db(path) as c:
         prune_feed(c)
         prefs=schedule.read(c)
-        pending=feed[0] if feed else next((j for j in reversed(s.rows(c,'jobs')) if j['state']=='В очереди'
-            and j.get('retry',0)<=time.time() and (j['mode']!='feed' or j.get('historical') or prefs['active'] and prefs['monitor'])
-                    and (j['mode']!='feed' or not j.get('needs_model')
-                         or (ai.enabled() and budget.remaining(c)>0))),None)
-        if not pending:
+        if feed:
+            pending=s.get(c,'jobs',feed[0]['id'])
+        else:
+            runnable=[j for j in reversed(s.rows(c,'jobs')) if j['state']=='В очереди'
+                and j.get('retry',0)<=time.time() and (j['mode']!='feed' or j.get('historical') or prefs['active'] and prefs['monitor'])
+                and (j['mode']!='feed' or not j.get('needs_model') or (ai.enabled() and budget.remaining(c)>0))]
+            pending=next(iter(review_priority.job_order(c,runnable)),None)
+        if not pending or pending['state']!='В очереди':
             return False
         job=pending
         job.pop('failed',None)
         kind=job['kind']
-        try:
-            q=s.get(c,kind,job['target'])
-        except LookupError:
+        if kind=='feed':
             q=None
-        if not q or q['revision']!=job['revision'] or q.get('paused'):
+        else:
+            try:
+                q=s.get(c,kind,job['target'])
+            except LookupError:
+                q=None
+        if kind!='feed' and (not q or q['revision']!=job['revision'] or q.get('paused')):
             s.save(c,'jobs',dict(job,state='Отменено'))
             return True
-        shops=s.rows(c,'shops')
-        s.save(c,'jobs',dict(job,state='В работе'))
+        rule=collection_sources.policy(c)
+        shops=collection_sources.shops(c)
+        if kind=='shops' and rule is not None:
+            selected=collection_sources.shops(c,[q])
+            if not selected:
+                s.save(c,'jobs',dict(job,state='Отменено',gaps=['Нет разрешённых источников.']))
+                return True
+            q=selected[0]
+        job['state']='В работе'
+        s.save(c,'jobs',job)
+    if kind=='feed':
+        try:
+            return run_shared_feed(path,job,shops,demo,direct=feed is not None)
+        except sqlite3.OperationalError as exc:
+            if not any(word in str(exc).lower() for word in ('locked','busy')):raise
+            retry_busy_job(path,job)
+            return True
     gaps=[]
     updates={}
     items=[]
+    posts=[]
     processed=[]
     missing=[]
     attachments={}
@@ -151,7 +421,7 @@ def run_job(path,demo=False,feed=None):
         nonlocal thread
         if not cfg['codex']:
             return {}
-        with s.db(path) as c:
+        with s.db(path,read_only=True) as c:
             current=s.get(c,kind,q['id'])
             if current['revision']!=q['revision'] or current.get('paused'):
                 raise LookupError()
@@ -183,7 +453,7 @@ def run_job(path,demo=False,feed=None):
                     if not source['url'].startswith('https://vk.ru/'):
                         continue
                     try:
-                        samples.extend(vk_bridge.sample(source['url']))
+                        samples.extend(vk_bridge.sample(source['url'],expected_owner=rule['walls'][source['url']] if rule else None))
                     except vk_bridge.VKError as exc:
                         gaps.append(source['url']+' · '+str(exc))
             result=ask("shop",dict(name=q["name"],sources=q["sources"],samples=[v for v in samples if v["text"]]))
@@ -212,20 +482,23 @@ def run_job(path,demo=False,feed=None):
                         updates.update(aliases=aliases,canonical=extra["canonical"],franchise=extra["franchise"])
                         q['aliases']=aliases
                 links=sources(shops)
-                domains,routes=markets.selection(q.get('markets',[]),q['query'])
-                with s.db(path) as c:
+                domains,routes=markets.selection(q.get('markets',[]),q['query']) if rule is None else ([],[])
+                with s.db(path,read_only=True) as c:
                     known=[json.loads(r[0])['name'] for r in c.execute(
                         "SELECT l.value FROM listings l JOIN matches m ON l.lot=m.lot WHERE m.interest=? LIMIT 60",
                         (q['id'],))]
                 body.update(known=list(dict.fromkeys(known)),marketplaces=domains,routes=routes)
                 franchise=updates.get("franchise",q.get("franchise",""))
+                if q.get("sfw_only"):
+                    filters["sfw_only"]=True
                 terms=[q["query"],*aliases]
                 if q["kind"]=="Персонаж":
                     terms.extend(v.strip() for v in franchise.split("/") if v.strip())
                 body.update(aliases=aliases,since=cutoff,sources=links,
                     shops=[{k:shop.get(k) for k in ("name","summary","rules")} for shop in shops],
                     mode=mode+" · Только подходящие модели. Ищи также по тайтлу "+franchise+
-                    ". Учитывай все ранее найденные издания, не добавляй других героев. Для публикаций без даты не заявляй доступность без свежей проверки.")
+                    ". Учитывай все ранее найденные издания, не добавляй других героев. Для публикаций без даты не заявляй доступность без свежей проверки."+
+                    (" Ищи исключительно обычные несексуализированные коллекционные фигурки." if q.get("sfw_only") else ""))
                 posts=[]
                 if mode=="feed":
                     posts=feed[1] if feed else job.get('posts',[])
@@ -245,7 +518,7 @@ def run_job(path,demo=False,feed=None):
                         body['mode']+=" Только справочные издания и действующие карточки, без поиска старых постов."
                     if q['months']!=0:
                         posts.extend(configured_posts(path,q,links,terms,mode,gaps))
-                    if q.get('web',True) and mode in ('initial','refresh','daily'):
+                    if rule is None and q.get('web',True) and mode in ('initial','refresh','daily'):
                         for shop in shops:
                             if catalog_bridge.YUME in {v['url'] for v in shop['sources'] if v['role'] not in ('Правила','Отзывы')}:
                                 try:
@@ -255,14 +528,20 @@ def run_job(path,demo=False,feed=None):
                                     gaps.extend(issues)
                                 except catalog_bridge.CatalogError as exc:
                                     gaps.append(shop['name']+' · '+str(exc))
-                    if q.get('web',True) and mode!='more' and cfg['codex']:
+                    if rule is None and q.get('web',True) and mode!='more' and cfg['codex']:
                         items.extend(ask("discover",body).get("items",[]))
-                    elif q.get('web',True) and not cfg['codex']:
+                    elif rule is None and q.get('web',True) and not cfg['codex']:
                         gaps.append("Внешний поиск Codex выключен.")
+                posts=[post for post in posts if collection_sources.allows(rule,post)]
                 # Store only explicit structured seller facts. Ambiguous variants go to AI.
                 pending_posts=[]
                 source_by_post={p['url']:p for p in posts}
+                with s.db(path) as c:
+                    bulk_urls={post['url'] for post in posts if sale_policy.bulk_excluded_item(c,post,post) and not sale_policy.bulk_source_protected(c,post['url'])}
                 for post in posts:
+                    if post['url'] in bulk_urls or sale_policy.preview_post(post) or sale_policy.mixed_sale_reason(post):
+                        processed.append(post)
+                        continue
                     source=post.get('source') or post['url'].rsplit('/',1)[0]
                     shop=next((s for s in shops if source in {v['url'] for v in s['sources']}),None)
                     parsed,reason=local_extract.extract(post,shop) if shop else (None,'Не подтверждён магазин')
@@ -282,15 +561,23 @@ def run_job(path,demo=False,feed=None):
                     if response:
                         processed.extend(batch)
                         items.extend(response['items'])
+                with s.db(path,read_only=True) as c:
+                    items=[item for item in items if (rule is None or item['url'] in source_by_post)
+                           and item['url'] not in bulk_urls and not sale_policy.source_disabled(c,item['url'])
+                           and sale_policy.supported(item,source_by_post.get(item['url']))]
+                local_extract.recover_quotes(source_by_post,items)
                 for item in items:
                     post=source_by_post.get(item['url'])
                     if post:
                         item['source_fingerprint']=s.digest(post['text'])
                     if post and post.get('source'):
                         item['source_url']=post['source']
+                        if post.get('photo_ids'):
+                            item['source_photo_count']=len(post['photo_ids'])
                         if post.get('origin')=='browser-visible':
                             item['source_observed']=post['observed']
                             item['source_photo_count']=len(post['images'])
+                            item['gallery_urls']=post['images']
                         if post.get('images') and post['url'] not in attachments:
                             try:
                                 attachments[post['url']]=[albums.cache(path.parent,blob) for blob in vk_bridge.album(post)]
@@ -304,6 +591,13 @@ def run_job(path,demo=False,feed=None):
             latest=s.get(c,kind,q["id"])
             if latest["revision"]!=q["revision"] or latest.get("paused"):
                 raise LookupError()
+            if kind=='interests' and posts:
+                bulk_urls=sale_policy.excluded_bulk_publications(c,[post for post in posts if feed_queue.is_latest(c,post)],items)
+                items=[item for item in items if item['url'] not in bulk_urls]
+            elif kind=='searches' and posts:
+                bulk_urls={post['url'] for post in posts if sale_policy.bulk_publication(post,[item for item in items if item['url']==post['url']])
+                           and not sale_policy.bulk_source_protected(c,post['url'])}
+                items=[item for item in items if item['url'] not in bulk_urls]
             if kind=="shops" and "summary" in updates:
                 stores.snapshot(c,latest)
             latest.update(updates)
@@ -313,20 +607,28 @@ def run_job(path,demo=False,feed=None):
                     discovery.mark_unavailable(c,latest,missing)
                     for post in processed:
                         s.remember(c,discovery.seen_key(latest,post),True)
-                current_shops=s.rows(c,'shops')
+                current_shops=collection_sources.shops(c)
                 items=[stores.prepare(reuse_catalog_identity(c,d),current_shops) for d in items]
                 if 'aliases' in updates and kind=='interests':
                     s.refresh_links(c,latest)
                 hits,bad=s.transfer(c,kind,latest,items,semantic=not demo,live=mode in ('daily','feed') and not job.get('historical'),
-                                    update_tracked=mode=='refresh')
+                                    update_tracked=mode=='refresh',fresh_only=mode=='daily')
                 if kind=='interests':
                     for d in hits:
                         if attachments.get(d['url']):
                             albums.attach(c,d['lot'],attachments[d['url']])
+                    gallery_sources={d['url'] for d in hits if attachments.get(d['url'])}
+                    replaced=set(sale_policy.reconcile_headings(c,gallery_sources))
+                    replaced.update(s.reconcile_post_duplicates(c,gallery_sources))
+                    if gallery_sources:
+                        import dispatch_routes
+                        dispatch_routes.reconcile(c,path.parent,urls=gallery_sources)
+                    hits=[d for d in hits if d['lot'] not in replaced]
                 else:
                     for d in hits:
                         if attachments.get(d['url']):
                             d['photos']=['/api/media/'+f for f in attachments[d['url']]]
+                s.annotate_source_photos(hits)
                 if mode=='feed':
                     accepted={d['url'] for d in hits}
                     job['decisions']=[dict(url=p['url'],state='Добавлено' if p['url'] in accepted else
@@ -335,10 +637,12 @@ def run_job(path,demo=False,feed=None):
                 if bad:
                     gaps.append(f"Отклонено строк с некорректными полями — {bad}.")
                 if kind=='searches':
-                    existing={d['lot']:d for d in latest['results']}
+                    existing={d['lot']:d for d in latest['results']
+                              if sale_policy.active_result(c,d) and (latest['kind']!='Персонаж' or score(latest,d))}
                     if 'aliases' in updates:
                         for row in c.execute('SELECT value FROM listings'):
                             d=json.loads(row[0])
+                            if not sale_policy.supported(d) or sale_policy.bulk_excluded_item(c,d):continue
                             rank=score(latest,d)
                             if rank and accepts(latest,d) and s.within(latest,d):
                                 existing[d['lot']]=dict(d,rank=rank)
@@ -357,7 +661,10 @@ def run_job(path,demo=False,feed=None):
             s.save(c,'jobs',dict(job,state='В очереди' if retry else 'Частично' if gaps else 'Готово',
                    gaps=latest['gaps'],count=len(hits),ended=now()))
     except Exception as exc:
-        with s.db(path) as c:
+        if isinstance(exc,sqlite3.OperationalError) and any(word in str(exc).lower() for word in ('locked','busy')):
+            retry_busy_job(path,job)
+            return True
+        with s.db(path,timeout=45) as c:
             s.save(c,'jobs',dict(job,state="Отменено" if isinstance(exc,LookupError) else 'В очереди' if job.get('posts') else 'Ошибка',
                    retry=time.time()+300,
                    gaps=[str(exc) if isinstance(exc,tg.TelegramError) else 'Проверьте источники и параметры задания.']))
@@ -369,14 +676,13 @@ def daily(path):
         return
     with s.db(path) as c:
         preferences=schedule.read(c)
-        stats=budget.report(c)
         if not preferences['active'] or budget.remaining(c)<=0:
             return
         prune_feed(c)
         active={(j['kind'],j['target']) for j in s.rows(c,'jobs') if j['state'] in ('В очереди','В работе')
-                and (j['mode']!='feed' or preferences['monitor'])}
+                and (j['mode']!='feed' or preferences['monitor'] and j.get('retry',0)<=time.time())}
         if preferences['store_days']:
-            for shop in s.rows(c,'shops'):
+            for shop in collection_sources.shops(c):
                 previous=s.meta(c,'last-shop:'+str(shop['id'])) or shop.get('checked')
                 if ('shops',shop['id']) in active or (previous and (datetime.now(MOSCOW)-datetime.fromisoformat(previous)).days<preferences['store_days']):
                     continue
@@ -395,156 +701,12 @@ def daily(path):
 
 
 def deliver(path):
-    from connections import lock
-    destination=tg._bot()
+    import notifications
+    import forum
     with s.db(path) as c:
-        notice=c.execute("""SELECT n.* FROM notices n LEFT JOIN metadata m
-            ON m.key='media-wait:'||n.id WHERE n.status='Ожидает'
-            AND coalesce(json_extract(m.value,'$.until'),0)<=? ORDER BY n.id LIMIT 1""",
-            (time.time(),)).fetchone()
-        if not notice:
-            return
-        status='Отправка' if tg.bot_enabled() and os.getenv("FIGURES_HUB_ALERTS")=="1" else 'В журнале'
-        wait_key='media-wait:'+str(notice['id'])
-        wait=s.meta(c,wait_key,{})
-        quote_shops=s.rows(c,'shops')
-        fx=s.meta(c,'exchange:rates',{})
-        monitoring=schedule.read(c)['monitor']
-        if wait and wait.get('destination')!=s.digest(destination):
-            status='Отменено'
-        try:
-            q=s.get(c,'interests',notice['interest'])
-            if q.get('paused') or not q['notify']:
-                status='Отменено'
-            current=c.execute("""SELECT l.value FROM listings l JOIN matches m ON m.lot=l.lot
-                                  WHERE m.interest=? AND m.lot=?""",(q['id'],notice['lot'])).fetchone()
-            if not current:
-                status='Устарело'
-            else:
-                item=edition_checks.annotate(json.loads(current[0]))
-                if (item['status']=='archive' or not accepts(q,item) or
-                    s.signature(item)!=s.signature(json.loads(notice['value']))):
-                    status='Устарело'
-                elif status=='Отправка':
-                    # Check the most recent real delivery, including an uncertain outcome.
-                    last=c.execute("SELECT id,value FROM notices WHERE lot=? AND status IN ('Отправлено','Исход неизвестен') ORDER BY id DESC LIMIT 1",(notice['lot'],)).fetchone()
-                    if last and s.signature(json.loads(last['value']))==s.signature(item):
-                        changed=any(s.signature(json.loads(v[0]))!=s.signature(item) for v in c.execute(
-                            'SELECT value FROM notices WHERE lot=? AND id>? AND id<?',(notice['lot'],last['id'],notice['id'])))
-                        if not changed:
-                            status='Учтено в другом интересе'
-        except LookupError:
-            status='Отменено'
-        c.execute("UPDATE notices SET status=? WHERE id=?",(status,notice['id']))
-    if status!='Отправка':
-        return
-    d=json.loads(notice['value'])
-    from tariffs import describe
-    costs=describe(d,quote_shops)
-    exchange.describe(d,fx)
-    price=(("" if d.get('price_confidence')=='confirmed' else "≈ ")+f"{d['total']:,.2f} ₽" if d['total'] else
-           f"≈ {d['total_range'][0]:,.0f}–{d['total_range'][1]:,.0f} ₽" if d.get('total_range') else "уточнить доставку и цену")
-    if d.get('total') is None and not d.get('total_range'):
-        if costs.get('known_minimum'):
-            price=f"ориентир от {costs['known_minimum']:,.0f} ₽ до склада; прочие расходы уточнить"
-        elif costs.get('missing'):
-            price='уточнить '+', '.join(costs['missing'])
-    base=f"{d['price']} {d['currency']}" if d['price'] else "по запросу"
-    if d.get('reference_fx'):
-        base+=f" (≈ {d['reference_fx']['amount']:,.0f} ₽ по ЦБ)"
-    condition={"new":"новая","open":"распакована","used":"б/у","unknown":"состояние неизвестно"}
-    label={"stock":"В наличии","preorder":"Предзаказ","order":"Под заказ","archive":"Архив"}
-    text=(f"{d['name']} · {d['franchise']}\n{d['maker']} · {d['scale']} · {d['height_cm'] or '—'} см\n"
-          f"{d['vendor']} · {label[d['status']]} · {condition[d['condition']]} {d['defects']}\n"
-          f"У продавца — {base} · До Москвы — {price}\nЗаказать у продавца — {d['url']}")
-    try:
-        media=d['image'] or None
-        if d['url'].startswith('https://t.me/'):
-            media=None
-            source,_,pid=d['url'].rpartition('/')
-            with s.db(path) as c:
-                allowed={url.lower() for url in tg_only(sources(s.rows(c,'shops')))}
-            permitted=source if source.lower() in allowed else d['url']
-            if pid.isdecimal() and permitted.lower() in allowed and tg.reader_enabled():
-                try:
-                    if d.get('source_fingerprint'):
-                        current,missing=tg.recheck(permitted,[int(pid)])
-                        if missing or len(current)!=1 or s.digest(current[0]['text'])!=d['source_fingerprint']:
-                            with s.db(path) as c:
-                                c.execute("UPDATE notices SET status='Устарело' WHERE id=?",(notice['id'],))
-                            return
-                    media=tg.album(permitted,int(pid))
-                except tg.TelegramError as exc:
-                    # No delivery attempt yet. Only downloading may be retried.
-                    attempts=wait.get('attempts',0)+1
-                    with s.db(path) as c:
-                        if attempts<=3:
-                            s.remember(c,wait_key,dict(attempts=attempts,destination=s.digest(destination),
-                                until=time.time()+max(60*attempts,exc.retry_after or 0)))
-                            status='Ожидает'
-                        else:
-                            status='Ошибка получения фото'
-                        c.execute("UPDATE notices SET status=? WHERE id=?",(status,notice['id']))
-                    return
-        elif d['url'].startswith('https://vk.ru/wall') and d.get('source_url') and vk_bridge.enabled():
-            with s.db(path) as c:
-                allowed={v['url'] for v in sources(s.rows(c,'shops'))}
-            if d['source_url'] not in allowed:
-                raise tg.TelegramError('Источник VK отключён.')
-            current=vk_bridge.recheck(d['source_url'],[d['url']])
-            if (len(current)!=1 or current[0]['url']!=d['url'] or not d.get('source_fingerprint')
-                    or s.digest(current[0]['text'])!=d['source_fingerprint']):
-                with s.db(path) as c:
-                    c.execute("UPDATE notices SET status='Устарело' WHERE id=?",(notice['id'],))
-                return
-            media=vk_bridge.album(current[0]) or None
-        elif d['url'].startswith('https://vk.ru/wall') and d.get('source_observed'):
-            if (datetime.now(MOSCOW)-datetime.fromisoformat(d['source_observed'])).total_seconds()>86400:
-                with s.db(path) as c:
-                    c.execute("UPDATE notices SET status='Устарело' WHERE id=?",(notice['id'],))
-                return
-            media=albums.for_delivery(path,d['lot'])
-            if not media or len(media)<d.get('source_photo_count',0):
-                with s.db(path) as c:
-                    c.execute("UPDATE notices SET status='Ошибка получения фото' WHERE id=?",(notice['id'],))
-                return
-        else:
-            media=albums.for_delivery(path,d['lot']) or media
-        # Reading a whole album can take seconds. Recheck the subscription and
-        # destination just before handing the images to Telegram.
-        with lock:
-            with s.db(path) as c:
-                try:
-                    latest=s.get(c,'interests',notice['interest'])
-                except LookupError:
-                    latest={}
-                row=c.execute("""SELECT l.value FROM listings l JOIN matches m ON l.lot=m.lot
-                        WHERE m.interest=? AND m.lot=?""",(notice['interest'],notice['lot'])).fetchone()
-                if (not latest.get('notify') or latest.get('paused') or latest.get('revision')!=q.get('revision')
-                        or destination!=tg._bot() or os.getenv('FIGURES_HUB_ALERTS')!='1'):
-                    status='Отменено'
-                elif monitoring and not (schedule.read(c)['active'] and schedule.read(c)['monitor']):
-                    status='Отменено'
-                elif not row or s.signature(edition_checks.annotate(json.loads(row[0])))!=s.signature(d):
-                    status='Устарело'
-                elif d['url'].startswith('https://t.me/') and permitted.lower() not in {
-                        url.lower() for url in tg_only(sources(s.rows(c,'shops')))}:
-                    status='Отменено'
-                elif d.get('source_url') and d['source_url'] not in {v['url'] for v in sources(s.rows(c,'shops'))}:
-                    status='Отменено'
-            if status=='Отправка':
-                tg.send(text,media)
-                status='Отправлено'
-    except (tg.TelegramError,vk_bridge.VKError) as exc:
-        status='Исход неизвестен' if getattr(exc,'uncertain',False) else 'Ошибка отправки'
-    with s.db(path) as c:
-        c.execute("UPDATE notices SET status=? WHERE id=?",(status,notice['id']))
-        if status in ('Отправлено','Исход неизвестен'):
-            # Two interests (e.g. hero and title) may have queued the same lot.
-            for duplicate in c.execute("""SELECT id,value FROM notices WHERE status='Ожидает'
-                     AND lot=? AND interest!=?""",(notice['lot'],notice['interest'])).fetchall():
-                if s.signature(json.loads(duplicate['value']))==s.signature(d):
-                    c.execute("UPDATE notices SET status=? WHERE id=?",('Учтено в другом интересе',duplicate['id']))
+        if forum.active(c):
+            return None
+    return notifications.deliver(path)
 
 
 class Worker:
@@ -552,41 +714,154 @@ class Worker:
         self.path,self.demo=path,demo
         self.stop=Event()
         self.thread=Thread(target=self.loop,daemon=True)
+        self.reader=Thread(target=self.read_loop,daemon=True)
+        self.history_reader=Thread(target=self.history_loop,daemon=True)
+        self.media=Thread(target=self.media_loop,daemon=True)
+        self.art=Thread(target=self.art_loop,daemon=True)
+        self.duplicates=Thread(target=self.duplicate_loop,daemon=True)
+        self.forum=Thread(target=self.forum_loop,daemon=True)
+        # A slow extraction or gallery must not delay saving the next forward.
+        self.inbox_reader=Thread(target=self.inbox_loop,args=('poll',),daemon=True)
+        self.inbox=Thread(target=self.inbox_loop,args=('process',),daemon=True)
+        self.actions=Thread(target=self.actions_loop,daemon=True)
 
-    def loop(self):
-        next_check=0
-        next_comparison=0
-        next_album=0
-        next_pilot=0
+    def forum_loop(self):
+        import forum
+        import sqlite3
         while not self.stop.is_set():
-            if not self.demo and time.monotonic()>=next_check:
+            enabled=False
+            try:
+                with s.db(self.path) as c:
+                    enabled=forum.active(c)
+                if enabled:
+                    forum.tick(self.path)
+            except (RuntimeError,OSError,ValueError,sqlite3.Error) as exc:
+                if isinstance(exc,sqlite3.OperationalError) and ('locked' in str(exc).lower() or 'busy' in str(exc).lower()):
+                    self.stop.wait(1)
+                    continue
+                with s.db(self.path) as c:
+                    s.remember(c,'forum:error',type(exc).__name__)
+            self.stop.wait(2 if enabled else 15)
+
+    def inbox_loop(self,stage):
+        import forum,forum_inbox
+        import sqlite3
+        while not self.stop.is_set():
+            enabled=False
+            try:
+                with s.db(self.path) as c:
+                    enabled=forum.active(c)
+                if enabled:
+                    if stage=='poll':forum_inbox.poll(self.path)
+                    else:forum_inbox.process(self.path)
+            except (RuntimeError,OSError,ValueError,sqlite3.Error) as exc:
+                if isinstance(exc,sqlite3.OperationalError) and ('locked' in str(exc).lower() or 'busy' in str(exc).lower()):
+                    self.stop.wait(1)
+                    continue
+                with s.db(self.path) as c:
+                    s.remember(c,'forum:inbox-error',type(exc).__name__)
+            self.stop.wait(3 if enabled else 15)
+
+    def actions_loop(self):
+        import forum_actions
+        import sqlite3
+        while not self.stop.is_set():
+            try:
+                forum_actions.poll(self.path)
+                forum_actions.control_tick(self.path)
+            except (RuntimeError,OSError,ValueError,sqlite3.Error):
+                self.stop.wait(2)
+            self.stop.wait(2)
+
+    def duplicate_loop(self):
+        import identity_merge,sqlite3
+        while not self.stop.is_set():
+            try:
+                identity_merge.auto_sweep(self.path)
+            except (OSError,ValueError,sqlite3.Error):
+                pass
+            self.stop.wait(45)
+
+    def art_loop(self):
+        import interest_art
+        import sqlite3
+        while not self.stop.is_set():
+            try:
+                found=interest_art.one(self.path)
+            except (RuntimeError,OSError,ValueError,TypeError,AttributeError,KeyError,sqlite3.OperationalError):
+                found=False
+            self.stop.wait(5 if found else 30)
+
+    def media_loop(self):
+        import public_media
+        import review_media
+        import sqlite3
+        while not self.stop.is_set():
+            try:
+                review_found=review_media.process(self.path,'telegram') if tg.reader_enabled() else False
+                web_review_found=review_media.process(self.path,'vk') or review_media.process_listing_vk(self.path)
+                found=public_media.hydrate_one(self.path) or catalog_bridge.hydrate_one(self.path) or catalog_bridge.cache_gallery_one(self.path) or review_found or web_review_found
+            except (RuntimeError,OSError,ValueError,TypeError,AttributeError,KeyError,sqlite3.OperationalError):
+                found=False
+            self.stop.wait(2 if found else 30)
+
+    def history_loop(self):
+        import sqlite3,tg_history
+        while not self.stop.is_set():
+            try:
+                found=tg_history.tick(self.path)
+            except (RuntimeError,OSError,ValueError,sqlite3.Error):
+                found=False
+            self.stop.wait(2 if found else 15)
+
+    def read_loop(self):
+        import sqlite3
+        while not self.stop.is_set():
+            try:
                 with s.db(self.path) as c:
                     preferences=schedule.read(c)
-                daily(self.path)
-                if preferences['monitor']:
-                    exchange.refresh(self.path)
                 try:
+                    daily(self.path)
                     if preferences['active'] and preferences['monitor']:
-                        receive(self.path)
+                        exchange.refresh(self.path)
+                        receive(self.path,drain=False)
                 except (tg.TelegramError, RuntimeError) as error:
                     with s.db(self.path) as c:
                         s.remember(c,"tg_error",str(error))
-                next_check=time.monotonic()+preferences['interval']
-            if not self.demo:
-                if time.monotonic()>=next_pilot:
-                    if not schedule_monitor(self.path):
-                        watchpilot.tick(self.path)
-                    next_pilot=time.monotonic()+2
-                deliver(self.path)
-                if time.monotonic()>=next_comparison:
-                    comparisons.process(self.path)
-                    next_comparison=time.monotonic()+5
-                if tg.reader_enabled() and time.monotonic()>=next_album:
-                    albums.process(self.path)
-                    next_album=time.monotonic()+5
-            if not run_job(self.path,self.demo):
-                self.stop.wait(0.8)
+                self.stop.wait(preferences['interval'])
+            except sqlite3.OperationalError as exc:
+                if not ('locked' in str(exc).lower() or 'busy' in str(exc).lower()):
+                    raise
+                self.stop.wait(1)
 
+    def loop(self):
+        next_comparison=0
+        next_album=0
+        next_pilot=0
+        import sqlite3
+        while not self.stop.is_set():
+            try:
+                if not self.demo:
+                    if time.monotonic()>=next_pilot:
+                        import forum
+                        with s.db(self.path) as c:
+                            forum_enabled=forum.active(c)
+                        if not forum_enabled and not schedule_monitor(self.path):
+                            watchpilot.tick(self.path)
+                        next_pilot=time.monotonic()+2
+                    deliver(self.path)
+                    if time.monotonic()>=next_comparison:
+                        comparisons.process(self.path)
+                        next_comparison=time.monotonic()+5
+                    if tg.reader_enabled() and time.monotonic()>=next_album:
+                        albums.process(self.path)
+                        next_album=time.monotonic()+5
+                if not run_job(self.path,self.demo):
+                    self.stop.wait(0.8)
+            except sqlite3.OperationalError as exc:
+                if not ('locked' in str(exc).lower() or 'busy' in str(exc).lower()):
+                    raise
+                self.stop.wait(1)
 
 def schedule_monitor(path):
     with s.db(path) as c:
@@ -594,14 +869,37 @@ def schedule_monitor(path):
         return preferences['active'] and preferences['monitor']
 
 
-def receive(path):
+def confirm_feed_read(path,url,shop_id,cursor):
+    """The feed transaction has committed. A failed receipt is retried even on an empty poll."""
+    if not cursor:return
+    key='tg:read:'+url
+    with s.db(path,read_only=True) as c:
+        prefs=schedule.read(c)
+        if not (prefs['active'] and prefs['monitor'] and
+                s.meta(c,'tg:read-sources',{}).get(url)==shop_id and
+                (collection_sources.policy(c) or {}).get('sources',{}).get(url)==shop_id and
+                s.meta(c,'cursor:'+url)==cursor):
+            return
+        previous=s.meta(c,key,{})
+        if previous.get('through',0)>=cursor:return
+    try:
+        receipt=tg.acknowledge(url,cursor,previous.get('peer'))
+    except tg.TelegramError as exc:
+        receipt=dict(previous,error=str(exc))
+    with s.db(path) as c:
+        if s.meta(c,key,{})==previous and s.meta(c,'cursor:'+url)==cursor:
+            s.remember(c,key,dict(receipt,checked=now()))
+
+
+def receive(path,*,drain=True):
     """Commit the next position and durable candidate work in the same transaction."""
     if not (tg.reader_enabled() or vk_bridge.enabled()):
         return
     with s.db(path) as c:
         prune_feed(c)
         interests=[q for q in s.rows(c,'interests') if not q.get("paused")]
-        shops=s.rows(c,"shops")
+        shops=collection_sources.shops(c)
+        rule=collection_sources.policy(c)
         links=(tg_only(sources(shops)) if tg.reader_enabled() else [])+(vk_only(sources(shops)) if vk_bridge.enabled() else [])
         preferences=schedule.read(c)
     if not interests:
@@ -615,7 +913,7 @@ def receive(path):
             if s.meta(c,"retry:"+url,0)>time.time():
                 continue
             cursor=s.meta(c,"cursor:"+url)
-            if len([j for j in s.rows(c,'jobs') if j.get('posts') and j['state'] in ('В очереди','В работе')])>=500:
+            if sum(len(j['posts']) for j in s.rows(c,'jobs') if j.get('posts') and j['state'] in ('В очереди','В работе'))>=500:
                 s.remember(c,'tg_error','Очередь мониторинга заполнена, новые посты будут прочитаны после разбора.')
                 break
             if is_vk and s.meta(c,'vk:due:'+url,0)>time.time():
@@ -623,7 +921,7 @@ def receive(path):
             checkpoint=s.meta(c,'vk:checkpoint:'+url) if is_vk else None
         try:
             if is_vk:
-                posts,new_cursor,checkpoint=vk_bridge.poll(url,cursor,checkpoint=checkpoint)
+                posts,new_cursor,checkpoint=vk_bridge.poll(url,cursor,checkpoint=checkpoint,expected_owner=rule['walls'][url] if rule else None)
             else:
                 posts,new_cursor=tg.poll(url,cursor)
         except (tg.TelegramError,vk_bridge.VKError) as exc:
@@ -635,36 +933,19 @@ def receive(path):
                 s.remember(c,watchpilot.KEY,pilot)
             continue
         with s.db(path) as c:
-            if s.meta(c,'cursor:'+url)!=cursor:
+            if s.meta(c,'cursor:'+url)!=cursor or collection_sources.policy(c)!=rule:
                 continue
-            queued=[]
-            for q in s.rows(c,'interests'):
-                if q.get('paused') or (q.get('shop_ids') and shop['id'] not in q['shop_ids']):
-                    continue
-                broad=q['kind'] in ('Стиль','Категория','NSFW','Тема')
-                terms=watchpilot._names(q)
-                candidates=[]
-                for post in posts:
-                    if not post['text'] or not (broad or watchpilot._matches(terms,post['text'])):
-                        continue
-                    key='queued:'+str(q['id'])+':'+discovery.seen_key(q,post)
-                    if s.meta(c,key) or s.meta(c,discovery.seen_key(q,post)):
-                        continue
-                    candidates.append(post)
-                    s.remember(c,key,True)
-                if not candidates:
-                    continue
-                job=dict(kind='interests',target=q['id'],label=q['query'],revision=q['revision'],
-                    mode='feed',state='В очереди',created=now(),gaps=[],posts=candidates)
-                job['id']=s.save(c,'jobs',job)
-                queued.append(job)
+            if rule and any(not collection_sources.allows(rule,dict(p,source=url)) for p in posts):continue
+            queued=feed_queue.enqueue(c,url,shop,posts)
             s.remember(c,'cursor:'+url,new_cursor)
             s.remember(c,'tg_error','')
             if is_vk:
                 s.remember(c,'vk:checkpoint:'+url,checkpoint)
                 s.remember(c,'vk:due:'+url,time.time()+(300 if checkpoint else preferences['vk_interval']))
             watchpilot.record_live(c,url,shop,posts,new_cursor)
+        if not is_vk and rule:
+            confirm_feed_read(path,url,shop['id'],new_cursor)
         # Direct callers retain the previous behavior. The worker drains durable jobs individually.
-        if not preferences['monitor']:
+        if drain and not preferences['monitor']:
             for job in queued:
                 run_job(path,feed=(job,job['posts']))

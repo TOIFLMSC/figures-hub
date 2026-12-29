@@ -69,6 +69,34 @@ def edition_key(d):
                   _entity(d["franchise"]), _entity(d["character"]), d["nsfw"])
 
 
+def offer_channel(url):
+    """Show the publication channel without changing the seller-based lot ID."""
+    source=urlsplit(url or '')
+    if source.hostname not in ('t.me','telegram.me'):return ''
+    handle=source.path.strip('/').split('/')[0].lower()
+    return {'sugoitoysuncensored':'Sugoi Toys Uncensored','sugoitoys':'Sugoi Toys',
+            'bookarinsfw':'Bookari NSFW 18+', 'bookarinews':'Bookari News',
+            'bookaristatue':'Bookari Statue','yumegram':'YUMEGRAM','yumegraminstock':'YUMEGRAM'}.get(handle,handle)
+
+
+def seller_display(url, vendor):
+    """Display the verified channel/community without changing the stored lot ID."""
+    source=urlsplit(url or '')
+    if source.hostname in ('vk.ru','vk.com','m.vk.ru','m.vk.com'):
+        if re.fullmatch(r'/wall-191235505_\d+/?',source.path):
+            return 'Bookari'
+        if re.fullmatch(r'/wall-213494634_\d+/?',source.path):
+            return 'Sugoi Toys'
+        if re.fullmatch(r'/wall-219954291_\d+/?',source.path):
+            return 'YUMEGRAM'
+    if source.hostname in ('t.me','telegram.me'):
+        handle=source.path.strip('/').split('/')[0].lower()
+        if handle in ('sugoitoys','sugoitoysuncensored','yumegram','yumegraminstock',
+                      'bookarinews','bookarinsfw','bookaristatue'):
+            return offer_channel(url)
+    return vendor
+
+
 def price_fields(d, verified=False):
     missing = [k for k in ("price","rate","fee","shipping") if d.get(k) is None]
     if missing or d.get("total") is None:
@@ -78,6 +106,33 @@ def price_fields(d, verified=False):
     else:
         level = "estimate"
     return {"price_confidence":level, "missing_costs":missing}
+
+
+def dispatch_origin(d):
+    """Only a seller's explicit shipping route distinguishes two quotes."""
+    for text in (d.get('variant'),d.get('name'),' '.join(d.get('tags') or []),d.get('evidence')):
+        countries=set(re.findall(r'\bиз\s+(китая|тайваня)\b',(text or '').casefold()))
+        if countries:return {'китая':'Китай','тайваня':'Тайвань'}[countries.pop()] if len(countries)==1 else ''
+    return ''
+
+
+def dispatch_label(d):
+    country=dispatch_origin(d)
+    if not country:return ''
+    text=' '.join([str(d.get(field) or '') for field in ('variant','name','evidence')]+list(d.get('tags') or []))
+    risk=' · возможна цензура' if country=='Китай' and re.search(r'(?i)возможн\w*\s+цензур\w*|цензур\w*\s+возможн\w*',text) else ''
+    return country+risk
+
+
+def preorder_bonus(d):
+    """A seller's explicitly advertised preorder gift, independent of the SKU."""
+    if d.get('preorder_bonus'):
+        return d['preorder_bonus']
+    for tag in d.get('tags', []):
+        match=re.fullmatch(r'(?i)\s*(?:бонус за предзаказ|pre[ -]?order bonus)\s*[:—–-]\s*(.+)',tag)
+        if match:
+            return match[1].strip()
+    return ''
 
 
 class Settings(BaseModel):
@@ -131,10 +186,15 @@ class Item(BaseModel):
     height_cm: float | None = Field(None, gt=0, le=3000)
     jan: str = ""
     variant: str = Field(default="",max_length=150)
+    preorder_bonus: str = Field(default="",max_length=300)
+    model_family: str = Field(default="",max_length=260)
+    photo_scope: Literal["","shared"] = ""
     deadline: str = ""
     released_on: str = ""
     expected_by: str = ""
     nsfw: bool = False
+    nsfw_status: Literal["","adult","review","excluded"] = ""
+    nsfw_reason: str = Field(default="",max_length=500)
     tags: list[str] = Field(default_factory=list)
     url: str = Field(max_length=2000)
     image: str = ""
@@ -143,7 +203,10 @@ class Item(BaseModel):
     source_url:str=""
     source_fingerprint:str=""
     source_observed:str=""
-    source_photo_count:int=Field(0,ge=0,le=20)
+    source_photo_count:int=Field(0,ge=0,le=100)
+    gallery_urls:list[str]=Field(default_factory=list,max_length=100)
+    gallery_source:str=''
+    gallery_cache:dict[str,str]=Field(default_factory=dict,max_length=100)
     raw_costs:dict|None=None
     weight_kg:float|None=Field(None,gt=0,le=10000)
     volume_weight_kg:float|None=Field(None,gt=0,le=10000)
@@ -166,15 +229,33 @@ class Item(BaseModel):
     date: str = ""
     art: int | None = Field(None,ge=0,le=8)
 
-    @field_validator("url","image")
+    @field_validator("url","image","gallery_source")
     @classmethod
     def safe_link(cls,v,info):
-        if not v and info.field_name=="image":
+        if not v and info.field_name in ("image","gallery_source"):
             return ""
         u=urlsplit(v)
         if u.scheme!="https" or not u.hostname or u.username or u.password or "\\" in v:
             raise ValueError("Нужна HTTPS-ссылка")
         return v
+
+    @field_validator("gallery_cache")
+    @classmethod
+    def safe_gallery_cache(cls,entries):
+        for link,name in entries.items():
+            u=urlsplit(link)
+            if u.scheme!='https' or not u.hostname or u.username or u.password or not re.fullmatch(r'[a-f0-9]{64}\.(?:jpg|png|webp)',name):
+                raise ValueError('Некорректная привязка фото')
+        return entries
+
+    @field_validator("gallery_urls")
+    @classmethod
+    def safe_gallery(cls,links):
+        for link in links:
+            u=urlsplit(link)
+            if u.scheme!="https" or not u.hostname or u.username or u.password or "\\" in link:
+                raise ValueError("Нужна HTTPS-ссылка на фото")
+        return list(dict.fromkeys(links))
 
     @field_validator("dimensions_cm","total_range")
     @classmethod
@@ -194,6 +275,7 @@ class Item(BaseModel):
     def normalized(self):
         import edition_checks
         d=self.model_dump()
+        d['preorder_bonus']=preorder_bonus(d)
         d["jan"]=edition_checks.barcode(d)
         for tag in d['tags']:
             if tag.startswith('JAN '):
@@ -217,7 +299,7 @@ class Item(BaseModel):
         return dict(d, **price_fields(d))
 
 
-def match_score(aliases,text):
+def match_score(aliases,text,*,fuzzy_min_length=4,fuzzy=True):
     hay=norm(text)
     if not hay:
         return 0
@@ -231,7 +313,7 @@ def match_score(aliases,text):
             return 110
         if " "+a+" " in " "+hay+" " or (re.search(r"[一-鿿ぁ-ヿ]",a) and a in hay):
             best=max(best,100)
-        elif len(a)>=4:
+        elif fuzzy and len(a)>=fuzzy_min_length:
             # Full word windows keep short names from matching parts of unrelated words.
             k=len(a.split())
             best=max(best,max((fuzz.ratio(a," ".join(tokens[i:i+k]),score_cutoff=79)
@@ -239,19 +321,44 @@ def match_score(aliases,text):
     return best
 
 
+def compatible_title(first,second):
+    def labels(value):
+        return {norm(v) for v in re.split(r'\s*/\s*|[()]',value) if norm(v)}
+    a,b=labels(first),labels(second)
+    # Franchise subtitles may vary for crossovers and multi-character products.
+    left,sep,right=first.partition(':')
+    other,other_sep,_=second.partition(':')
+    if sep and other_sep and len(norm(left))>=4 and norm(left)==norm(other):
+        return True
+    if any(x==y or (' '+x+' ' in ' '+y+' ' and len(x)>=6) or (' '+y+' ' in ' '+x+' ' and len(y)>=6) for x in a for y in b):
+        return True
+    return False
+
+
 def score(q,d,semantic=False):
     if q["kind"]=="NSFW" or norm(q["query"])=="nsfw":
-        return 100 if d["nsfw"] else 0
+        return 100 if d["nsfw"] and (not q.get("nsfw_confirmed_only") or d.get("nsfw_status")=="adult") else 0
     fields={"Персонаж":["character","name"], "Производитель":["maker"],
             "Игра":["franchise"], "Тайтл":["franchise"],
             "Стиль":["tags","name"],"Категория":["tags","name"]}
     text=" ".join(" ".join(d[k]) if k=="tags" else d[k] for k in
                   fields.get(q["kind"],["name","character","franchise","maker","tags"]))
-    n=match_score([q["query"],*q.get("aliases",[])], text)
+    aliases=[q["query"],*q.get("aliases",[])]
+    if q['kind']=='Персонаж':
+        # Short names must match a complete token; a one-letter extension can
+        # denote an entirely different character. Full names still permit typos.
+        n=match_score(aliases,text,fuzzy_min_length=6,fuzzy=not q.get('strict_character_aliases',False))
+        if n and q.get('franchise') and d.get('franchise'):
+            if not compatible_title(q['franchise'],d['franchise']):
+                return 0
+        return n
+    n=match_score(aliases,text)
     return n or (70 if semantic and q['kind'] in ('Стиль','Категория','Тема') else 0)
 
 
 def accepts(q,d):
+    if q.get('sfw_only') and (d.get('nsfw') or d.get('key') in q.get('excluded_editions',[])):
+        return False
     if q.get('markets') and not d.get('shop_id'):
         import markets
         allowed,_=markets.selection(q['markets'],q['query'])

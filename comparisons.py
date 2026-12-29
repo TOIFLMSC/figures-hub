@@ -1,15 +1,17 @@
 """Per-edition verification. Fetch only the specifically saved model, outside SQLite."""
 import json
 import discovery
+import sale_policy
 import re
 import time
 import vk_bridge
 import catalog_bridge
+import collection_sources
 from uuid import uuid4
 
 import storage as s
 import telegram_bridge as tg
-from domain import Item, now, norm, since, canonical_scale, score
+from domain import Item, now, norm, since, canonical_scale, score, digest
 from edition_checks import barcode, jan, availability
 from stores import prepare
 from tariffs import _sources,item_sources
@@ -18,8 +20,9 @@ PREFIX='compare:'
 
 
 def sources(c):
-    return {v['url']:shop for shop in s.rows(c,'shops') for v in shop['sources']
-            if v['role'] not in ('Отзывы','Правила')}
+    import sale_policy
+    return {v['url']:shop for shop in collection_sources.shops(c) for v in shop['sources']
+            if v['role'] not in ('Отзывы','Правила') and not sale_policy.source_disabled(c,v['url'])}
 
 
 def enqueue(c,key):
@@ -44,20 +47,27 @@ def record(c,key,url,state,detail='',links=(),checked=None):
     s.remember(c,PREFIX+key,job)
 
 
-def describe(c,groups):
+def describe(c,groups,*,compact=False):
     shops=sources(c)
     for group in groups:
         job=s.meta(c,PREFIX+group['key'],{})
         report=[]
+        offer_sources=[item_sources(d) for d in group['offers']]
         for url,shop in shops.items():
-            known=[d['url'] for d in group['offers'] if url.lower() in item_sources(d)]
+            known=sum(url.lower() in entry for entry in offer_sources)
             check=job.get('checks',{}).get(url,{}).copy()
             if url in job.get('pending',[]):
                 check.update(state='pending',detail='Проверка в очереди')
             check.setdefault('state','saved' if known else 'untried')
-            report.append(dict(check,url=url,shop=shop.get('name','Магазин'),known=len(known)))
+            if compact:
+                if known or check['state']!='untried' or len(check)>1:
+                    report.append(dict(check,url=url,known=known))
+            else:
+                report.append(dict(check,url=url,shop=shop.get('name','Магазин'),known=known))
         group['coverage']=report
         group['queued']=bool(job.get('pending'))
+    if compact:
+        return {url:shop.get('name','Магазин') for url,shop in shops.items()}
 
 
 def variants(text):
@@ -110,6 +120,7 @@ def assess(d,text):
 
 def quote(d,post,reason,shop):
     """Only handle unambiguous single-price posts. Leave multi-SKU posts for review."""
+    if sale_policy.bookari_live_photo(post) or sale_policy.mixed_sale_reason(post):return
     t=post['text']
     prices=re.findall(r'(?im)^\s*(?:полная стоимость|цена)\s*:\s*([\d \u00a0]+)\s*(руб|₽|йен|иен|JPY|юан|CNY)',t)
     deposits=re.findall(r'(?im)^\s*депозит\s*:\s*([\d \u00a0]+)\s*(?:руб|₽)',t)
@@ -129,16 +140,19 @@ def quote(d,post,reason,shop):
         status='archive'
     fields={k:d[k] for k in ('name','character','maker','franchise','scale','height_cm','nsfw')}
     return Item(**fields,jan=barcode(d) if reason=='JAN' else '',date=day,vendor=shop.get('name','Магазин'),url=post['url'],source_url=post.get('source',''),status=status,
-                price=number(raw),deposit=dep,currency=currency,
+                price=number(raw),deposit=dep,currency=currency,source_fingerprint=digest(post['text']),
                 evidence='Цена на дату публикации. Сопоставление по признакам издания. '+t[:850]).model_dump()
 
 
 def add(c,group,raw,shops,reason,post=None):
     """Attach a verified source without changing user notes or scheduling alerts."""
+    if sale_policy.bookari_live_photo(post or raw):raise ValueError('Публикация с живыми фото Bookari.')
+    if sale_policy.mixed_sale_reason(post or raw) or sale_policy.bulk_excluded_item(c,raw,post):
+        raise ValueError('Сборная публикация исключена из каталога.')
+    if not collection_sources.allows(collection_sources.policy(c),raw):raise ValueError('Источник вне разрешённого списка.')
     item=Item.model_validate(prepare(raw,shops)).normalized()
     if not item.get('shop_id') or not group['favorite']:
         raise ValueError('Нужен подключённый магазин и избранная модель')
-    from domain import digest
     intended_lot=digest(group['key'],item['url'],norm(item['vendor']))
     manual=s.meta(c,'manual-edition:'+item['lot']) or s.meta(c,'manual-edition:'+intended_lot)
     if not manual:
@@ -162,10 +176,13 @@ def add(c,group,raw,shops,reason,post=None):
 
 
 def process(path):
+    import review_priority
     with s.db(path) as c:
+        review_priority.sql_order(c)
         pending=c.execute("""SELECT key,value FROM metadata WHERE key GLOB 'compare:*'
             AND json_array_length(value,'$.pending')>0 AND coalesce(json_extract(value,'$.retry'),0)<=?
-            ORDER BY json_extract(value,'$.queued') LIMIT 1""",(time.time(),)).fetchone()
+            ORDER BY fh_priority(substr(key,?)),json_extract(value,'$.queued') LIMIT 1""",
+            (time.time(),len(PREFIX)+1)).fetchone()
         if not pending:
             return
         key=pending[0][len(PREFIX):]
@@ -177,6 +194,7 @@ def process(path):
             cancel(c,key)
             return
         is_vk=url.startswith('https://vk.ru/')
+        rule=collection_sources.policy(c)
         is_tg=url.startswith('https://t.me/')
         is_yume=url==catalog_bridge.YUME
         if not shop or not ((is_tg and tg.reader_enabled()) or (is_vk and vk_bridge.enabled()) or is_yume):
@@ -202,15 +220,17 @@ def process(path):
         return
     try:
         if is_vk:
-            current=vk_bridge.recheck(url,links)
+            owner=rule['walls'][url] if rule else None
+            current=vk_bridge.recheck(url,links,expected_owner=owner)
             gone=[]
-            posts,more,bounded=vk_bridge.search(url,terms(d),since(12))
+            posts,more,bounded=vk_bridge.search(url,terms(d),since(12),expected_owner=owner)
         else:
             current,gone=tg.recheck(url,ids[:50]) if ids else ([],[])
             posts=tg.search(url,terms(d),since(12),limit=100)
             more=len(posts)>=100
             bounded=False
-        candidates=[(p,assess(d,p['text'])) for p in posts if p['url'] not in known]
+        candidates=[(p,assess(d,p['text'])) for p in posts if p['url'] not in known and not sale_policy.bookari_live_photo(p)
+                    and not sale_policy.mixed_sale_reason(p)]
         choices=[(p,r) for p,r in candidates if r]
     except (tg.TelegramError,vk_bridge.VKError) as e:
         with s.db(path) as c:

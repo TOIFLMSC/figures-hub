@@ -2,9 +2,9 @@
 
 // One durable subscription list and one browser-owned tab at a time.
 // The session record is deliberately not reused after Chromium restarts.
-function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now, runId=()=>crypto.randomUUID()}){
+function createAutoMonitor({chrome, listSources, collect, report, normalWindows=async value=>value, clock=Date.now, runId=()=>crypto.randomUUID()}){
   const KEY='vkAuto', JOB='vkAutoJob', ALARM='vk-auto', MINUTE=60000
-  const defaults={enabled:false,interval:15,sources:[],error:'',run:''}
+  const defaults={enabled:false,interval:120,sources:[],error:'',run:''}
   let work=Promise.resolve()
   let cancelRequested=false
   const takenTabs=new Set()
@@ -49,31 +49,31 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
     if(state.enabled&&!await chrome.alarms.get(ALARM))await chrome.alarms.create(ALARM,{periodInMinutes:1})
     if(!state.enabled)await chrome.alarms.clear(ALARM)
   }
-  function fail(entry,error,state='error'){
-    entry.state=state
+  function fail(state,entry,error,status='error'){
+    entry.state=status
     entry.error=message(error)
-    entry.due=clock()+5*MINUTE
+    entry.due=clock()+(state.interval===120?state.interval:5)*MINUTE
   }
   async function finish(state,current,entry){
     let tab
     try{tab=await chrome.tabs.get(current.tabId)}catch{
-      fail(entry,'Вкладка была закрыта; повторим проверку.')
+      fail(state,entry,'Вкладка была закрыта; повторим проверку.')
       await forget(current)
       return true
     }
     if(tab.active||current.taken||takenTabs.has(tab.id)){
-      fail(entry,'Вкладка открыта пользователем; повторим отдельно.')
+      fail(state,entry,'Вкладка открыта пользователем; повторим отдельно.')
       await forget(current)
       return true
     }
     if(!sameWall(tab.pendingUrl||tab.url,current.source)){
-      fail(entry,'Стена переадресовала запрос. Проверьте авторизацию VK.')
+      fail(state,entry,'Стена переадресовала запрос. Проверьте авторизацию VK.')
       await forget(current)
       return true
     }
     if(tab.status!=='complete'){
       if(clock()-current.started<2*MINUTE)return false
-      fail(entry,'Страница не успела загрузиться.')
+      fail(state,entry,'Страница не успела загрузиться.')
       await forget(current)
       return true
     }
@@ -91,7 +91,7 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
         due:clock()+state.interval*MINUTE})
       await save(state)
     }catch(error){
-      fail(entry,error)
+      fail(state,entry,error)
       await save(state)
     }
     await forget(current)
@@ -125,7 +125,8 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
         entry.state='waiting';entry.due=clock();entry.error=''
       }else if(entry.state==='loading'&&current?.source!==entry.source){
         // Chromium restarted, so a previous loading record has no owned tab.
-        entry.state='waiting';entry.due=clock()
+        entry.state='waiting'
+        if(state.interval!==120)entry.due=clock()
       }
     }
     if(current){
@@ -133,7 +134,7 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
       if(!entry||!available.has(entry.source)||current.run!==state.run){
         await forget(current)
       }else if(!await chrome.permissions.contains({origins:['https://vk.ru/*','https://vk.com/*']})){
-        fail(entry,'Разрешите доступ к VK в расширении.','permission')
+        fail(state,entry,'Разрешите доступ к VK в расширении.','permission')
         await forget(current)
       }else if(!await finish(state,current,entry)){
         await save(state)
@@ -145,7 +146,7 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
     if(due.length&&!cancelRequested){
       const entry=due[0]
       if(!await chrome.permissions.contains({origins:['https://vk.ru/*','https://vk.com/*']})){
-        for(const value of due)fail(value,'Нужно разрешение чтения VK.','permission')
+        for(const value of due)fail(state,value,'Нужно разрешение чтения VK.','permission')
       }else{
         entry.last_attempt=clock()
         entry.state='loading'
@@ -153,13 +154,13 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
         entry.due=clock()+state.interval*MINUTE
         await save(state)
         try{
-          const windows=await chrome.windows.getAll({windowTypes:['normal']})
+          const windows=await normalWindows(await chrome.windows.getAll({windowTypes:['normal']}))
           const win=windows.find(v=>v.focused&&!v.incognito)||windows.find(v=>!v.incognito)
           if(!win)throw Error('Ожидаем открытое окно браузера.')
           if(cancelRequested)return
           const tab=await chrome.tabs.create({windowId:win.id,url:entry.source,active:false})
           await setJob({tabId:tab.id,source:entry.source,started:clock(),run:state.run})
-        }catch(error){fail(entry,error)}
+        }catch(error){fail(state,entry,error)}
       }
     }
     await save(state)
@@ -171,13 +172,13 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
     const approved=[...new Set(sources)].filter(v=>allowed(v)&&remote.sources.includes(v))
     if(!approved.length||approved.length!==new Set(sources).size||approved.length>40)
       throw Error('Проверьте выбранные сообщества в «Магазинах».')
-    if(![15,30,60].includes(interval))throw Error('Выберите интервал проверки.')
+    if(![15,30,60,120].includes(interval))throw Error('Выберите интервал проверки.')
     if(!await chrome.permissions.contains({origins:['https://vk.ru/*','https://vk.com/*']}))
       throw Error('Разрешите чтение VK в браузере.')
     const old=await load()
     await forget(await job())
     cancelRequested=false
-    const state={enabled:true,interval,run:old.enabled?old.run:runId(),error:'',
+    const state={enabled:true,interval,intervalMigrated:true,run:old.enabled?old.run:runId(),error:'',
       sources:approved.map(source=>({...old.sources.find(v=>v.source===source),source,state:'waiting',error:'',due:clock()}))}
     await save(state)
     await ensureAlarm()
@@ -198,7 +199,19 @@ function createAutoMonitor({chrome, listSources, collect, report, clock=Date.now
     return state
     })
   }
-  const resume=()=>serialize(async()=>{await ensureAlarm()})
+  const resume=()=>serialize(async()=>{
+    const state=await load()
+    if(state.enabled&&!state.intervalMigrated&&state.interval===15){
+      state.interval=120
+      state.intervalMigrated=true
+      for(const entry of state.sources){
+        const last=Math.max(entry.last_attempt||0,entry.last_success||0)
+        if(last)entry.due=last+state.interval*MINUTE
+      }
+      await save(state)
+    }
+    await ensureAlarm()
+  })
   const force=()=>serialize(async()=>{
     const state=await load()
     if(!state.enabled)throw Error('Сначала включите автосбор.')

@@ -26,13 +26,28 @@ def write(name,values):
     os.replace(f.name,base/name)
 
 
-def load():
+def load_service():
+    """Only public service options. No account files or keys."""
     service=read('service.json')
     os.environ.setdefault('TIRAZH_CODEX','1' if service.get('codex') is True else '0')
     os.environ.setdefault('FIGURES_HUB_ALERTS','1' if service.get('alerts') is True else '0')
-    cap=service.get('call_cap',25)
+    cap=service.get('call_cap')
+    if cap is None:
+        os.environ.setdefault('FIGURES_HUB_CALL_CAP','unlimited')
     if type(cap) is int and 0<=cap<=10000:
         os.environ.setdefault('FIGURES_HUB_CALL_CAP',str(cap))
+    for field,key in (('feed_model','FIGURES_HUB_FEED_MODEL'),('feed_effort','FIGURES_HUB_FEED_EFFORT')):
+        if isinstance(service.get(field),str):
+            os.environ.setdefault(key,service[field])
+def account_presence():
+    # Metadata only. The worker still checks credentials before actual execution.
+    home_dir=home()
+    return dict(telegram=(home_dir/'application.json').is_file() and (home_dir/'reader.session').is_file(),
+                bot=(home_dir/'bot.json').is_file(), vk=(home_dir/'vk.json').is_file())
+
+
+def load():
+    load_service()
     values=read('application.json')
     for key in ('API_ID','API_HASH'):
         if values.get(key):

@@ -127,6 +127,7 @@ const url='http://127.0.0.1:8787/'
     assert(labels[index].includes(expected))
  assert.match(labels[2],/без расчёта доставки/)
  assert.deepEqual(errors,[])
+ await p.unrouteAll({behavior:'wait'})
  console.log('Flows OK')
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1})

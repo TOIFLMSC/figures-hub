@@ -135,9 +135,16 @@ def _rows(data):
     return data['items']
 
 
-def search(source,terms,cutoff=None,offset=0,token=None,max_terms=12):
-    """Bounded targeted search, preserve partial coverage and per-source continuation."""
+def checked_owner(source,token,expected_owner):
     owner=resolve(source,token)
+    if expected_owner is not None and owner!=expected_owner:
+        raise VKError('Идентификатор стены не совпадает с разрешённым источником.')
+    return owner
+
+
+def search(source,terms,cutoff=None,offset=0,token=None,max_terms=12,*,expected_owner=None):
+    """Bounded targeted search, preserve partial coverage and per-source continuation."""
+    owner=checked_owner(source,token,expected_owner)
     found={}
     more=False
     unique=list(dict.fromkeys(t.strip().casefold() for t in terms if t.strip()))
@@ -153,9 +160,9 @@ def search(source,terms,cutoff=None,offset=0,token=None,max_terms=12):
     return sorted(found.values(),key=lambda p:p['id'],reverse=True), more, bounded
 
 
-def poll(source,cursor,token=None,max_pages=3,checkpoint=None):
+def poll(source,cursor,token=None,max_pages=3,checkpoint=None,*,expected_owner=None):
     """Initial baseline, then oldest-first additions; do not advance a truncated backlog."""
-    owner=resolve(source,token)
+    owner=checked_owner(source,token,expected_owner)
     found={}
     resume=checkpoint or {}
     offset=resume.get('offset',0)
@@ -178,8 +185,8 @@ def poll(source,cursor,token=None,max_pages=3,checkpoint=None):
     return sorted(found.values(),key=lambda p:p['id']),cursor,dict(offset=offset,ceiling=ceiling)
 
 
-def recheck(source,urls,token=None):
-    owner=resolve(source,token)
+def recheck(source,urls,token=None,*,expected_owner=None):
+    owner=checked_owner(source,token,expected_owner)
     ids=[]
     for url in urls:
         m=re.fullmatch(r'https://vk\.ru/wall(-[1-9]\d*)_([1-9]\d*)',url)
@@ -194,12 +201,12 @@ def recheck(source,urls,token=None):
     return [_post(row,owner,source) for row in rows]
 
 
-def sample(source):
+def sample(source,*,expected_owner=None):
     topic=re.fullmatch(r'https://vk\.ru/topic-([1-9]\d*)_([1-9]\d*)',source)
     if topic:
         data=_call('board.getComments',dict(group_id=int(topic[1]),topic_id=int(topic[2]),count=100,sort='asc'))
         return [dict(url=source,text=row.get('text','')) for row in _rows(data) if row.get('text')]
-    owner=resolve(source)
+    owner=checked_owner(source,None,expected_owner)
     data=_call('wall.get',dict(owner_id=owner,count=3,filter='owner'))
     return [_post(row,owner,source) for row in _rows(data)]
 

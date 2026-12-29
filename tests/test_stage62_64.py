@@ -95,6 +95,39 @@ class StageTests(TestCase):
             with self.assertRaises(vk.VKError):
                 vk.search('https://vk.ru/example_store',['Mira'])
 
+    def test_read_receipt_requires_committed_live_cursor_and_retries_without_new_posts(self):
+        url='https://t.me/example_store'
+        def confirm(source,cursor,peer):
+            with s.db(self.path,read_only=True) as c:
+                self.assertEqual(s.meta(c,'cursor:'+source),cursor)
+            if ack.call_count==1:raise worker.tg.TelegramError('retry')
+            return dict(through=cursor,unread=0,peer=7)
+        with s.db(self.path) as c:
+            s.remember(c,'schedule',dict(active=True,monitor=True))
+            s.remember(c,'sources:collection',dict(sources={url:self.shop},walls={}))
+            s.remember(c,'cursor:'+url,50)
+        with (patch.object(worker.tg,'reader_enabled',return_value=True),
+              patch.object(worker.tg,'poll',return_value=([],50)) as poll,
+              patch.object(worker.tg,'acknowledge',side_effect=confirm) as ack):
+            worker.receive(self.path,drain=False)
+            ack.assert_not_called()
+            with s.db(self.path) as c:
+                s.remember(c,'tg:read-sources',{url:self.shop})
+            worker.receive(self.path,drain=False)
+            with s.db(self.path) as c:
+                self.assertEqual(s.meta(c,'tg:read:'+url)['error'],'retry')
+            worker.receive(self.path,drain=False)
+            worker.receive(self.path,drain=False)
+            self.assertEqual(ack.call_count,2)
+            poll.return_value=([dict(url=url+'/51',id=51,text='No match',date=now())],51)
+            with patch.object(worker.feed_queue,'enqueue',side_effect=RuntimeError('rollback')):
+                with self.assertRaises(RuntimeError):worker.receive(self.path,drain=False)
+            self.assertEqual(ack.call_count,2)
+            worker.receive(self.path,drain=False)
+            ack.assert_called_with(url,51,7)
+            with s.db(self.path) as c:
+                self.assertEqual(s.meta(c,'tg:read:'+url)['through'],51)
+
     def test_durable_feed_local_ingestion_without_model(self):
         post=dict(id=501,url='https://t.me/example_store/501',date=now(),text=
              'Статуя Mira\nПредзаказ\nПерсонаж: Mira\nИсточник: Test\nПроизводитель: Example Studio\nМасштаб: 1/6\nПолная стоимость: 10 000 руб')
@@ -133,6 +166,17 @@ class StageTests(TestCase):
         html=''.join('<script type="application/ld+json">'+json.dumps(v)+'</script>' for v in data)+'Предзаказ Комплектация'
         result=catalog_bridge.product(html,url,dict(name='Example',id=self.shop))
         self.assertEqual((result['status'],result['height_cm']),('preorder',27))
+
+    def test_catalog_reads_selected_character_and_dimensions_from_option(self):
+        url='https://yumegram.ru/catalog/two-figures-12345-03/'
+        data=[{'@type':'BreadcrumbList','itemListElement':[{}, {}, {},{'name':'Фигурки Test'},{'name':'Фигурки Beta'},{}]},
+              {'@type':'Product','name':'Beta Hero, Alpha Hero от Example Studio Alpha  1/6',
+               'brand':{'name':'Example Studio'},
+               'description':'Персонажи: Alpha Hero / Альфа, Beta Hero / Бета\nИсточник: Test\n\nAlpha 1/4\nРазмер: В/Ш/Г: 60,5 см/32 см/25 см\n\nAlpha 1/6\nРазмер: В/Ш/Г: 40,3 см/21 см/16 см',
+               'offers':{'url':url,'price':10000,'priceCurrency':'RUB'}}]
+        html=''.join('<script type="application/ld+json">'+json.dumps(v)+'</script>' for v in data)+'Под заказ Комплектация'
+        result=catalog_bridge.product(html,url,dict(name='Example',id=self.shop))
+        self.assertEqual((result['character'],result['scale'],result['height_cm']),('Alpha Hero','1/6',40.3))
 
     def test_manual_split_preserves_offer_and_photos(self):
         with s.db(self.path) as c:
@@ -226,7 +270,9 @@ class StageTests(TestCase):
         pair=self.client.post('/api/vk/pair',json={}).json()['token']
         headers={'Authorization':'Bearer '+pair,'Origin':origin}
         self.assertNotIn(pair,self.client.get('/api/state').text)
-        self.assertEqual(self.client.get('/api/vk/extension/sources',headers=headers).json()['sources'],[source])
+        with s.db(self.path):
+            response=self.client.get('/api/vk/extension/sources',headers=headers)
+        self.assertEqual(response.json()['sources'],[source])
         self.assertEqual(self.client.get('/api/vk/extension/sources').status_code,403)
         self.assertEqual(self.client.get('/api/vk/extension/sources',headers=dict(headers,Origin='https://example.org')).status_code,403)
         with s.db(self.path) as c:
@@ -282,10 +328,32 @@ class StageTests(TestCase):
         self.assertEqual(self.client.post(endpoint,json=dict(payload,records=[newer],automatic_run='run-two'),headers=headers).json()['jobs'],1)
         with s.db(self.path) as c:
             self.assertEqual([p['url'] for j in s.rows(c,'jobs') if not j['historical'] for p in j['posts']],[fresh['url']])
-        report=dict(enabled=True,interval=15,sources=[dict(source=source,state='success',posts=3,jobs=2),
+        report=dict(enabled=True,interval=120,sources=[dict(source=source,state='success',posts=3,jobs=2),
                     dict(source='https://vk.ru/other_shop',state='loading')])
         self.assertEqual(self.client.post('/api/vk/extension/report',json=report).status_code,403)
         self.assertEqual(self.client.post('/api/vk/extension/report',json=report,headers=headers).status_code,200)
         state=self.client.get('/api/state').json()['config']['vkBrowserMonitor']
+        self.assertEqual(state['interval'],120)
         self.assertEqual([v['source'] for v in state['sources']],[source])
         self.assertTrue(state['heartbeat'])
+
+
+    def test_verified_parallel_waits_for_compatible_extension_and_isolates_source_failure(self):
+        import vk_dataset
+        source='https://vk.ru/example_store'
+        token=self.client.post('/api/vk/pair',json={}).json()['token']
+        headers={'Authorization':'Bearer '+token}
+        with s.db(self.path) as c:
+            second='https://vk.ru/another_store'
+            s.save(c,'shops',dict(name='Other',sources=[dict(url=second,role='Все данные')],tariffs=[],revision='s2'))
+            vk_dataset.history_visible(c,[source,second],'old')
+            s.remember(c,'vk:verified-pending',3)
+        old=self.client.get('/api/vk/extension/sources',headers=dict(headers,**{'X-FiguresHub-VK-Reader':'1.5.0'})).json()['history']
+        self.assertFalse(old.get('verified'))
+        response=self.client.get('/api/vk/extension/sources',headers=dict(headers,**{'X-FiguresHub-VK-Reader':'1.5.1'})).json()['history']
+        self.assertTrue(response['verified']);self.assertEqual(response['parallel'],3)
+        with s.db(self.path) as c:
+            vk_dataset.history_window(c,response['run'],response['generation'],'error',source,'simulated timeout')
+            plan=s.meta(c,vk_dataset.HISTORY)
+            self.assertTrue(plan['active']);self.assertEqual(plan['sources'][source]['state'],'stalled');self.assertEqual(plan['sources'][second]['state'],'waiting')
+            self.assertEqual(plan['sources'][source]['window']['detail'],'simulated timeout')

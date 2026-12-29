@@ -1,0 +1,106 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light dark;
+  --paper: #faf9f6;
+  --surface: #fff;
+  --text: #272421;
+  --muted: #665d56;
+  --line: #d9d3ca;
+  --accent: #b82e22;
+  --link: #a6291e;
+  background: var(--paper);
+  color: var(--text);
+  font: 16px/1.45 "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b1917;
+    --surface: #262321;
+    --text: #faf9f6;
+    --muted: #cec5ba;
+    --line: #554f49;
+    --link: #ff968a;
+  }
+}
+[hidden] { display: none !important }
+body {
+  margin: auto;
+  max-width: 1320px;
+  padding: max(16px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+    max(24px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  overflow-wrap: anywhere;
+}
+h1, h2, h3 { font: normal 1.9rem/1.2 Georgia, serif; margin: 0 0 16px }
+h2 { font-size: 1.6rem }
+h3 { font-size: 1.25rem }
+button, input {
+  font: inherit;
+  min-height: 48px;
+  min-width: 0;
+  color: inherit;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 12px;
+  background: var(--surface);
+}
+button { cursor: pointer; font-weight: 600; color: var(--link) }
+button:disabled { opacity: .65; cursor: wait }
+button[type=submit], #logout { background: var(--accent); color: white; border: 0 }
+button:focus-visible, input:focus-visible { outline: 3px solid var(--link); outline-offset: 2px }
+input { display: block; width: 100%; margin: 5px 0 0 }
+#gate { max-width: 360px; margin: clamp(12px, 7dvh, 80px) auto 0 }
+#gate h1 { margin: 12px 0 24px }
+#gate form { display: grid; gap: 14px }
+#gate button { width: 100% }
+#error { color: var(--link) }
+header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 20px }
+header h1 { margin: 0 auto 0 0 }
+#filters { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 10px }
+#filters label:not(:first-child) { display: flex; align-items: center; gap: 8px; min-height: 48px }
+input[type=checkbox] { margin: 0; width: 22px; min-height: 22px; accent-color: var(--accent) }
+#total, small { color: var(--muted) }
+#cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 175px), 1fr)); gap: 12px }
+.card {
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0;
+  text-align: left;
+  overflow: hidden;
+}
+.card img, .blank { width: 100%; aspect-ratio: 1; object-fit: contain; background: var(--paper) }
+.blank { display: grid; place-items: center; color: var(--muted); font-weight: normal }
+.card span:not(.blank) { padding: 0 12px 10px }
+.card .title { padding-top: 12px !important; font: 1.12rem/1.25 Georgia, serif }
+.price { color: var(--link); margin-top: auto }
+#more { margin: 16px 0; width: 100% }
+#figure, #sessions { margin-top: 16px }
+#sessions { max-width: 600px }
+#sessions h2 { margin-top: 20px }
+#rows > div, .offer { border-top: 1px solid var(--line); padding: 16px 0 }
+#rows small, .offer small { display: block; margin: 4px 0 8px }
+#logout { margin-top: 12px }
+.gallery { display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px }
+.gallery img { width: 100%; height: min(54dvh, 520px); object-fit: contain }
+.gallery nav { display: flex; gap: 8px; align-items: center; justify-content: space-between }
+.offer p { margin: 6px 0 }
+@media (max-width: 540px) {
+  header h1 { flex-basis: 100%; margin-bottom: 6px }
+  header button { flex: 1; padding: 6px }
+  #catalog:has(+ #detail:not([hidden])) { display: none }
+  #cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+  .card span:not(.blank) { padding-inline: 9px }
+}
+@media (min-width: 541px) and (max-width: 799px) {
+  #catalog:has(+ #detail:not([hidden])) { display: none }
+}
+@media (min-width: 800px) {
+  #views { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 28px }
+  #views:has(#detail[hidden]) { display: block }
+  #detail, #catalog:has(+ #detail:not([hidden])) {
+    overflow-y: auto;
+    max-height: calc(100dvh - 116px);
+    padding: 4px;
+  }
+}

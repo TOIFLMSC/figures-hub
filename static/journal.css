@@ -71,3 +71,40 @@
   .jr-count{display:none}
   .jr-switch button{font-size:14px}
 }
+
+/* Journal usage: daily bars share a time axis and retain the project's palette. */
+.usage-dashboard{padding:22px 0}
+.usage-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+.usage-heading h2{margin:0;font-size:23px;white-space:nowrap}
+.usage-range{display:flex;gap:8px;align-items:center;font-size:14px;color:var(--mute)}
+.usage-range select{min-height:44px}
+.usage-dashboard .measures{margin:8px 0 20px;gap:12px}
+.usage-dashboard .measures>div{border-left:2px solid var(--line);padding:3px 10px;min-width:0}
+.usage-dashboard .measures strong{font-size:clamp(18px,2vw,25px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.usage-chart{padding:17px 0;border-top:1px solid var(--line)}
+.usage-chart h3{font-size:17px;margin:0 0 8px}
+.chart-legend{display:flex;flex-wrap:wrap;gap:8px 16px;font-size:13px;color:var(--mute)}
+.legend-key{display:inline-flex;align-items:center;gap:6px;background:none!important}
+.legend-key:before{content:'';width:10px;height:10px;background:var(--segment);border-radius:2px}
+.seg-0{--segment:var(--red);background:var(--segment)}
+.seg-1{--segment:#9e9285;background:var(--segment)}
+.seg-2{--segment:var(--green);background:var(--segment)}
+.chart-grid{display:flex;gap:10px;margin-top:10px;align-items:flex-start}
+.chart-axis{flex:0 0 clamp(48px,6vw,78px);font-size:12px;color:var(--mute);display:flex;height:130px;justify-content:space-between;flex-direction:column;align-items:flex-end;white-space:nowrap;font-variant-numeric:tabular-nums}
+.chart-body{flex:1;min-width:0}
+.chart-bars{height:130px;border-block:1px solid var(--line);display:flex;gap:clamp(1px,.3vw,5px);align-items:stretch;background:linear-gradient(to top,transparent 49.5%,var(--line) 50%,transparent 50.5%)}
+.chart-slot{flex:1 1 0;min-width:0;display:flex;flex-direction:column;justify-content:flex-end}
+.chart-bar{display:flex;flex-direction:column-reverse;overflow:hidden;width:100%;max-width:42px;align-self:center;border-radius:2px 2px 0 0}
+.chart-segment{display:block;min-height:0}
+.chart-dates{display:flex;justify-content:space-between;font-size:12px;color:var(--mute);padding-top:5px}
+.usage-table{overflow-x:auto;max-width:100%}
+.usage-table table{width:100%;border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.usage-table th,.usage-table td{text-align:right;padding:8px;border-bottom:1px solid var(--line)}
+.usage-table th:first-child{text-align:left}
+.usage-call{display:flex;justify-content:space-between;gap:8px 20px;align-items:baseline;flex-wrap:wrap;border-top:1px solid var(--line);padding:13px 0}
+.usage-call>div:first-child{min-width:0;flex:1 1 220px}
+.usage-call-values{text-align:right;flex:0 1 auto;font-variant-numeric:tabular-nums}
+.jr-queue-summary{display:flex;gap:8px 20px;flex-wrap:wrap;padding:8px 0 14px;color:var(--mute);font-size:14px}
+.jr-queue-summary strong{color:var(--ink);font-variant-numeric:tabular-nums}
+.jr-batch{font-size:14px;color:var(--mute);margin:6px 0}
+@media(max-width:650px){.usage-call-values{text-align:left;display:flex;flex-wrap:wrap;gap:4px 12px}.usage-heading{gap:6px}.chart-axis{font-size:11px}}

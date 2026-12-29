@@ -20,4 +20,6 @@ jobs:
       - run: python -m unittest discover -s tests
       - run: for f in static/*.js tests/*.cjs extensions/vk-reader/*.js; do node --check "$f"; done
       - run: node tests/vk_auto.cjs
+      - run: node tests/vk_history.cjs
+      - run: node tests/vk_visible_history.cjs
 
