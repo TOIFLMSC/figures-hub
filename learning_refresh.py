@@ -17,6 +17,29 @@ def signature(value):
     return sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()
 
 
+def assigned_owner_photos(c):
+    """A later frame attribution can turn an existing text label into a visual one."""
+    import nsfw_policy
+    import storage
+    from collections import defaultdict
+    result=defaultdict(list)
+    for lot,value,files,assignment in c.execute("""
+        SELECT l.lot,l.value,a.files,m.value FROM metadata m
+        JOIN listings l ON l.lot=substr(m.key,18)
+        LEFT JOIN albums a ON a.lot=l.lot
+        WHERE m.key GLOB 'photo-assignment:*' ORDER BY m.key"""):
+        selected=json.loads(assignment)
+        if not selected:continue
+        item=json.loads(value)
+        local=['/api/media/'+name for name in json.loads(files or '[]')]
+        current=set(storage.assignment_frames(item,local,selected))
+        cache=item.get('gallery_cache') or {}
+        frames=sorted({cache.get(url,url) for url in selected if url in current})
+        if frames:
+            result['nsfw:feedback:'+nsfw_policy.identity(item)].append((lot,item['url'],frames))
+    return result
+
+
 def owner_signatures(database):
     import duplicate_review_learning as identity
     with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)) as c:
@@ -27,12 +50,15 @@ def owner_signatures(database):
             if row['features'].get('dispatch_pair') or c.execute('SELECT 1 FROM metadata WHERE key=?',('review-dispatch-pair:'+row['case_id'],)).fetchone():
                 row['dispatch_pair']=True
         feedback=[]
+        assigned=assigned_owner_photos(c)
         for record in c.execute("SELECT key,value FROM metadata WHERE key LIKE 'nsfw:feedback:%' OR key LIKE 'family-category-owner:%' ORDER BY key"):
             value=json.loads(record['value'])
             if value.get('source') in ('verified-model-link','verified-seller-version'):continue
             if value.get('source')=='pending-family-batch' and not value.get('supplemental_reviews'):continue
             fields=('decision','category','at','reason','note','sale_unverified','input','review_invalidated','supplemental_reviews')
             signature_fields={field:value.get(field) for field in fields}
+            if record['key'] in assigned:
+                signature_fields['assigned_photos']=assigned[record['key']]
             if value.get('source')=='pending-family-review' and value.get('original_review'):
                 signature_fields['family_evidence_version']=FAMILY_EVIDENCE_VERSION
             if value.get('reviewed_training'):

@@ -39,6 +39,102 @@ class RouteTests(TestCase):
         for item in hits:albums.attach(c,item['lot'],self.files)
         return hits
 
+    def route_pair(self,c,*,vk=False,**overrides):
+        source='https://vk.ru/sugoitoys' if vk else self.source
+        url='https://vk.ru/wall-213494634_100' if vk else self.url
+        if vk:
+            shop=s.get(c,'shops',self.a['shop_id'])
+            shop['sources'].append(dict(url=source,role='Все данные'))
+            s.save(c,'shops',shop)
+        title='Hero in Moonlight' if vk else 'Hero in Sunlight'
+        common=dict(source_url=source,url=url,franchise='',name=title+' 1/6',model_family=title)
+        common.update(overrides)
+        return [dict(self.a,**common,variant='Поставка из Китая, возможна цензура'),
+                dict(self.b,**common,variant='Поставка из Тайваня, 18+')]
+
+    def test_named_release_without_franchise_keeps_both_quotes(self):
+        for vk in (False,True):
+            with self.subTest(vk=vk), s.db(self.database) as c, patch('albums.usable',return_value=True):
+                pair=self.save(c,self.route_pair(c,vk=vk))
+                url=pair[0]['url']
+                self.assertEqual(dispatch_routes.reconcile(c,self.folder,urls={url}),[url])
+                self.assertEqual(dispatch_routes.reconcile(c,self.folder,urls={url}),[])
+                offers=[json.loads(r[0]) for r in c.execute('SELECT value FROM listings') if json.loads(r[0])['url']==url]
+                self.assertEqual({dispatch_origin(d):(d['price'],d['deposit']) for d in offers},
+                                 {'Китай':(100,30),'Тайвань':(150,None)})
+                self.assertEqual(c.execute('SELECT count(distinct variant) FROM family_members WHERE edition IN (?,?)',
+                                           [d['key'] for d in pair]).fetchone()[0],1)
+                html=queue.card(offers[0],offers,[],'A',key=pair[0]['key'])
+                self.assertIn('Китай · возможна цензура</a> · 100 RUB',html)
+                self.assertIn('Тайвань</a> · 150 RUB',html)
+                albums.attach(c,pair[0]['lot'],self.files[:1])
+                self.assertFalse(s.meta(c,'verified-dispatch:'+digest(url)))
+                self.assertFalse(dispatch_routes.reconcile(c,self.folder,urls={url}))
+
+    def test_only_canonical_shop_post_can_supply_dispatch_prices(self):
+        with s.db(self.database) as c:
+            a,b=self.route_pair(c,vk=True)
+            shops=s.rows(c,'shops')
+            self.assertTrue(dispatch_routes._source(c,[a,b],shops))
+            for changes in (dict(url='https://vk.ru/wall-123_100'),dict(url=a['url']+'?reply=3'),
+                            dict(source_url='https://vk.ru/another'),dict(source_url=''),
+                            dict(vendor='Another shop'),dict(shop_id=99)):
+                with self.subTest(changes=changes):
+                    self.assertFalse(dispatch_routes._source(c,[dict(a,**changes),dict(b,**changes)],shops))
+            s.remember(c,'vk:browser-owner:'+a['source_url'],'-123')
+            self.assertFalse(dispatch_routes._source(c,[a,b],shops))
+            self.assertFalse(dispatch_routes.trusted_post(self.source+'.example/1'))
+            self.assertFalse(dispatch_routes.trusted_post('https://vk.com/wall-213494634_100'))
+
+    def test_missing_franchise_requires_specific_title_and_exact_dimensions(self):
+        with s.db(self.database) as c:
+            shops=s.rows(c,'shops')
+            for changes in (dict(height_cm=None),dict(scale=''),dict(name='Фигурка',model_family=''),
+                            dict(name='Hero in Moonlight 1/4',model_family=''),dict(model_family='Other Product')):
+                with self.subTest(changes=changes):
+                    self.assertFalse(dispatch_routes._commercial_pair(c,*self.route_pair(c,**changes),shops))
+            a,b=self.route_pair(c)
+            for changes in (dict(height_cm=25.1),dict(scale='1/4'),dict(character='Another'),
+                            dict(maker='Other Studio'),dict(evidence='Из Тайваня, сменная голова'),
+                            dict(variant='Поставка из Тайваня, без подставки'),dict(source_fingerprint='new'),
+                            dict(evidence='Из Тайваня с цензурой'),dict(price=None),
+                            dict(variant='Поставка из Тайваня, с элементами 18+')):
+                with self.subTest(changes=changes):
+                    self.assertFalse(dispatch_routes._commercial_pair(c,a,dict(b,**changes),shops))
+
+    def test_old_vk_album_requires_complete_file_binding(self):
+        urls=['https://a.vkuserphoto.ru/'+name for name in ('one.jpg','two.jpg')]
+        with s.db(self.database) as c, patch('albums.usable',return_value=True):
+            pair=self.save(c,self.route_pair(c,vk=True,gallery_urls=urls))
+            for d in pair:
+                c.execute('DELETE FROM metadata WHERE key=?',('dispatch-album:'+d['lot'],))
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            for d in pair:
+                d['gallery_cache']={urls[0]:self.files[0]}
+                c.execute('UPDATE listings SET value=? WHERE lot=?',(s.dump(d),d['lot']))
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            for d in pair:
+                d['gallery_cache'][urls[1]]=self.files[1]
+                c.execute('UPDATE listings SET value=? WHERE lot=?',(s.dump(d),d['lot']))
+            pair[0]['gallery_cache']=dict(zip(urls,reversed(self.files)))
+            c.execute('UPDATE listings SET value=? WHERE lot=?',(s.dump(pair[0]),pair[0]['lot']))
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            pair[0]['gallery_cache']=pair[1]['gallery_cache']
+            c.execute('UPDATE listings SET value=? WHERE lot=?',(s.dump(pair[0]),pair[0]['lot']))
+            self.assertEqual(dispatch_routes.reconcile(c,self.folder),[pair[0]['url']])
+
+    def test_reserved_and_superseded_owner_answer_block_automatic_link(self):
+        duplicate_review_live.Review(self.database,{'cases':[]})
+        with s.db(self.database) as c, patch('albums.usable',return_value=True):
+            pair=self.save(c,self.route_pair(c,vk=True))
+            keys=sorted(d['key'] for d in pair)
+            with patch('nightly_review.reserved',return_value=({'D-test'},set(),{tuple(keys)})):
+                self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',
+                      ('D-old',json.dumps(keys),'uncertain','Проверить','review','',now()))
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            self.assertEqual(c.execute('SELECT count(distinct variant) FROM family_members').fetchone()[0],2)
+
     def test_two_quotes_survive_reimport_and_single_price_edit(self):
         with s.db(self.database) as c:
             first=self.save(c,[self.a,self.b])
@@ -129,6 +225,20 @@ class RouteTests(TestCase):
             c.execute('INSERT INTO duplicate_feedback VALUES(?,?,?,?,?)',(*keys,'variants','Решение владельца',now()))
             self.assertFalse(dispatch_routes.reconcile(c,self.folder))
             self.assertEqual(c.execute('select count(distinct variant) from family_members').fetchone()[0],2)
+
+    def test_answer_about_another_pair_does_not_lock_dispatch(self):
+        with s.db(self.database) as c:
+            pair=self.save(c,self.route_pair(c))
+        manifest={'cases':[dict(id='D-route',kind='review',keys=[x['key'] for x in pair])]}
+        duplicate_review_live.Review(self.database,manifest)
+        with s.db(self.database) as c, patch('albums.usable',return_value=True):
+            self.assertEqual(dispatch_routes.reconcile(c,self.folder,manifest=manifest),[self.url])
+            c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',
+                      ('D-other',json.dumps([pair[0]['key'],'C']),'distinct','','applied','',now()))
+            albums.attach(c,pair[0]['lot'],self.files[:1])
+            self.assertEqual(c.execute('select count(distinct variant) from family_members').fetchone()[0],2)
+            self.assertEqual([tuple(r) for r in c.execute('select case_id,decision from duplicate_review_answers')],
+                             [('D-other','distinct')])
 
     def test_new_gallery_reopens_pair_without_prior_review_service(self):
         import identity_merge

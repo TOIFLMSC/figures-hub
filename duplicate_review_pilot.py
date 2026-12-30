@@ -400,6 +400,22 @@ def dispatch_pair(left,right):
     return bool(name and name==_dispatch_label(b.get('name')) and _dispatch_label(a.get('variant'))==_dispatch_label(b.get('variant')))
 
 
+def named_dispatch_release(item):
+    """Without a franchise, require a specific release and both exact measurements."""
+    scale=canonical_scale(item.get('scale') or '')
+    if not re.fullmatch(r'1/[1-9][0-9]*',scale) or not item.get('height_cm'):return False
+    if not all(norm(item.get(k) or '') for k in ('maker','character')):return False
+    scale_markers=re.findall(r'(?<!\d)1\s*[/∶:⁄：]\s*\d+',item.get('name') or '')
+    if any(canonical_scale(value)!=scale for value in scale_markers):return False
+    def title(value):
+        return _dispatch_label(re.sub(r'(?<!\d)1\s*[/∶:⁄：]\s*\d+','',value or ''))
+    name=title(item.get('name'))
+    model=title(item.get('model_family'))
+    if model and model!=name:return False
+    generic={'figure','statue','figurine','фигурка','статуя','фигура','модель','версия'}
+    return bool(set(name.split())-generic) and (bool(model) or name!=norm(item['character']))
+
+
 def propose(a,b,groups):
     evidence=im.pair_evidence(a,b)
     if not evidence:return dict(decision='uncertain',rule='insufficient',reason='Нет независимых общих признаков.')

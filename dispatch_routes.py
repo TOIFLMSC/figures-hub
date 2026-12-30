@@ -1,46 +1,98 @@
 """A shipping choice is commercial data, not a new sculpt or a new category."""
 from collections import defaultdict
 import json
+import re
 import review_media
 
 import albums
+import collection_sources
 import duplicate_review_pilot as pilot
 import families
 import family_category
 import identity_merge
 import nsfw_policy
-import sale_policy
 import storage as s
-from domain import digest, dispatch_origin, now
+from domain import digest, dispatch_label, dispatch_origin, norm, now
 
 DECISION='Одна комплектация. Разные цены отправки из Китая и Тайваня.'
+VK_SOURCE='https://vk.ru/sugoitoys'
+VK_OWNER='-213494634'
+VK_POST=re.compile(rf'https://vk\.ru/wall{VK_OWNER}_[1-9][0-9]*')
+TG_POST=re.compile(r'https://t\.me/sugoitoys(?:uncensored)?/[1-9][0-9]*')
+
+
+def trusted_post(url):
+    """Canonical post addresses only. The current shop binding is checked separately."""
+    return bool(VK_POST.fullmatch(url) or TG_POST.fullmatch(url))
 
 
 def _source(c,items,shops):
     first=items[0]
-    source=first.get('source_url') or first['url'].rsplit('/',1)[0]
-    if source not in ('https://t.me/sugoitoysuncensored','https://t.me/sugoitoys'):return False
-    if any(d.get('source_url') not in ('',None,source) or not d['url'].startswith(source+'/')
-           or not d['url'].removeprefix(source+'/').isdigit() for d in items):return False
-    return any(shop['id']==first.get('shop_id') and shop['name'].casefold()=='sugoi toys'
-               and any(src['url'].rstrip('/')==source and src['role'] not in ('Правила','Отзывы')
-                       for src in shop['sources']) for shop in shops)
+    url=first['url']
+    if not trusted_post(url):return False
+    vk=bool(VK_POST.fullmatch(url))
+    source=VK_SOURCE if vk else url.rsplit('/',1)[0]
+    if vk and any(d.get('source_url')!=source for d in items):return False
+    if any(d['url']!=url or d.get('source_url') not in ('',None,source)
+           or norm(d.get('vendor') or '').replace(' ','') not in ('sugoitoys','sugoitoysuncensored')
+           for d in items):return False
+    rule=collection_sources.policy(c)
+    if rule is not None and not all(collection_sources.allows(rule,d) for d in items):return False
+    if vk:
+        import vk_dataset
+        owners=(s.meta(c,'vk:browser-owner:'+source),vk_dataset.confirmed_owner(c,source))
+        if any(value is not None and str(value)!=VK_OWNER for value in owners):return False
+    matches=[shop for shop in shops if any(src['url'].rstrip('/')==source and src['role'] not in ('Правила','Отзывы')
+                                          for src in shop['sources'])]
+    return len(matches)==1 and matches[0]['id']==first.get('shop_id') and matches[0]['name'].casefold()=='sugoi toys'
+
+
+def _commercial_pair(c,a,b,shops):
+    if not pilot.dispatch_pair([a],[b]) or not _source(c,[a,b],shops):return False
+    if not a.get('franchise') and not all(pilot.named_dispatch_release(d) for d in (a,b)):return False
+    if any((d.get('deposit') or 0)>d['price'] or d.get('source_replaced') or d.get('defects')
+           or nsfw_policy.explicit_age_conflict(d) for d in (a,b)):return False
+    if any(a.get(field)!=b.get(field) for field in ('status','nsfw_status','nsfw','date','expected_by','deadline','released_on')):return False
+    if a.get('nsfw_status') in ('review','excluded'):return False
+    for d in (a,b):
+        text=' '.join([d.get(k) or '' for k in ('name','variant','evidence')]+(d.get('tags') or []))
+        if re.search(r'(?i)\b(?:с элементами 18\+|без цензуры|цензурирован\w*|цензурн\w*|нецензурн\w*)',text):return False
+        if re.search(r'(?i)цензур',text) and dispatch_label(d)!='Китай · возможна цензура':return False
+    return True
+
+
+def _protected_answers(c,keys):
+    """A replaced HTML case can still have an owner answer awaiting application."""
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE name='duplicate_review_answers'").fetchone():return False
+    return bool(c.execute("""SELECT 1 FROM duplicate_review_answers a, json_each(a.keys_json) k
+                             WHERE k.value IN (?,?) AND (a.decision!='same' OR a.status!='applied')
+                             LIMIT 1""",keys).fetchone())
+
+
+def _same_album(c,entries):
+    first,second=entries
+    files=set(first['files'])
+    if len(files)<2 or files!=set(second['files']):return False
+    urls=first['item'].get('gallery_urls') or []
+    cache=first['item'].get('gallery_cache') or {}
+    if urls and (len(set(urls))!=len(files) or len(urls)!=len(files)):return False
+    for r in entries:
+        d=r['item']
+        if d.get('source_photo_count')!=len(files) or len(r['files'])!=len(files):return False
+        if (d.get('gallery_urls') or [])!=urls or d.get('gallery_source') not in ('',None,d['url']):return False
+        mapping=d.get('gallery_cache') or {}
+        if not set(mapping)<=set(urls) or not set(mapping.values())<=files:return False
+        if any(cache.get(u,name)!=name for u,name in mapping.items()):return False
+        if not _album_current(c,r):return False
+    return True
 
 
 def _eligible(c,folder,entries,shops,blocked,inventory):
     a,b=(r['item'] for r in entries)
-    if not pilot.dispatch_pair([a],[b]) or not _source(c,[a,b],shops):return False
+    if not _commercial_pair(c,a,b,shops):return False
     if a['lot']==b['lot'] or not (a.get('scale') or a.get('height_cm') or a.get('model_family')):return False
-    if not a.get('franchise') or a.get('status')!=b.get('status') or a.get('nsfw_status')!=b.get('nsfw_status'):return False
-    if a.get('nsfw')!=b.get('nsfw') or a.get('nsfw_status')=='review':return False
-    if any(d.get('source_replaced') or nsfw_policy.explicit_age_conflict(d) or d.get('defects') for d in (a,b)):return False
-    if any(d.get('date')!=a.get('date') or d.get('expected_by')!=a.get('expected_by') for d in (a,b)):return False
-    if any(d.get('source_photo_count')!=len(r['files']) or len(set(r['files']))!=len(r['files'])
-           for d,r in zip((a,b),entries)):return False
-    files=set(entries[0]['files'])
-    if len(files)<2 or files!=set(entries[1]['files']):return False
-    if not all(albums.usable(folder,name) for name in files):return False
-    if not all(_album_current(c,r) for r in entries):return False
+    if not _same_album(c,entries):return False
+    if not all(albums.usable(folder,name) for name in entries[0]['files']):return False
     if any(r['manual'] or r['edition'] in blocked for r in entries):return False
     if s.meta(c,'shared-gallery-owner:'+digest(a['url'])):return False
     for d in (a,b):
@@ -61,12 +113,15 @@ def _album_current(c,entry):
     proof=s.meta(c,'dispatch-album:'+item['lot'],{})
     if proof:
         return proof==dict(revision=nsfw_policy.model_signature(c,item),files=sorted(files))
+    if VK_POST.fullmatch(item['url']):
+        cache=item.get('gallery_cache') or {}
+        if cache and set(cache)==set(item.get('gallery_urls') or []) and set(cache.values())==set(files):return True
     return set(files)==set(review_media.cached_files(c,item))
 
 
 def revalidate(c,previous,candidate,*,files=None):
     """Reopen only an automatic link whose commercial proof has changed."""
-    if not previous or not previous.get('url','').startswith('https://t.me/sugoitoys'):return
+    if not previous or not trusted_post(previous.get('url','')):return
     url=previous['url']
     meta_key='verified-dispatch:'+digest(url)
     record=s.meta(c,meta_key,{})
@@ -79,13 +134,16 @@ def revalidate(c,previous,candidate,*,files=None):
     if not row:return
     other=json.loads(row[0])
     if (candidate['key']==previous['key'] and dispatch_origin(candidate)==dispatch_origin(previous)
-            and pilot.dispatch_pair([candidate],[other]) and candidate.get('source_photo_count')==previous.get('source_photo_count')
-            and not candidate.get('source_superseded') and (files is None or files==record.get('files'))):return
+            and _commercial_pair(c,candidate,other,s.rows(c,'shops'))
+            and all(candidate.get(field)==previous.get(field) for field in
+                    ('source_photo_count','source_fingerprint','gallery_urls','gallery_source','gallery_cache','photo_scope'))
+            and (files is None or files==record.get('files'))):return
     if any(families.membership(c,key)['manual'] for key in keys):return
     if s.meta(c,'family-category-owner:'+record['family'],{}).get('catalog_snapshot'):return
     if c.execute("SELECT 1 FROM sqlite_master WHERE name='duplicate_review_answers'").fetchone():
         if c.execute("""SELECT 1 FROM duplicate_review_answers a LEFT JOIN duplicate_review_derived d ON d.case_id=a.case_id
-                        WHERE a.keys_json=? AND d.kind IS NULL""",(json.dumps(keys),)).fetchone():return
+                        WHERE d.kind IS NULL AND ? IN (SELECT value FROM json_each(a.keys_json))
+                          AND ? IN (SELECT value FROM json_each(a.keys_json))""",keys).fetchone():return
     for key,variant in record['variants'].items():
         c.execute('UPDATE family_members SET variant=? WHERE edition=?',(variant,key))
     c.execute('DELETE FROM duplicate_feedback WHERE left_key=? AND right_key=? AND note=?',(*keys,DECISION))
@@ -106,11 +164,8 @@ def single_gallery(c,source,offers,related):
     """An identical identity may have two prices and still own the entire album."""
     if len(offers)!=2 or len({entry['variant'] for entry in offers})!=1:return False
     a,b=(entry['item'] for entry in offers)
-    if not pilot.dispatch_pair([a],[b]) or not _source(c,[a,b],s.rows(c,'shops')):return False
-    if any(entry.get('manual') or not entry.get('files') or len(entry['files'])!=entry['item'].get('source_photo_count')
-           for entry in offers):return False
-    if len(set(offers[0]['files']))<2 or set(offers[0]['files'])!=set(offers[1]['files']):return False
-    if not all(_album_current(c,r) for r in offers):return False
+    if source!=a['url'] or not _commercial_pair(c,a,b,s.rows(c,'shops')):return False
+    if any(entry.get('manual') for entry in offers) or not _same_album(c,offers):return False
     if any(d.get('source_fingerprint')!=a['source_fingerprint'] for d in related):return False
     if any(nsfw_policy.explicit_age_conflict(d) for d in (a,b,*related)):return False
     return not s.meta(c,'shared-gallery-owner:'+digest(source))
@@ -121,9 +176,9 @@ def reconcile(c,folder,*,urls=None,manifest=None):
     import nightly_review
     if not c.in_transaction:raise ValueError('Требуется транзакция')
     if urls is not None and not urls:return []
-    _,reserved,pairs=nightly_review.reserved(c)
+    reserved_cases,reserved,pairs=nightly_review.reserved(c)
     blocked={key for pair in pairs for key in pair}
-    if urls is not None and not any(url.startswith('https://t.me/sugoitoys') for url in urls):return []
+    if urls is not None and not any(trusted_post(url) for url in urls):return []
     if manifest is None:
         path=folder/'duplicate-review-current.json'
         manifest=nightly_review.read_json(path) if path.is_file() else {'cases':[]}
@@ -145,7 +200,7 @@ def reconcile(c,folder,*,urls=None,manifest=None):
         if not _eligible(c,folder,entries,shops,blocked,inventory):continue
         keys=sorted(r['edition'] for r in entries)
         roots={r['family'] for r in entries}
-        if any(set(spec['keys'])!=set(keys) for key in keys for spec in cases[key]):continue
+        if any(spec['id'] in reserved_cases or set(spec['keys'])!=set(keys) for key in keys for spec in cases[key]):continue
         if any(s.meta(c,'owner-family-presentation:'+family) for family in roots):continue
         if families.separation_reason(c,roots):continue
         members=[dict(row) for row in c.execute('SELECT * FROM family_members') if row['family'] in roots]
@@ -154,6 +209,7 @@ def reconcile(c,folder,*,urls=None,manifest=None):
         if len(roots)>1 and len(members)!=2:continue
         if any(r['edition'] in keys and source!=url for source,offers in by_source.items() for r in offers):continue
         if any(c.execute('SELECT 1 FROM duplicate_feedback WHERE (left_key=? OR right_key=?) AND decision!=?',(key,key,'same')).fetchone() for key in keys):continue
+        if _protected_answers(c,keys):continue
         if any(c.execute("SELECT 1 FROM duplicate_review_answers WHERE case_id=? AND (decision!='same' OR status!='applied')",(spec['id'],)).fetchone() for spec in cases[keys[0]]):continue
         owners={f:s.meta(c,'family-category-owner:'+f) for f in roots}
         if any(owner and (owner.get('catalog_snapshot') or owner.get('category')!=entries[0]['item'].get('nsfw_status')

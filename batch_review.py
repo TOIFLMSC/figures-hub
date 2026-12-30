@@ -245,9 +245,7 @@ def night_identity_eligible(c,manifest,groups,item,plan,answered=None,archived=N
     skus=[{sku for offer in g.offers if (sku:=pilot.catalog_offer(offer))} for g in (a,b)]
     if any(len(values)>1 for values in skus):return False
     if item['decision']=='same' and all(skus) and skus[0]!=skus[1]:return False
-    scope,features=duplicate_review_learning.pair_features(a,b)
-    if item.get('source_features',{}).get('dispatch_pair') and pilot.dispatch_pair(a.offers,b.offers):
-        features['dispatch_pair']=True
+    scope,features=duplicate_review_learning.review_pair_features(a,b)
     if features!=item.get('source_features') or not features['maker'] or not features['character']:return False
     capture=c.execute('SELECT scope,features FROM duplicate_review_features WHERE case_id=? AND left_key=? AND right_key=? AND reconstructed=0',(item['case_id'],*keys)).fetchone()
     if not capture or (capture[0],json.loads(capture[1]))!=(scope,features):return False

@@ -71,6 +71,16 @@ def pair_features(a, b, evidence=None):
     return scope,features
 
 
+def review_pair_features(a, b):
+    """Use the same evidence for a frozen review and its freshness check."""
+    scope,features=pair_features(a,b)
+    if features['same_url'] and features['photos']>=2:
+        from duplicate_review_pilot import dispatch_pair
+        if dispatch_pair(a.offers,b.offers):
+            features['dispatch_pair']=True
+    return scope,features
+
+
 def eligible_same(features):
     return (features.get('complete_details',False) and features['maker'] and features['character'] and features['strict_name']
             and features['scale']=='same' and features['height']=='same'
@@ -87,10 +97,7 @@ def prepare_capture(c, groups, cases):
         for left,right in combinations(sorted(set(case.get('keys',[]))),2):
             if (case['id'],left,right) in existing or left not in groups or right not in groups:
                 continue
-            scope,features=pair_features(groups[left],groups[right])
-            if features['same_url'] and features['photos']>=2:
-                from duplicate_review_pilot import dispatch_pair
-                if dispatch_pair(groups[left].offers,groups[right].offers):features['dispatch_pair']=True
+            scope,features=review_pair_features(groups[left],groups[right])
             prepared.append((case['id'],left,right,scope,json.dumps(features,sort_keys=True),now(),int(case['id'] in answered)))
     return prepared
 

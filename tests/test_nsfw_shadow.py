@@ -13,6 +13,14 @@ import storage
 
 
 class ShadowTests(TestCase):
+    def test_history_is_not_visual_consensus(self):
+        from duplicate_review_live import shadow_summary
+        rows=[dict(model=f'text-comments-source@{i}',prediction='adult' if i<46 else 'excluded') for i in range(48)]
+        self.assertIn('по тексту совпало 46 из 48, прогнозов по фото нет',shadow_summary(rows,'adult'))
+        rows.append(dict(model='clip-image-comments@1',prediction='excluded'))
+        self.assertIn('по тексту совпало 2 из 48, с учётом фото совпало 1 из 1',shadow_summary(rows,'excluded'))
+        self.assertEqual(shadow_summary([], 'adult'),'')
+
     def test_live_snapshot_with_no_photos_needs_no_text_only_predictions(self):
         import nightly_review
         folder=Path(self.enterContext(TemporaryDirectory()))

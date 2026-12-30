@@ -674,7 +674,7 @@ def identity_revisions(c,cases,groups,folder):
         pairs=list(combinations(keys,2))
         before=[captured.get((spec['id'],*pair)) for pair in pairs]
         if any(value is None for value in before):continue
-        current=[learning.pair_features(groups[left],groups[right]) for left,right in pairs]
+        current=[learning.review_pair_features(groups[left],groups[right]) for left,right in pairs]
         revision=identity_revision(groups,keys)
         changed=bool(spec.get('identity_revision') and spec['identity_revision']!=revision)
         if not spec.get('identity_revision') and spec.get('html'):
