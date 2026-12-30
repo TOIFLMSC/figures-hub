@@ -2,12 +2,14 @@
 
 import gzip
 import inspect
+import logging
 from pathlib import Path
 import re
 import secrets
 import sqlite3
 from threading import Lock
 from time import monotonic
+import zlib
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -83,12 +85,13 @@ UNSAFE_URL = re.compile(r"^\s*(?:javascript|data|vbscript|file):", re.I)
 
 
 MEDIA = {"photos", "shared_photos", "gallery_cache", "portrait", "family_cover"}
+GZIP_THRESHOLD = 256_000
 
 
-def project(value, grants, image=False, previous=None):
-    """Remove private control data and grant only images present in the response."""
+def project(value, paths, image=False):
+    """Remove private control data and collect eligible paths without issuing grants."""
     if isinstance(value, list):
-        return [project(v, grants, image, previous) for v in value]
+        return [project(v, paths, image) for v in value]
     if isinstance(value, dict):
         result = {}
         for k, v in value.items():
@@ -97,17 +100,56 @@ def project(value, grants, image=False, previous=None):
             if k == "error" and v:
                 result[k] = "Ошибка. Подробности на ПК."
             elif isinstance(v, (dict, list, str)):
-                result[k] = project(v, grants, image or k in MEDIA, previous)
+                result[k] = project(v, paths, image or k in MEDIA)
             else:
                 result[k] = v
         return result
     if isinstance(value, str):
-        if image and value.startswith("/api/media/") and value not in grants:
+        if image and value.startswith("/api/media/"):
             if albums.FILE.fullmatch(value.removeprefix("/api/media/")):
-                grants[value] = (previous and previous.get(value)) or secrets.token_hex(16)
+                paths.add(value)
         if ":" in value and UNSAFE_URL.match(value):
             return ""
     return value
+
+
+class PreparedLibrary:
+    """A single generation's sanitized JSON prefix, independent of window grants."""
+    def __init__(self, rows):
+        self.generation = getattr(rows, "generation", None)
+        paths = set()
+        self.prefix = b'{"library":' + JSONResponse(project(rows, paths)).body
+        # Compact clients collect the same distinct paths under MEDIA fields
+        # and sort them lexicographically (the allowed filenames are ASCII).
+        self.paths = tuple(sorted(paths))
+        self.compressor = None
+        if len(self.prefix) > GZIP_THRESHOLD:
+            # Copy the unfinished stream for each response. The caller's suffix
+            # supplies the final checksum and length for one complete gzip member.
+            self.compressor = zlib.compressobj(level=3, wbits=31)
+            self.prefix = self.compressor.compress(self.prefix) + self.compressor.flush(zlib.Z_SYNC_FLUSH)
+
+    def response(self, data, compact):
+        suffix = None if self.compressor else JSONResponse(data).body
+        if compact and self.paths and (self.compressor or len(self.prefix) + len(suffix) > GZIP_THRESHOLD):
+            extra = data["media"].copy()
+            data["mediaIds"] = [extra.pop(path) for path in self.paths]
+            data["media"] = extra
+            suffix = None
+        if suffix is None:
+            suffix = JSONResponse(data).body
+        suffix = b"," + suffix[1:]
+        if self.compressor:
+            stream = self.compressor.copy()
+            body = self.prefix + stream.compress(suffix) + stream.flush()
+            return Response(body, media_type="application/gzip")
+        return state_response(self.prefix + suffix)
+
+
+def state_response(content):
+    if len(content) > GZIP_THRESHOLD:
+        return Response(gzip.compress(content, compresslevel=3), media_type="application/gzip")
+    return Response(content, media_type="application/json")
 
 
 class Hub:
@@ -139,7 +181,12 @@ class Hub:
         self.busy = Lock()
         self.handlers = {}
         local = app.create_app(path.parent, background=False, remote=True, permissions=permissions)
-        self.prime_library = local.state.prime_library
+        self._prime = local.state.prime_library
+        self._warm_lock = Lock()
+        self._worker = None
+        self._next_warmup = 0
+        self._prepare_lock = Lock()
+        self._prepared = None
         routes = {route.path: route.endpoint for route in local.routes if hasattr(route, "endpoint")}
         for name in READS | self.actions.keys():
             route = "/api/" + ("interest/{action}" if name.startswith("interest/") else name)
@@ -147,7 +194,33 @@ class Hub:
             model = inspect.signature(endpoint).parameters.get("data")
             self.handlers[name] = (endpoint, model.annotation if model else None)
 
+    def prime_library(self):
+        # The login path must never wait for the projection or its encoder.
+        with self._warm_lock:
+            now = monotonic()
+            if not self._prime or (self._worker and self._worker.is_alive()) or now < self._next_warmup:
+                return
+            self._next_warmup = now + 15
+            try:
+                self._worker = self._prime(self._prepare_library)
+            except RuntimeError:
+                logging.getLogger(__name__).warning("Could not start library warmup")
+
+    def _prepare_library(self, rows):
+        with self._prepare_lock:
+            generation = getattr(rows, "generation", None)
+            if generation is None:
+                return PreparedLibrary(rows)
+            if not self._prepared or self._prepared.generation is not generation:
+                self._prepared = PreparedLibrary(rows)
+            return self._prepared
+
     def close(self):
+        with self._warm_lock:
+            self._prime = None
+        if self._worker:
+            self._worker.join()
+        self._prepared = None
         self.observer.close()
 
     def prepare(self, action, body):
@@ -161,9 +234,12 @@ class Hub:
                 if body.keys() != {"query"} or not isinstance(body["query"], str):
                     raise ValueError
                 return endpoint, {"query": body["query"][:180]}
-            if action == "state" and type(body.get("revision")) is int:
-                if body.keys() == {"revision"} or (body.keys() == {"revision", "reuseLibrary"}
-                                                   and body["reuseLibrary"] is True):
+            if action == "state":
+                if (body.keys() <= {"revision", "reuseLibrary", "compactMedia"}
+                        and body.get("compactMedia", True) is True
+                        and body.get("reuseLibrary", True) is True
+                        and ("revision" not in body or type(body["revision"]) is int)
+                        and ("reuseLibrary" not in body or "revision" in body)):
                     return endpoint, body.copy()
             if body:
                 raise ValueError
@@ -205,6 +281,7 @@ class Hub:
             endpoint, params = operation
             previous = None
             if action == "state":
+                compact = params.get("compactMedia")
                 previous = params.get("previous_grants")
                 last = params.get("previous_library")
                 accepted = last if params.get("reuseLibrary") else None
@@ -234,9 +311,14 @@ class Hub:
                 if reuse:
                     grants.update((path, previous[path]) for path in accepted[2])
                 else:
-                    library = project(rows, grants, previous=previous)
+                    library = self._prepare_library(rows)
+                    for path in library.paths:
+                        grants[path] = (previous and previous.get(path)) or secrets.token_hex(16)
                 identity = (revision, generation, tuple(grants), monotonic())
-            data = project(result, grants, previous=previous)
+            paths = set()
+            data = project(result, paths)
+            for path in paths - grants.keys():
+                grants[path] = (previous and previous.get(path)) or secrets.token_hex(16)
             if action == "state":
                 config = data["config"]
                 config.pop("botTest", None)
@@ -248,16 +330,11 @@ class Hub:
                 data["revision"] = revision
                 if reuse:
                     data["reuseLibrary"] = True
-                else:
-                    data["library"] = library
                 if reuse and grants == previous:
                     data["reuseMedia"] = True
                 else:
                     data["media"] = grants
-                response = JSONResponse(data)
-                content = response.body
-                if len(content) > 256_000:
-                    response = Response(gzip.compress(content, compresslevel=3), media_type="application/gzip")
+                response = state_response(JSONResponse(data).body) if reuse else library.response(data, compact)
                 response.library_identity = identity
                 return response, grants
             return JSONResponse(data), grants

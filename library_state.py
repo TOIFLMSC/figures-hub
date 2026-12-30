@@ -81,20 +81,24 @@ class Projection:
         self.lock = Lock()
         self.signature = self.value = None
 
-    def prime(self):
+    def prime(self, prepare=None):
         """Prepare the first catalogue in process memory, without creating grants."""
         def warm():
             try:
                 with storage.db(self.path, read_only=True) as c:
                     shops = [{k: v for k, v in row.items() if k not in ("thread_id", "revision", "posts")}
                              for row in storage.rows(c, "shops")]
-                    self.read(c, shops, storage.meta(c, 'exchange:rates', {}),
-                              storage.meta(c, 'parcel:references', []))
+                    library, _, _ = self.read(c, shops, storage.meta(c, 'exchange:rates', {}),
+                                              storage.meta(c, 'parcel:references', []))
+                if prepare is not None:
+                    prepare(library)
             except Exception as error:
                 # The ordinary request will retry and report persistent failures.
                 import logging
                 logging.getLogger(__name__).warning("Library warmup failed (%s)", type(error).__name__)
-        Thread(target=warm, name="library-warmup", daemon=True).start()
+        worker = Thread(target=warm, name="library-warmup", daemon=True)
+        worker.start()
+        return worker
 
     def read(self, c, shops, fx, parcels):
         with self.lock:

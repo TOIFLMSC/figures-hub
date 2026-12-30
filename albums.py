@@ -208,6 +208,11 @@ def _stored_detail(path,revision):
     return data if len(data)==64*64*3 else None
 
 
+def _detail_source(path,revision):
+    # Keep the same availability check as a full read, without opening every file.
+    return (path,revision) if revision[0]==64*64*3 else None
+
+
 def _sidecars(folder,names,suffix,read):
     """Read only referenced files. Cache keys include the current file revision."""
     result={}
@@ -239,14 +244,14 @@ def _sidecars(folder,names,suffix,read):
 
 
 def library_sidecars(folder,names):
-    """Read a library snapshot without decoding original images or writing sidecars."""
+    """Read thumbnails and index detail revisions without decoding originals or writing."""
     folder=Path(folder)
     if not folder.is_absolute():folder=folder.resolve()
     names={name for name in names if FILE.fullmatch(name)}
     try:
         thumbnails=_sidecars(folder/'media'/'.fingerprints',names,'.json',_stored_thumbnail)
-        details=_sidecars(folder/'media'/'.detail-v1',names,'',_stored_detail)
-        return thumbnails,details
+        detail_sources=_sidecars(folder/'media'/'.detail-v1',names,'',_detail_source)
+        return thumbnails,detail_sources
     except OSError:
         return {name:stored_fingerprint(folder,name) for name in names},None
 
@@ -306,7 +311,13 @@ def _same_details(left,right):
     return total<=len(left)*3
 
 
-def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,readonly=False,details=None):
+@lru_cache(maxsize=32768)
+def _same_stored_details(left,right):
+    # Keep small comparison results for the full library, not 12 KiB per image.
+    return _same_details(_stored_detail(*left),_stored_detail(*right))
+
+
+def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,readonly=False,detail_sources=None):
     """Map duplicates to the first file in this gallery, retaining all source records."""
     folder=Path(folder)
     if not folder.is_absolute():folder=folder.resolve()
@@ -314,11 +325,9 @@ def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,r
     result={}
     if detail_files is None:detail_files={}
     def detail(key):
-        if details is not None:return details.get(key)
         if readonly:return _read_detail(folder,key,build=build,write=False)
         return _detail_signature(folder,key,build=build)
     def has_detail(key):
-        if details is not None:return bool(details.get(key))
         if key not in detail_files:
             detail_files[key]=(folder/'media'/'.detail-v1'/key).is_file()
         return detail_files[key]
@@ -333,11 +342,15 @@ def frame_index(folder,names,*,build=False,fingerprints=None,detail_files=None,r
                              else file_fingerprint(folder,name))
         selected=name
         for other,signature in representatives.items():
-            if details is not None and not (details.get(name) and details.get(other)):continue
+            if detail_sources is not None and not (detail_sources.get(name) and detail_sources.get(other)):continue
             if not same_fingerprint(fingerprint,signature):continue
-            if not build and not (has_detail(name) and has_detail(other)):
-                continue
-            if _same_details(detail(name),detail(other)):
+            if detail_sources is not None:
+                try:matched=_same_stored_details(detail_sources[name],detail_sources[other])
+                except OSError:continue
+            else:
+                if not build and not (has_detail(name) and has_detail(other)):continue
+                matched=_same_details(detail(name),detail(other))
+            if matched:
                 selected=other
                 break
         if selected==name:representatives[name]=fingerprint
