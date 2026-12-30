@@ -1,14 +1,19 @@
 """Regression tests for shared feed processing and unlimited usage tracking."""
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import AsyncMock, call, patch
 import os
+from telethon import types
+from telethon.errors import ChannelPrivateError
 import budget
 import discovery
 import feed_queue
 import rebuild_collection
 import storage as s
+import tg_history
 import worker
 from domain import Settings,now
 
@@ -37,6 +42,70 @@ class SharedFeedTests(TestCase):
         with s.db(self.path) as c:
             return feed_queue.enqueue(c,self.source,self.shop,[self.post])
 
+    def two_channels(self, failure):
+        second='https://t.me/other_shop'
+        self.shop['sources'].append(dict(url=second,role='Все данные'))
+        with s.db(self.path) as c:
+            s.save(c,'shops',self.shop)
+            s.remember(c,'cursor:'+self.source,100)
+            s.remember(c,'cursor:'+second,99)
+        original=self.enqueue()[0]
+        self.enterContext(patch.object(worker.vk_bridge,'enabled',return_value=False))
+        self.enterContext(patch.object(worker.tg,'_reader',return_value=('fake',)))
+        self.enterContext(patch.object(worker.tg,'_blocked_until',0.0))
+        client=AsyncMock()
+        self.enterContext(patch('telethon.TelegramClient',return_value=client))
+        public=types.Channel(2,'Other',None,None,username='other_shop',broadcast=True)
+        client.get_entity.side_effect=[failure,public,public]
+
+        async def messages(peer, **options):
+            if options.get('min_id',0)<100:
+                yield SimpleNamespace(id=100,raw_text=self.post['text'],date=datetime.fromisoformat(self.post['date']),
+                                      grouped_id=None,photo=None)
+        client.iter_messages=messages
+        return second,original,client.get_entity
+
+    def assert_queued_once(self, original, second):
+        with s.db(self.path) as c:
+            jobs=s.rows(c,'jobs')
+            self.assertEqual(len(jobs),2)
+            self.assertEqual(s.get(c,'jobs',original['id']),original)
+            self.assertEqual([p['url'] for j in jobs if j['state']=='В очереди' for p in j['posts'] if p['source']==second],
+                             [second+'/100'])
+
+    def test_live_skips_forbidden_channel_without_losing_queued_posts(self):
+        second,original,resolve=self.two_channels(types.ChannelForbidden(1,1,'Unavailable',broadcast=True))
+        for _ in range(2):
+            worker.receive(self.path,drain=False)
+            with s.db(self.path) as c:
+                self.assertEqual(s.meta(c,'cursor:'+self.source),100)
+                self.assertEqual(s.meta(c,'cursor:'+second),100)
+                self.assertGreater(s.meta(c,'retry:'+self.source),0)
+                self.assertTrue(s.meta(c,worker.watchpilot.KEY)['channels'][self.source]['error'])
+            self.assert_queued_once(original,second)
+        self.assertEqual(resolve.await_args_list,[call('@test_shop'),call('@other_shop'),call('@other_shop')])
+
+    def test_history_skips_private_channel_and_keeps_its_checkpoint(self):
+        second,original,resolve=self.two_channels(ChannelPrivateError(None))
+        with s.db(self.path) as c:
+            plan=tg_history.start_all(c,'test')
+            plan['sources'][self.source].update(state='scanning',cursor=90)
+            s.remember(c,tg_history.KEY,plan)
+        self.assertFalse(tg_history.tick(self.path))
+        self.assertTrue(tg_history.tick(self.path))
+        self.assertFalse(tg_history.tick(self.path))
+        self.assertEqual(resolve.await_args_list,[call('@test_shop'),call('@other_shop')])
+        with s.db(self.path) as c:
+            plan=s.meta(c,tg_history.KEY)
+            self.assertTrue(plan['active'])
+            failed=plan['sources'][self.source]
+            self.assertEqual((failed['state'],failed['cursor'],failed['pages']),('scanning',90,0))
+            self.assertTrue(failed['error'])
+            self.assertGreater(failed['retry'],0)
+            self.assertEqual(plan['sources'][second]['state'],'boundary')
+            self.assertEqual(s.meta(c,'cursor:'+second),99)
+        self.assert_queued_once(original,second)
+
     def test_repost_selects_later_feed_and_moves_post_ahead_of_siblings(self):
         posts=[dict(self.post,id=i,url=f'{self.source}/{i}',text=f'Mira {i}') for i in range(100,118)]
         with s.db(self.path) as c:
@@ -56,7 +125,7 @@ class SharedFeedTests(TestCase):
             s.remember(c,'rebuild:collection',dict(phase='collecting',generation='generation',revisions={str(q['id']):q['revision'] for q in s.rows(c,'interests')}))
 
     def test_scoped_collection_filters_all_ingress_and_retains_old_library(self):
-        import app, comparisons, tg_history, vk_dataset, watchpilot, collection_sources
+        import app, comparisons, vk_dataset, watchpilot, collection_sources
         vk='https://vk.ru/allowed'
         removed='https://vk.ru/removed'
         website='https://shop.example'

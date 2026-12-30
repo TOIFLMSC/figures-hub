@@ -42,8 +42,7 @@ def session(operation):
         try:
             async with asyncio.timeout(90):
                 await client.connect()
-                if not await client.is_user_authorized():
-                    raise tg.TelegramError('Сессия Telegram не авторизована.')
+                await tg._require_authorized(client)
                 return await operation(client)
         except FloodWaitError as exc:
             raise tg.TelegramError('Telegram запросил паузу.',retry_after=max(1,exc.seconds)) from None
@@ -134,16 +133,27 @@ def provision_group(marker,known_chat=None):
     bot=_call('getMe')
     async def run(client):
         from telethon import functions,types,utils
+        from telethon.errors import ChannelInvalidError,ChannelPrivateError,ChannelPublicGroupNaError
         about='Figures Hub · личная коллекция · '+marker
         group=await peer(client,known_chat) if known_chat else None
         if not group:
+            unverified=False
             async for dialog in client.iter_dialogs(limit=500):
                 candidate=dialog.entity
+                if isinstance(candidate,types.ChannelForbidden) and not candidate.broadcast and candidate.title=='Figures Hub':
+                    unverified=True
+                    continue
                 if isinstance(candidate,types.Channel) and candidate.creator and candidate.megagroup and candidate.forum and candidate.title=='Figures Hub':
-                    full=await client(functions.channels.GetFullChannelRequest(candidate))
+                    try:
+                        full=await client(functions.channels.GetFullChannelRequest(candidate))
+                    except (ChannelInvalidError,ChannelPrivateError,ChannelPublicGroupNaError):
+                        unverified=True
+                        continue
                     if full.full_chat.about==about:
                         group=candidate
                         break
+            if not group and unverified:
+                raise tg.TelegramError('Не удалось проверить существующую группу Figures Hub.')
         if not group:
             updates=await client(functions.channels.CreateChannelRequest(title='Figures Hub',about=about,megagroup=True,forum=True))
             group=next((c for c in updates.chats if isinstance(c,types.Channel) and c.megagroup and c.forum),None)
@@ -391,31 +401,33 @@ def inbox_page(chat,cursor,authorization=None):
     async def run(client):
         target=await _inbox_peer(client,chat,authorization)
         from telethon import types
+        from telethon.errors import ChannelInvalidError,ChannelPrivateError,ChannelPublicGroupNaError
         messages=[m async for m in client.iter_messages(target,min_id=cursor,reverse=True,limit=100)]
         # If a page ends inside an album, the caption may be on the next page.
         # Keep the entire trailing group behind the checkpoint.
-        if len(messages)==100 and messages[-1].grouped_id:
+        if len(messages)==100 and getattr(messages[-1],'grouped_id',None):
             group=messages[-1].grouped_id
             boundary=next((i for i in range(len(messages)-1,-1,-1)
-                           if messages[i].grouped_id!=group),None)
+                           if getattr(messages[i],'grouped_id',None)!=group),None)
             if boundary is not None:
                 messages=messages[:boundary+1]
         rows=[]
         for msg in messages:
-            head=msg.fwd_from
-            origin=None
-            if head and isinstance(head.from_id,types.PeerChannel) and head.channel_post:
-                candidate=getattr(msg.forward,'chat',None)
-                if candidate and candidate.id==head.from_id.channel_id:
-                    origin=candidate
-                else:
-                    try:
-                        origin=await client.get_entity(head.from_id)
-                    except (ValueError,TypeError):
-                        pass
-            url=('https://t.me/'+origin.username+'/'+str(head.channel_post)) if origin and getattr(origin,'username',None) else ''
+            head=getattr(msg,'fwd_from',None)
             if not head:
                 continue
-            rows.append(dict(id=msg.id,group=str(msg.grouped_id or msg.id),url=url,has_caption=bool(msg.raw_text)))
+            origin=None
+            if isinstance(getattr(head,'from_id',None),types.PeerChannel) and getattr(head,'channel_post',None):
+                candidate=getattr(getattr(msg,'forward',None),'chat',None)
+                if getattr(candidate,'id',None)!=head.from_id.channel_id:
+                    try:
+                        candidate=await client.get_entity(head.from_id)
+                    except (ChannelInvalidError,ChannelPrivateError,ChannelPublicGroupNaError,ValueError,TypeError):
+                        candidate=None
+                if getattr(candidate,'id',None)==head.from_id.channel_id:
+                    origin=candidate
+            url=('https://t.me/'+origin.username+'/'+str(head.channel_post)) if origin and getattr(origin,'username',None) else ''
+            rows.append(dict(id=msg.id,group=str(getattr(msg,'grouped_id',None) or msg.id),url=url,
+                             has_caption=bool(getattr(msg,'raw_text',None))))
         return rows,max((m.id for m in messages),default=cursor)
     return session(run)

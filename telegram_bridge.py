@@ -75,9 +75,20 @@ def _source(value: str) -> tuple[str, int | None]:
     return match[1].lower(), int(match[2]) if match[2] else None
 
 
+async def _require_authorized(client):
+    from telethon import functions
+    from telethon.errors import UnauthorizedError
+
+    # is_user_authorized() turns every RPC error, including FloodWait, into False.
+    try:
+        await client(functions.updates.GetStateRequest())
+    except UnauthorizedError:
+        raise TelegramError("Сессия Telegram не авторизована.") from None
+
+
 async def _connected(config, name, operation):
     from telethon import TelegramClient, types
-    from telethon.errors import FloodWaitError
+    from telethon.errors import ChannelPrivateError, FloodWaitError, UnauthorizedError
 
     client = TelegramClient(
         *config, receive_updates=False, flood_sleep_threshold=0,
@@ -89,19 +100,25 @@ async def _connected(config, name, operation):
             if not client.session.auth_key:
                 raise TelegramError("Файл не содержит авторизованной сессии Telegram.")
             await client.connect()
-            if not await client.is_user_authorized():
-                raise TelegramError("Сессия Telegram не авторизована.")
+            await _require_authorized(client)
             channel = await client.get_entity("@" + name)
+            if isinstance(channel, types.ChannelForbidden):
+                raise TelegramError("Канал Telegram недоступен.")
             if not isinstance(channel, types.Channel):
                 raise TelegramError("Адрес не принадлежит каналу или публичной группе.")
-            names = {str(channel.username or "").lower()}
-            names.update(a.username.lower() for a in channel.usernames or () if a.active)
+            names = {str(getattr(channel, "username", None) or "").lower()}
+            names.update(a.username.lower() for a in getattr(channel, "usernames", None) or ()
+                         if getattr(a, "active", False) and getattr(a, "username", None))
             if name not in names:
                 raise TelegramError("Публичный адрес Telegram изменился.")
             return await operation(client, channel)
     except FloodWaitError as exc:
         seconds = max(1, exc.seconds)
         raise TelegramError(f"Telegram просит паузу {seconds} с.", retry_after=seconds) from None
+    except UnauthorizedError:
+        raise TelegramError("Сессия Telegram не авторизована.") from None
+    except ChannelPrivateError:
+        raise TelegramError("Канал Telegram недоступен.") from None
     finally:
         async with asyncio.timeout(10):
             await client.disconnect()
@@ -608,20 +625,19 @@ def notification_history(limit=500):
     _,destination=bot
 
     async def fetch():
-        from telethon import TelegramClient,utils
-        from telethon.errors import FloodWaitError
+        from telethon import TelegramClient,types,utils
+        from telethon.errors import FloodWaitError,RPCError,UnauthorizedError
         client=TelegramClient(*config,receive_updates=False,flood_sleep_threshold=0,
                               request_retries=0,connection_retries=0,auto_reconnect=False,timeout=10)
         client.session.save_entities=False
         try:
             async with asyncio.timeout(90):
                 await client.connect()
-                if not await client.is_user_authorized():
-                    raise TelegramError("Сессия Telegram не авторизована.")
+                await _require_authorized(client)
                 target=None
                 if destination.startswith('@'):
                     target=await client.get_entity(destination)
-                    if ('@'+str(getattr(target,'username',''))).lower()!=destination.lower():
+                    if ('@'+str(getattr(target,'username',None) or '')).lower()!=destination.lower():
                         raise TelegramError("Получатель изменился.")
                 else:
                     try:
@@ -633,6 +649,8 @@ def notification_history(limit=500):
                                 break
                     if target is None or utils.get_peer_id(target)!=int(destination):
                         raise TelegramError("Канал уведомлений недоступен через сессию.")
+                if isinstance(target,(types.ChannelForbidden,types.ChatForbidden)):
+                    raise TelegramError("Канал уведомлений недоступен через сессию.")
                 rows=[]
                 async for msg in client.iter_messages(target,limit=min(max(limit,1),1000)):
                     text=msg.raw_text or ''
@@ -643,6 +661,10 @@ def notification_history(limit=500):
                 return rows
         except FloodWaitError as exc:
             raise TelegramError("Telegram запросил паузу.",retry_after=max(1,exc.seconds)) from None
+        except UnauthorizedError:
+            raise TelegramError("Сессия Telegram не авторизована.") from None
+        except RPCError as exc:
+            raise TelegramError("Telegram отклонил сверку уведомлений: "+type(exc).__name__) from None
         finally:
             await client.disconnect()
 

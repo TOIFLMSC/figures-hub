@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from telethon import types
-from telethon.errors import FloodWaitError
+from telethon.errors import AuthKeyUnregisteredError, FloodWaitError
 
 import telegram_bridge as tg
 
@@ -32,11 +32,10 @@ class ReadTests(unittest.TestCase):
         }, clear=True))
         self.enterContext(patch.object(tg, "_blocked_until", 0.0))
         self.enterContext(patch("asyncio.sleep", new_callable=AsyncMock))
-        self.factory = self.enterContext(patch("telethon.TelegramClient"))
+        self.factory = self.enterContext(patch("telethon.TelegramClient", return_value=AsyncMock()))
         client = self.client = self.factory.return_value
         self.peer = types.Channel(id=7, title="Test", username="Gallery", photo=None, date=None)
         client.connect = AsyncMock()
-        client.is_user_authorized = AsyncMock(return_value=True)
         client.get_entity = AsyncMock(return_value=self.peer)
         client.get_messages = AsyncMock(return_value=msg(5))
         client.download_media = AsyncMock(return_value=b"JPEG")
@@ -79,7 +78,7 @@ class ReadTests(unittest.TestCase):
         self.client.disconnect.assert_awaited_once()
 
     def test_never_login_or_create_account(self):
-        self.client.is_user_authorized.return_value = False
+        self.client.side_effect = AuthKeyUnregisteredError(None)
         with self.assertRaises(tg.TelegramError):
             tg.sample("@Gallery")
         self.client.start.assert_not_called()
@@ -243,10 +242,11 @@ class ReadTests(unittest.TestCase):
 
     def test_acknowledge_only_the_committed_ids_in_one_channel(self):
         self.client.send_read_acknowledge = AsyncMock(return_value=True)
-        self.client.return_value = AsyncMock(return_value=SimpleNamespace(dialogs=[
+        self.client.side_effect = [None, SimpleNamespace(dialogs=[
             SimpleNamespace(peer=types.PeerChannel(7), read_inbox_max_id=17, unread_count=2)
-        ]))()
+        ])]
         self.assertEqual(tg.acknowledge("@gallery", 17, 7), dict(through=17, unread=2, peer=7))
+        self.client.side_effect = None
         self.client.send_read_acknowledge.assert_awaited_once_with(self.peer, max_id=17)
         self.client.send_read_acknowledge.reset_mock()
         for url, cursor, channel in [("@gallery",0,7), ("@gallery",True,7),
