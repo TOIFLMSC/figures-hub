@@ -29,7 +29,8 @@ def live_controls(c, audit, specs, known, *, versioned=False, warnings=None):
     reserved = nightly_family_forecasts.reserved_family_rows(audit)[1]
     index = review_questions.build(c, dict(cases=list(specs.values())), family_reserved=reserved, warnings=warnings)
     records = nightly_review.registry(c).get('manual_queue', {})
-    available = sorted(index.cards, key=lambda cid: index.questions[cid]['priority'])
+    available = sorted((cid for cid in index.cards if cid in index.open_ids),
+                       key=lambda cid: index.questions[cid]['priority'])
     if not versioned:
         available = [cid for cid in available if index.questions[cid]['route'] != 'ordinary'
                      and not records.get(cid, {}).get('shared')]
@@ -45,16 +46,14 @@ def live_controls(c, audit, specs, known, *, versioned=False, warnings=None):
     banners = {cid: index.cards[cid]['html'].split('<div class="pilot-proposal">',1)[1].split('</div>',1)[0]
                for cid in controls if '<div class="pilot-proposal">' in index.cards[cid]['html']}
     visible = known | set(available)
-    archived = index.archived
-    if versioned:
-        # A shared album can move from an ordinary comparison to a blind control.
-        # Retire its old card even if it was never part of the manual or control queue.
-        archived = archived | {cid for cid, q in index.questions.items()
-                               if q['state'] in ('blocked', 'recovery', 'stale') and cid not in index.photos}
+    # Existing tabs understand archived IDs. The separate list lets newer tabs
+    # distinguish temporary holds from the archive when counting progress.
+    deferred = queue.unavailable_questions(index) & known
+    archived = index.archived | deferred
     return dict(controls=controls, control_banners=banners, manual=manual,
                 priorities={cid:index.questions[cid]['priority'] for cid in visible if cid in specs},
                 manual_revisions=revisions, question_revisions=question_revisions,
-                archived=sorted(archived & visible),
+                archived=sorted(archived & visible), deferred=sorted(deferred),
                 cases=queue.live_offer_rows(c,[index.cards[cid] for cid in available
                                               if cid not in known or cid in refresh]))
 
@@ -62,30 +61,25 @@ def live_controls(c, audit, specs, known, *, versioned=False, warnings=None):
 def current_cases(data, controls, c, audit, pilots):
     manifest = nightly_review.read_json(data / 'duplicate-review-current.json')
     specs = {row['id']: row for row in manifest['cases']}
-    archived = queue.archived_cases(c, manifest['cases'])
-    answered = {row[0] for row in c.execute('''SELECT a.case_id FROM duplicate_review_answers a
-        LEFT JOIN duplicate_review_derived d ON a.case_id=d.case_id
-        WHERE d.kind IS NULL OR d.kind!='transitive' OR a.status='applied' ''')}
     families, family_offset = open_families(audit)
-    reserved = {number for row in families for number in row.get('review_ids', [])}
+    reserved = nightly_family_forecasts.reserved_family_rows(audit)[1]
     index = review_questions.build(c, manifest, family_reserved=reserved)
     cases = {}
     for item in controls:
         cid = item['id']
-        if cid in index.cards and index.questions[cid]['route'] == 'control':
+        if cid in index.open_ids and index.questions[cid]['route'] == 'control':
             cases[cid] = dict(index.cards[cid],nightly_control=True)
     for report in pilots:
         pilot.require_frozen_pilot(c, report['id'], report['proposals'])
         for row in report['proposals']:
             cid = row['case_id']
-            if cid in archived | answered or cid not in specs:
+            if cid not in specs or index.questions[cid]['state'] != 'open':
                 continue
             spec = dict(specs[cid])
             if sorted(spec['keys']) != sorted(row['keys']):
                 raise ValueError('Состав сравнения изменился')
             if index.questions[cid]['route'] == 'control':
-                if cid in index.cards:
-                    cases[cid] = dict(index.cards[cid],nightly_control=True)
+                cases[cid] = dict(index.cards[cid],nightly_control=True)
                 continue
             proposal = row['algorithm']
             label = queue.IDENTITY_OPTIONS[proposal['decision']]
@@ -115,8 +109,10 @@ def render(data, controls, pilots):
     audit_path = data / 'nsfw-retrained-audit.sqlite'
     with nightly_review.reader(data) as c, closing(sqlite3.connect(audit_path.as_uri()+'?mode=ro', uri=True)) as audit:
         cases, offset = current_cases(data, controls, c, audit, pilots)
+    # current_cases verified the signed reports, including proposals held for recovery.
+    signed_ids = [row['case_id'] for report in pilots for row in report['proposals']]
     service = dict(endpoint='http://127.0.0.1:8794', token=(data/'nsfw-retrained-audit.key').read_text('ascii').strip(),
-                   offset=offset, live_controls=True)
+                   offset=offset, live_controls=True, signed_ids=signed_ids)
     queue.assemble(data / 'unified-review.html', dict(cases=cases),
                    (data/'duplicate-review-live.key').read_text('ascii').strip(), 8792, set(),
                    pilot=True, family_service=service)

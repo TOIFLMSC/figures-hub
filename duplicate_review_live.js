@@ -85,8 +85,19 @@ let shownCard = null;
 const caseById = id => cases[order.get(id)];
 pullDrafts();
 const pilotPage=typeof reviewPilot!=='undefined'&&reviewPilot;
+const pilotIds=typeof reviewPilotIds==='undefined' ? order : new Set(reviewPilotIds);
+const signedIds=new Set(familyService?.signed_ids || []);
+for(const card of cases)if(card.dataset.signedPilot==='true')signedIds.add(card.dataset.id);
 const liveControls=Boolean(familyService?.live_controls);
 const versionedQuestions=liveControls||(typeof reviewQuestionsEnabled!=='undefined'&&reviewQuestionsEnabled);
+let questionsLoaded = !versionedQuestions;
+let deferred = new Set();
+function availableCard(card) {
+    const id = card.dataset.id;
+    return card.dataset.step !== 'waiting' && !archived.has(id)
+        && (isFamily(id) || questionsLoaded)
+        && (!familyService || availableServices.has(isFamily(id)));
+}
 const priorityLabels=['Репост','Избранное','Мои интересы'];
 const priorityOf=card=>Number(card.dataset.priority ?? 3);
 const priorityOption=filter.querySelector('option[value="priority"]');
@@ -142,7 +153,7 @@ function lockDecisionButtons() {
 
 function render() {
     let saved = 0, applied = 0, awaiting = 0, sending = 0;
-    let priorityCount = 0;
+    let priorityCount = 0, total = 0;
     const previousActive = caseById(activeId);
     const justSaved = shownCard === previousActive && previousActive?.dataset.decided === 'false' && Boolean(confirmed[activeId]);
     if (justSaved) lockDecisionButtons();
@@ -150,15 +161,17 @@ function render() {
     const query = search.value.trim().toLowerCase();
     for (const card of cases) {
         const id = card.dataset.id;
-        if (archived.has(id)) continue;
         const server = confirmed[id];
+        const available = availableCard(card);
+        if (!available && !server) continue;
+        total++;
         const draft = local[id];
         if (server) {
             saved++;
             if (server.status === 'applied') applied++;
             else awaiting++;
         } else if (draft?.decision) sending++;
-        if (familyService && stateLoaded && !availableServices.has(isFamily(id))) continue;
+        if (!available) continue;
         if (undecided.checked && (server || durableDrafts.has(id) && !card.dataset.step)) continue;
         const priority=priorityOf(card)<2;
         if(priority)priorityCount++;
@@ -172,7 +185,9 @@ function render() {
     visibleCases.sort((a,b)=>Number(b.dataset.nightlyControl==='true')-Number(a.dataset.nightlyControl==='true')
         ||priorityOf(a)-priorityOf(b));
     const previousShown = shownCard;
-    if (stateLoaded && !visibleCases.some(card => card.dataset.id === activeId)) {
+    // A state response can arrive before the queue validates the selected card.
+    const pendingTarget = queueRefreshing && !questionsLoaded && activeId && !isFamily(activeId);
+    if (stateLoaded && !pendingTarget && !visibleCases.some(card => card.dataset.id === activeId)) {
         const next=previousActive && visibleCases.find(card=>priorityOf(card)<priorityOf(previousActive) ||
             priorityOf(card)===priorityOf(previousActive) && order.get(card.dataset.id)>order.get(activeId));
         activeId = (next || visibleCases[0])?.dataset.id || '';
@@ -183,7 +198,7 @@ function render() {
         activeId = (next || remaining[0])?.dataset.id || activeId;
     }
     try { localStorage.setItem(activeKey, activeId); } catch {}
-    const activeCard = stateLoaded ? caseById(activeId) || null : null;
+    const activeCard = visibleCases.find(card => card.dataset.id === activeId) || null;
     if (shownCard && shownCard !== activeCard) shownCard.hidden = true;
     shownCard = activeCard;
     if (shownCard) {
@@ -201,10 +216,10 @@ function render() {
     queueNext.disabled = cursor < 0 || cursor >= visibleCases.length - 1;
     document.querySelector('#visible').textContent = cursor < 0 ? 'Нет групп' : `Группа ${cursor + 1} из ${visibleCases.length}`;
     document.querySelector('#empty-queue').hidden = !stateLoaded || cursor >= 0;
-    const total=cases.length-archived.size;
+    const archiveCount = [...archived].filter(id => !deferred.has(id) && !confirmed[id]).length;
     const disagreements = cases.filter(card => confirmed[card.dataset.id] && conflicts[card.dataset.id]?.decision && conflicts[card.dataset.id].decision !== confirmed[card.dataset.id].decision).length;
     const progressText = familyService ? '' : ` · применено ${applied} · на сверке ${awaiting}`;
-    document.querySelector('#selection').textContent = stateLoaded ? `Сохранено ${saved} из ${total}${progressText}${sending ? ' · отправляется '+sending : ''}${archived.size ? ' · в архиве '+archived.size : ''}${disagreements ? ' · расхождений с черновиками '+disagreements : ''}` : 'Загружаю решения…';
+    document.querySelector('#selection').textContent = stateLoaded ? `Сохранено ${saved} из ${total}${progressText}${sending ? ' · отправляется '+sending : ''}${archiveCount ? ' · в архиве '+archiveCount : ''}${disagreements ? ' · расхождений с черновиками '+disagreements : ''}` : 'Загружаю решения…';
     const progress = document.querySelector('#review-progress');
     progress.max = Math.max(1,total);
     progress.value = saved;
@@ -292,8 +307,7 @@ async function syncService(family, refresh) {
     for (const card of cards) {
         const id=card.dataset.id;
         if (confirmed[id]) acceptServer(id,confirmed[id]);
-        else if (local[id]?.decision && !archived.has(id) &&
-                 !['photos','waiting'].includes(card.dataset.step) &&
+        else if (local[id]?.decision && availableCard(card) && card.dataset.step !== 'photos' &&
                  (family||!versionedQuestions||local[id].question_revision===card.dataset.questionRevision
                   &&card.dataset.questionRevision)) pending[id]=local[id];
     }
@@ -397,12 +411,11 @@ async function refreshQueue(){
             familyService.offset+=incoming.cases.length;
         });
         const outcomes=await Promise.allSettled([main,families]);
-        render();
         if (outcomes.some(outcome=>outcome.status==='rejected')) throw new Error('Не удалось обновить очередь');
         lastQueueRefresh=performance.now();
     }
     catch{if (connection.dataset.online==='true')connection.textContent='● Решения сохраняются. Обновление новых групп будет повторено.';}
-    finally{queueRefreshing=false;}
+    finally{queueRefreshing=false;render();}
 }
 
 function updatePhotoAdvice(card, fresh) {
@@ -418,41 +431,48 @@ function updatePhotoAdvice(card, fresh) {
     }
 }
 
+function protectSignedCard(card, controls) {
+    if (!signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) return;
+    card.dataset.signedPilot='true';
+    for (const hint of card.querySelectorAll('.photo-advice')) {
+        hint.textContent='';
+        hint.hidden=true;
+    }
+}
+
 async function refreshControls(){
     const known=cases.filter(card=>!isFamily(card.dataset.id)).map(card=>card.dataset.id);
     for(const card of cases)if(card.dataset.manualRevision)known.push(card.dataset.id+'@'+card.dataset.manualRevision);
-    // Advice may arrive independently of the question. Keep the local photo form and selections.
-    for(const card of cases)if(card.dataset.questionRevision && card.dataset.step!=='photos')
-        known.push(card.dataset.id+'#'+card.dataset.questionRevision);
+    // Request fresh HTML for photo forms even if the next step is a plain comparison.
+    for(const card of cases){
+        if (isFamily(card.dataset.id)) continue;
+        if (['photos','waiting'].includes(card.dataset.step)) known.push(card.dataset.id+'#refresh');
+        else if (card.dataset.questionRevision) known.push(card.dataset.id+'#'+card.dataset.questionRevision);
+    }
     const mode=liveControls?'nightly':'questions';
     const incoming=await request('/api/queue?controls='+mode+'&versioned=1&known='+encodeURIComponent(known.join(',')));
-    if(pilotPage&&!liveControls)incoming.cases=incoming.cases.filter(entry=>order.has(entry.id));
+    if(pilotPage&&!liveControls)incoming.cases=incoming.cases.filter(entry=>pilotIds.has(entry.id));
     if (!Array.isArray(incoming.controls)) throw new Error('Нет списка действующих контрольных карточек');
     const active=new Set(incoming.controls);
     const manual=new Set(incoming.manual||[]);
     const retired=cases.filter(card=>(card.dataset.nightlyControl==='true'||card.dataset.manualReview==='true')
         && !card.dataset.signedPilot && !active.has(card.dataset.id) && !manual.has(card.dataset.id)
-        && !confirmed[card.dataset.id]).map(card=>card.dataset.id);
+        && !incoming.question_revisions?.[card.dataset.id] && !confirmed[card.dataset.id]).map(card=>card.dataset.id);
     for(const entry of incoming.cases){
         const old=caseById(entry.id);
-        if(!old||confirmed[entry.id]||old.dataset.signedPilot&&!active.has(entry.id)&&!entry.html.includes('data-step='))continue;
+        if(!old||confirmed[entry.id]||old.dataset.signedPilot&&!active.has(entry.id)
+            && !old.dataset.step&&!entry.html.includes('data-step='))continue;
         const sameQuestion=old.dataset.questionRevision===incoming.question_revisions?.[entry.id];
         const sameManual=old.dataset.signedPilot==='true' ||
             (old.dataset.manualRevision||'')===(incoming.manual_revisions?.[entry.id]||'');
-        if(sameQuestion && sameManual && old.dataset.step!=='photos')continue;
+        if(sameQuestion && sameManual && !['photos','waiting'].includes(old.dataset.step))continue;
         const template=document.createElement('template');
         template.innerHTML=entry.html;
         const fresh=template.content.firstElementChild;
         if(!fresh?.classList.contains('case')||fresh.dataset.id!==entry.id)throw new Error('Карточка сверки изменилась');
-        // The signed page owns this flag even when the ordinary manifest has no pilot marker.
-        if (old.dataset.signedPilot==='true' && !active.has(entry.id)) {
-            fresh.dataset.signedPilot='true';
-            for (const hint of fresh.querySelectorAll('.photo-advice')) {
-                hint.textContent='';
-                hint.hidden=true;
-            }
-        }
-        if(sameQuestion && sameManual && old.dataset.step==='photos' && fresh.dataset.step==='photos'){
+        protectSignedCard(fresh, incoming.controls);
+        if(sameQuestion && sameManual && old.dataset.step==='photos' && fresh.dataset.step==='photos'
+            && !archived.has(entry.id)){
             updatePhotoAdvice(old,fresh);
             continue;
         }
@@ -461,6 +481,7 @@ async function refreshControls(){
         searchText.delete(old);
         searchText.set(fresh,fresh.textContent.toLowerCase());
     }
+    questionsLoaded = true;
     appendQueue({...incoming,archived:[...incoming.archived,...retired]});
     for(const id of Object.keys(incoming.question_revisions||{})) {
         const card=caseById(id);
@@ -837,8 +858,9 @@ function appendQueue(queue, family=false) {
         const template = document.createElement('template');
         template.innerHTML = entry.html;
         const card = template.content.firstElementChild;
-        if (!card || card.dataset.id !== entry.id || !card.classList.contains('case')) continue;
+        if (!card || card.dataset.id !== entry.id || !card.classList.contains('case') || card.dataset.step==='waiting') continue;
         if (family) card.dataset.reviewSource='family';
+        else protectSignedCard(card, queue.controls || []);
         dialog.before(card);
         order.set(entry.id,cases.length);
         searchText.set(card,card.textContent.toLowerCase());
@@ -849,6 +871,7 @@ function appendQueue(queue, family=false) {
         if(card && (!familyService || isFamily(id)===family))card.dataset.priority=String(priority);
     }
     if (queue.archived) {
+        deferred=new Set(queue.deferred || []);
         archived=new Set(queue.archived.filter(id=>order.has(id)));
         if (archived.has(activeId) && queue.replacements?.[activeId] && order.has(queue.replacements[activeId])) activeId=queue.replacements[activeId];
         if (archived.has(activeId) && activeId.startsWith('N-')) {
@@ -858,12 +881,12 @@ function appendQueue(queue, family=false) {
         }
         for (const id of archived) if (local[id]?.decision && !confirmed[id]) saveConflict(id,local[id]);
     }
-    if(sampleOption)sampleOption.textContent=`Контрольная выборка (${cases.filter(card=>sampleIds.has(card.dataset.id)&&!archived.has(card.dataset.id)).length})`;
+    if(sampleOption)sampleOption.textContent=`Контрольная выборка (${cases.filter(card=>sampleIds.has(card.dataset.id)&&availableCard(card)).length})`;
     const labels={all:'Все',nsfw:'Сверка категории NSFW',examples:'Твои примеры',variants:'Комплектации',strong:'Вероятный дубль',review:'Нужна сверка'};
     for (const [kind,label] of Object.entries(labels)) {
-        const count=cases.filter(card=>!archived.has(card.dataset.id) && (kind==='all' || card.dataset.kind===kind)).length;
-        if (!count) continue;
+        const count=cases.filter(card=>availableCard(card) && (kind==='all' || card.dataset.kind===kind)).length;
         let option=[...filter.options].find(option=>option.value===kind);
+        if (!count && !option) continue;
         if (!option) { option=document.createElement('option');option.value=kind;filter.append(option); }
         option.textContent=`${label} (${count})`;
     }

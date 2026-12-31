@@ -2,7 +2,7 @@
 
 Initialize once with 'init --data DIR', then explicitly 'enable --data DIR'.
 Keep the ledger and its initialization marker together with the library.
-A pending or unpriced call requires reconciliation before any further requests.
+A completed but unpriced request retains its full cost bound and is never replayed.
 """
 from argparse import ArgumentParser
 from contextlib import closing, contextmanager, nullcontext
@@ -25,7 +25,10 @@ import photo_key
 PROFILE = 'figures.photo_sol'
 MODEL = 'gpt-6.2-sol'
 LIMIT = Decimal('10')
-RESERVE = Decimal('5.28072')
+# Only this exact explicit, breakpoint-free payload is eligible for this bound.
+# Long-context uncached input, full window, plus maximum output. No cache writes.
+RESERVE = (Decimal(4) * 1_050_000 + Decimal(15) * 2048) / 1_000_000
+LEGACY_RESERVE = Decimal('5.28072')
 MSK = timezone(timedelta(hours=3))
 DB = 'photo-sol.sqlite'
 MARKER = DB + '.initialized'
@@ -112,11 +115,11 @@ def _ledger(data, *, write=False):
 
 def _ready(db):
     active, = db.execute('SELECT enabled FROM control').fetchone()
-    return bool(active and not db.execute('SELECT 1 FROM calls WHERE settled IS NULL').fetchone())
+    return bool(active and not db.execute('SELECT 1 FROM calls WHERE result IS NULL').fetchone())
 
 
 def enabled(data: Path) -> bool:
-    """Read-only availability check. Missing, damaged, stopped or unresolved means false."""
+    """Read-only availability check. Missing, damaged, stopped or in flight means false."""
     try:
         with _ledger(data) as db:
             return _ready(db)
@@ -149,10 +152,62 @@ def _request(album):
             raise ValueError('Unexpected JPEG metadata or trailing data')
     if (photo_api.MODELS['Sol'] != MODEL or photo_api.OUTPUT != 2048
             or photo_api.RATES['Sol'] != dict(input='2', output='10', cached_input='0.10')
-            or photo_api.reserve_for('Sol') != RESERVE):
+            or photo_api.reserve_for('Sol') != LEGACY_RESERVE):
         raise ValueError('Unexpected Sol configuration')
     payload = photo_api.payload(checked, 'Sol')
-    return 'FH-SOL-' + sha256(_json(payload).encode()).hexdigest(), checked, payload
+    body = _json(payload)
+    if (payload.get('prompt_cache_options') != {'mode': 'explicit', 'ttl': '30m'}
+            or '"prompt_cache_breakpoint":' in body or payload.get('model') != MODEL
+            or payload.get('max_output_tokens') != 2048 or payload.get('service_tier') != 'default'
+            or set(payload) != {'model', 'store', 'service_tier', 'max_output_tokens', 'reasoning',
+                               'prompt_cache_options', 'input', 'text'}):
+        raise ValueError('Unverified request cost bound')
+    return 'FH-SOL-' + sha256(body.encode()).hexdigest(), checked, payload
+
+
+def _spent(db, month):
+    # Keep unknown costs separate from actual spend. A legacy terminal failure has
+    # no end month, so also hold its original reservation across the next boundary.
+    total = Decimal(0)
+    for start, end, reserve, raw in db.execute('SELECT month,settled,reserved_usd,result FROM calls'):
+        row = json.loads(raw)
+        if end is not None:
+            if month in (start, end):
+                total += Decimal(row['amount'])
+            continue
+        if row.get('status') != 'unknown' or Decimal(reserve) not in (LEGACY_RESERVE, RESERVE):
+            raise ValueError('Unrecognized reservation')
+        last = row.get('end_month')
+        if last is None:
+            y, m = map(int, start.split('-'))
+            last = f'{y + m // 12:04d}-{1 + m % 12:02d}'
+        if min(start, last) <= month <= max(start, last):
+            total += Decimal(reserve)
+    return total
+
+
+def candidates(data, jobs):
+    """Skip terminal failures before costly gallery rechecks. Always prefer cache hits.
+
+    Each watch tick may attempt at most one new request. The write transaction
+    still verifies the actual balance, switch and uniqueness just before sending.
+    """
+    with _ledger(data) as db:
+        if not _ready(db):
+            return []
+        known = {key: json.loads(raw)['status'] for key, raw in db.execute('SELECT id,result FROM calls')}
+        room = _spent(db, _month()) + RESERVE <= LIMIT
+    fresh, cached = [], []
+    for job in jobs:
+        try:
+            key = _request(job[-1][0])[0]
+        except (KeyError, TypeError, ValueError, OSError):
+            continue
+        if known.get(key) == 'ok':
+            cached.append(job)
+        elif room and key not in known and not fresh:
+            fresh.append(job)
+    return cached + fresh
 
 
 def _claim(data, key):
@@ -164,9 +219,7 @@ def _claim(data, key):
         if row:
             return json.loads(row[0])
         month = _month()
-        rows = db.execute('SELECT result FROM calls WHERE month=? OR settled=?', (month, month))
-        used = sum(Decimal(json.loads(raw)['amount']) for raw, in rows)
-        if used + RESERVE > LIMIT:
+        if _spent(db, month) + RESERVE > LIMIT:
             return None
         db.execute('INSERT INTO calls VALUES(?,?,?,NULL,NULL,0)', (key, month, str(RESERVE)))
         return month
@@ -195,18 +248,31 @@ def _call(client, key, album, payload):
     try:
         response = client.post('https://api.openai.com/v1/responses', json=payload,
                                headers={'X-Client-Request-Id': key})
-        if response.status_code == 200:
+        if response.status_code != 200:
+            row['reason'] = f'http_{response.status_code}'
+        else:
             body = response.json()
             photo_api.decode(body, 'Sol', album, row)
+            if row['status'] == 'unknown':
+                row['reason'] = 'unverified_usage' if 'version' in row else 'unexpected_model'
+    except httpx.ReadTimeout:
+        row['reason'] = 'read_timeout'
+    except httpx.TimeoutException:
+        row['reason'] = 'transport_timeout'
+    except httpx.RequestError:
+        row['reason'] = 'transport_error'
     except Exception:
-        pass  # Never keep raw provider responses or exception messages.
+        row['reason'] = 'invalid_response'
     return row
 
 
 def _settle(data, key, result):
     with _ledger(data, write=True) as db:
         # If a call straddles midnight on the first, charge both months conservatively.
-        end = _month() if 'amount' in result else None
+        end = _month()
+        if 'amount' not in result:
+            result = dict(result, end_month=end)
+            end = None
         updated = db.execute('UPDATE calls SET settled=?, result=? WHERE id=? AND result IS NULL',
                              (end, _json(result), key))
         if updated.rowcount != 1:

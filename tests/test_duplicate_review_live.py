@@ -231,7 +231,8 @@ class LiveReviewTests(TestCase):
             cards,_=unified_review.current_cases(folder,[],c,audit,[dict(id='test',proposals=proposals)])
         html={card['id']:card['html'] for card in cards}
         self.assertNotIn('Пилот',html['AB'])
-        self.assertIn('Пилот',html['AC'])
+        # AC is reserved by the signed batch, but is outside its owner sample.
+        self.assertNotIn('AC',html)
         with patch('review_priority.ranks',return_value={self.keys[0]:2,self.keys[1]:2,self.keys[2]:0}):
             result=review.live_controls({'AB','BC'})
             self.assertEqual(result['controls'],['BC','AB'])
@@ -241,6 +242,9 @@ class LiveReviewTests(TestCase):
             self.assertEqual(review.live_controls(set(),versioned=True)['manual'],[])
             with storage.db(self.path) as c:
                 storage.remember(c,'review-batch-result:group',dict(state='rechecked'))
+            with storage.db(self.path,read_only=True) as c, closing(sqlite3.connect(folder/'nsfw-retrained-audit.sqlite')) as audit:
+                cards,_=unified_review.current_cases(folder,[],c,audit,[dict(id='test',proposals=proposals)])
+            self.assertIn('Пилот',next(card['html'] for card in cards if card['id']=='AC'))
             result=review.live_controls({'AB','BC'},versioned=True)
             self.assertEqual(result['manual'],['BC','AC'])
             self.assertEqual([item['id'] for item in result['cases']],['BC','AC'])

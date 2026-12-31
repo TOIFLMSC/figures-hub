@@ -1,0 +1,270 @@
+// Isolated file:// review with the real report generator and intercepted journals.
+const {chromium} = require('playwright');
+const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {pathToFileURL} = require('node:url');
+
+const fixture = `
+from pathlib import Path
+import json, sys, sqlite3
+from contextlib import closing
+from unittest.mock import patch
+from tests.test_photo_clarification import PhotoTests, queue, storage, nightly_review, pilot_signature
+import photo_advice, unified_review
+
+test = PhotoTests()
+test.setUp()
+try:
+    test.control()
+    report = Path(sys.argv[1])
+    families = [dict(id=f'F{i}', kind='nsfw', reason='Семейство', family_review=True) for i in range(4)]
+    for family in families:
+        family['html'] = queue.section(family, [])
+    service = dict(endpoint='http://127.0.0.1:8794', token='family-test', offset=4, live_controls=True)
+    queue.assemble(report, dict(cases=families), 'test-token', 8792, set(), pilot=True, family_service=service)
+    open_queue = test.review.live_controls(set(), versioned=True)
+    with storage.db(test.path) as c:
+        test.context(c, restricted=True)
+    held = test.review.live_controls({'AB'}, versioned=True)
+    folder = test.folder
+    (folder/'duplicate-review-current.json').write_text(json.dumps(test.manifest), 'utf-8')
+    (folder/'duplicate-review-live.key').write_text('test-token', 'ascii')
+    (folder/'nsfw-retrained-audit.key').write_text('family-test', 'ascii')
+    nightly_review.render_control(folder)
+    (report.parent/'pilot.html').write_bytes((folder/nightly_review.CONTROL).read_bytes())
+    family = dict(rows=[dict(id='F3', number=1, previous='pending', decision='uncertain',
+                             variants=1, card_html='')])
+    with closing(sqlite3.connect(folder/'nsfw-retrained-audit.sqlite')) as audit, audit:
+        audit.execute('UPDATE family_review_plan SET signature=?,plan_json=?',
+                      (pilot_signature(family), json.dumps(family)))
+    proposals = [dict(case_id='AB', keys=test.keys, algorithm=dict(decision='distinct', reason='Пилот'))]
+    with storage.db(test.path) as c:
+        registry = storage.meta(c, nightly_review.REGISTRY)
+        storage.remember(c, 'duplicate-pilot-report:test', pilot_signature(proposals))
+        storage.remember(c, nightly_review.REGISTRY, dict(plans=[]))
+    unified_review.render(folder, [], [dict(id='test', proposals=proposals)])
+    (report.parent/'signed.html').write_bytes((folder/'unified-review.html').read_bytes())
+    with storage.db(test.path) as c:
+        test.context(c)
+        index, _ = test.review.current_questions(c)
+        storage.remember(c, photo_advice._key(index.photos['AB']['album']), {test.files[0]: 'other'})
+    ordinary = test.review.live_controls(set(), versioned=True)
+    assert 'Подсказка Sol' in ordinary['cases'][0]['html']
+    with storage.db(test.path) as c:
+        c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")
+        c.execute("UPDATE listings SET value=json_set(value,'$.photo_scope','') WHERE lot=?", (test.a['lot'],))
+    with patch('review_priority.ranks', return_value={test.keys[0]:0}):
+        plain_signed = test.review.live_controls({'AB','AB#refresh'}, versioned=True)
+    with storage.db(test.path) as c:
+        storage.remember(c, nightly_review.REGISTRY, registry)
+    plain = test.review.live_controls({'AB','AB#refresh'}, versioned=True)
+    assert plain['controls'] == ['AB'] and 'data-step=' not in plain['cases'][0]['html']
+    assert not plain_signed['controls'] and 'data-step=' not in plain_signed['cases'][0]['html']
+    print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed)))
+finally:
+    test.doCleanups()
+`;
+
+async function checkTarget(browser, report, queues, target, failure) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    if (target === 'stored') await page.addInitScript(() => {
+        localStorage.setItem('figures-hub-review-v2-unified-active-case', 'AB');
+    });
+    const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
+    await page.route('http://**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (request.method() === 'OPTIONS') return route.fulfill({headers});
+        const family = url.port === '8794';
+        const state = url.pathname.endsWith('/state');
+        if (!family && (failure === 'service' || failure === 'queue' && !state)) {
+            return route.fulfill({headers, status:500});
+        }
+        if (!family && !state) await page.waitForFunction(() => stateLoaded);
+        const json = state ? {} : family ? {cases:[]} : queues.open;
+        await route.fulfill({headers, json});
+    });
+    try {
+        const url = pathToFileURL(report).href;
+        await page.goto(url + (target === 'explicit' ? '?case=AB' : ''));
+        const current = page.locator('.case:visible');
+        await current.waitFor();
+        assert.equal(await current.getAttribute('data-id'), failure ? 'F0' : 'AB');
+        if (!failure) assert.equal(await current.locator('.photo-check').count(), 5);
+    } finally {
+        await page.close();
+    }
+}
+
+async function checkRecovery(browser, report, queues, signed) {
+    const page = await browser.newPage();
+    const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
+    let held = true;
+    let plain = false;
+    await page.route('http://**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (request.method() === 'OPTIONS') return route.fulfill({headers});
+        let json = {};
+        if (url.pathname.endsWith('/queue')) {
+            if (url.port === '8794') json = {cases:[]};
+            else if (held) json = queues.held;
+            else if (plain) {
+                const known = url.searchParams.get('known').split(',');
+                json = signed ? queues.plain_signed : queues.plain;
+                if (!known.includes('AB#refresh')) json = {...json, cases:[]};
+            } else if (signed) json = queues.ordinary;
+            else {
+                const other = {id:'CD', html:queues.open.cases[0].html.replace('data-id="AB"', 'data-id="CD"')};
+                json = {...queues.open, cases:[...queues.open.cases, other], controls:['AB','CD']};
+            }
+        }
+        await route.fulfill({headers, json});
+    });
+    try {
+        await page.goto(pathToFileURL(report).href);
+        await page.waitForFunction(() => questionsLoaded && !queueRefreshing);
+        assert.equal(await page.locator('.case[data-id=AB]').count(), 0);
+        assert.equal(await page.locator('.case:visible').count(), signed ? 1 : 0);
+        held = false;
+        await page.evaluate('refreshQueue()');
+        const card = page.locator('.case[data-id=AB]');
+        assert.equal(await card.count(), 1);
+        assert.equal(await page.locator('.case[data-id=CD]').count(), 0);
+        if (signed) {
+            assert.equal(await card.getAttribute('data-signed-pilot'), 'true');
+            await page.evaluate('refreshQueue()');
+            assert.equal(await card.locator('.photo-advice:visible').count(), 0);
+            assert.doesNotMatch(await card.textContent(), /Подсказка Sol/);
+            plain = true;
+            await page.evaluate('refreshQueue()');
+            assert.equal(await card.getAttribute('data-signed-pilot'), 'true');
+            assert.equal(await card.locator('.decision').count(), 1);
+        } else {
+            assert.equal(await card.isVisible(), true);
+            assert.equal(await card.locator('.photo-check').count(), 5);
+        }
+    } finally {
+        await page.close();
+    }
+}
+
+async function check(browser, report, queues) {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.setDefaultTimeout(5000);
+    const answers = Object.fromEntries(['F0','F1','F2'].map(id =>
+        [id, {decision:'adult', note:'', status:'applied'}]));
+    let held = true;
+    let plain = false;
+    await page.route('**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.protocol === 'file:') return route.continue();
+        const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
+        if (request.method() === 'OPTIONS') return route.fulfill({headers});
+        const family = url.port === '8794';
+        let json;
+        if (url.pathname.endsWith('/state')) json = family ? answers : {};
+        if (url.pathname.endsWith('/queue')) {
+            json = family ? {cases:[]} : held ? queues.held : queues.open;
+            if (!family && !held && plain) {
+                const known = url.searchParams.get('known').split(',');
+                json = known.includes('AB#refresh') ? queues.plain : {...queues.plain, cases:[]};
+            }
+        }
+        if (url.pathname.endsWith('/decisions') && family) {
+            json = request.postDataJSON();
+            Object.assign(answers, json);
+        }
+        if (!json) return route.abort();
+        await route.fulfill({headers, json});
+    });
+    const current = page.locator('.case:visible');
+    const progress = async (saved, total) => {
+        await page.waitForFunction(text => document.querySelector('#selection').textContent === text,
+            `Сохранено ${saved} из ${total}`);
+        assert.equal(await page.locator('#review-progress').getAttribute('max'), String(total));
+        assert.equal(await page.locator('#filter option[value=all]').textContent(), `Все (${total})`);
+        assert.equal(await page.locator('.case[data-step=waiting]:visible').count(), 0);
+    };
+    try {
+        await page.goto(pathToFileURL(report).href);
+        await progress(3, 4);
+        assert.equal(await current.getAttribute('data-id'), 'F3');
+        assert.equal(await page.locator('#visible').textContent(), 'Группа 1 из 1');
+        assert.equal(await page.locator('#undecided').isChecked(), true);
+        held = false;
+        await page.evaluate('refreshQueue()');
+        await progress(3, 5);
+        await page.locator('#queue-previous').click();
+        assert.equal(await current.getAttribute('data-id'), 'AB');
+        await current.locator('.photo-check').first().check();
+        await page.evaluate('refreshQueue()');
+        assert.equal(await current.locator('.photo-check').first().isChecked(), true);
+        held = true;
+        await page.evaluate('refreshQueue()');
+        await progress(3, 4);
+        assert.equal(await current.getAttribute('data-id'), 'F3');
+        await current.locator('.decision-action[data-choice=adult]').click();
+        await progress(4, 4);
+        assert.equal(await current.count(), 0);
+        held = false;
+        await page.evaluate('refreshQueue()');
+        await progress(4, 5);
+        assert.equal(await current.getAttribute('data-id'), 'AB');
+        assert.equal(await current.locator('.photo-check').count(), 5);
+        assert.equal(await current.locator('.photo-check').first().isEnabled(), true);
+        assert.equal(await page.locator('.case[data-id=AB]').count(), 1);
+        held = true;
+        await page.evaluate('refreshQueue()');
+        await progress(4, 4);
+        held = false;
+        plain = true;
+        await page.evaluate('refreshQueue()');
+        await progress(4, 5);
+        assert.equal(await current.getAttribute('data-id'), 'AB');
+        assert.equal(await current.locator('.photo-check').count(), 0);
+        assert.equal(await current.locator('.decision-action').count() > 0, true);
+        assert.equal(await current.getAttribute('data-question-revision'), queues.plain.question_revisions.AB);
+        assert.doesNotMatch(await current.textContent(), /97%|Подсказка Sol/);
+        assert.deepEqual(errors, []);
+    } finally {
+        await page.close();
+    }
+}
+
+(async () => {
+    const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'figures-review-'));
+    const report = path.join(folder, 'unified-review.html');
+    const browser = await chromium.launch({channel:'chrome'});
+    try {
+        const queues = JSON.parse(execFileSync(process.env.REVIEW_PYTHON || 'python',
+            ['-B', '-c', fixture, report], {encoding:'utf8'}));
+        await check(browser, report, queues);
+        await checkRecovery(browser, path.join(folder, 'pilot.html'), queues, false);
+        await checkRecovery(browser, path.join(folder, 'signed.html'), queues, true);
+        const selected = fs.readFileSync(report, 'utf8').replace('<dialog id="photo-dialog">',
+            queues.open.cases[0].html+'<dialog id="photo-dialog">');
+        const targeted = path.join(folder, 'targeted.html');
+        fs.writeFileSync(targeted, selected);
+        await checkTarget(browser, targeted, queues, 'explicit');
+        await checkTarget(browser, targeted, queues, 'stored');
+        await checkTarget(browser, targeted, queues, 'stored', 'queue');
+        await checkTarget(browser, targeted, queues, 'stored', 'service');
+        // A tab generated before the fix can still contain a waiting card.
+        const html = fs.readFileSync(report, 'utf8').replace('<dialog id="photo-dialog">',
+            '<section hidden class="case" data-step="waiting" data-nightly-control="true" data-kind="review" data-id="AB"><header><span class="caseid">AB</span></header></section><dialog id="photo-dialog">');
+        fs.writeFileSync(report, html);
+        await check(browser, report, queues);
+        console.log('Unified review: fresh and previously generated pages passed');
+    } finally {
+        await browser.close();
+        fs.rmSync(folder, {recursive:true, force:true});
+    }
+})().catch(error => { console.error(error); process.exitCode = 1; });

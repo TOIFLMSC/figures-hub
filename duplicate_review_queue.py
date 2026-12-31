@@ -527,6 +527,12 @@ def photo_card(spec, photos, revision):
     return dict(spec, html=html)
 
 
+def unavailable_questions(index):
+    """Keep worker-only questions in the journal, but hide them from owner queues."""
+    return {cid for cid, question in index.questions.items()
+            if question['state'] in ('blocked', 'recovery', 'stale')}
+
+
 def display_cases(c, cases, *, warnings=None):
     """Project reports that were generated before the photo step existed."""
     keys = {key for spec in cases if not spec.get('family_review') for key in spec.get('keys', [])}
@@ -535,15 +541,18 @@ def display_cases(c, cases, *, warnings=None):
         if spec.get('family_review'):
             yield spec
             continue
+        if spec.get('media_ready') is False:
+            continue
         if spec.get('kind') == 'nsfw' and spec.get('review_id') is not None:
             try:
                 row = storage.get(c, nsfw_policy.REVIEW_KIND, spec['review_id'])
             except LookupError:
                 row = None
             if not row or photo_clarification.blocked_category(c, row, warnings=warnings):
-                yield photo_card(spec, dict(step='waiting', reason=photo_clarification.PROTECTED), '')
                 continue
         photos = photo_clarification.project(projection, spec)
+        if photos and photos['step'] == 'waiting':
+            continue
         if photos:
             yield photo_card(spec, photos, '')
         else:
@@ -738,6 +747,8 @@ def assemble(report,manifest,token,port,archived,*,pilot=False,audit=False,api_n
     else:
         cases=manifest['cases']
     for case in cases:
+        if 'data-step="waiting"' in case['html']:
+            continue
         part=refresh_offer_rows(strip_promotional_galleries(case['html'],excluded),quotes)
         # A saved HTML report has no current route. Only the live queue may display advice.
         part=re.sub(r'<p class="photo-advice" role="status"[^>]*>.*?</p>',
@@ -778,7 +789,11 @@ def assemble(report,manifest,token,port,archived,*,pilot=False,audit=False,api_n
     header=f'''<header class="top-shell"><div class="topline"><h1>Сверка совпадений и интересов</h1><div class="queue-nav"><button type="button" id="queue-previous" aria-label="Предыдущая группа">← Назад</button><span id="visible" aria-live="polite">Группа 1</span><button type="button" id="queue-next" aria-label="Следующая группа">Далее →</button></div></div><div class="toolbar"><div class="progress-panel"><span id="selection" aria-live="polite">Загружаю решения…</span><progress id="review-progress" value="0" max="{max(1,sum(counts.values()))}" aria-label="Прогресс сверки"></progress><span id="connection" role="status">Подключение к локальному сервису…</span></div><div class="filters"><select id="filter">{options}</select><input id="search" placeholder="Персонаж, студия, тайтл" aria-label="Поиск"><label><input type="checkbox" id="undecided" checked> Только без решения</label></div></div><p class="hint">Колесо над фото, клавиши ← → или свайп — листать галерею. Нажатие на фото — увеличить.</p></header><section id="empty-queue" hidden><h2>Нет групп для просмотра</h2><p>Измени фильтр или включи показ сохранённых решений.</p></section>'''
     if family_service:
         js='const reviewFamily='+json.dumps(family_service,ensure_ascii=False).replace('<','\\u003c')+';\n'+js
-    elif pilot:header=header.replace('Сверка совпадений и интересов','Контрольная сверка алгоритма',1)
+    elif pilot:
+        header=header.replace('Сверка совпадений и интересов','Контрольная сверка алгоритма',1)
+        # A temporarily hidden sample is still part of this signed report.
+        ids=json.dumps([case['id'] for case in manifest['cases']]).replace('<','\\u003c')
+        js='const reviewPilotIds='+ids+';\n'+js
     js='const reviewQuestionsEnabled='+json.dumps(not audit and not api_namespace and not family_service)+';\n'+js
     if audit:
         header=header.replace('Контрольная сверка алгоритма','Повторная сверка классификации',1)

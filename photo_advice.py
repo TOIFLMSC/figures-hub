@@ -114,7 +114,7 @@ def process(review, hub, stop, *, client=None):
         return 0
     with storage.db(review.database, read_only=True) as c:
         jobs = list(pending(c, review, data))
-    for job in jobs:
+    for job in photo_sol.candidates(data, jobs):
         cid, _, key, edition, lot, (request, mapping, target) = job
 
         def current():
