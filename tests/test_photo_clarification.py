@@ -105,6 +105,63 @@ class PhotoTests(TestCase):
         return dict(case_id='AB', revision=version,
                     labels=dict(zip(self.files, ('character', 'shared', 'other', 'ad', 'unsure'))))
 
+    def assert_deferred(self, reason=None):
+        with storage.db(self.path, read_only=True) as c:
+            index, _ = self.review.current_questions(c)
+            self.assertNotIn('AB', index.open_ids)
+            self.assertEqual(index.questions['AB']['state'], 'recovery')
+            self.assertEqual(index.photos['AB']['step'], 'waiting')
+            if reason:
+                self.assertEqual(index.photos['AB']['reason'], reason)
+        for mode in ('questions', 'nightly', 'nightly&versioned=1'):
+            if mode.startswith('nightly') and not self.path.with_name('nsfw-retrained-audit.sqlite').exists():
+                continue
+            for known in ('', 'AB,AB#previous'):
+                response = self.client.get('/api/queue?controls=' + mode + '&known=' + known)
+                self.assertEqual(response.status_code, 200)
+                result = response.json()
+                self.assertEqual(result['cases'], [])
+                self.assertNotIn('AB', result['controls'])
+                self.assertNotIn('AB', result.get('manual', []))
+                self.assertNotIn('AB', result['question_revisions'])
+                self.assertNotIn('AB', result.get('manual_revisions', {}))
+                self.assertNotIn('AB', result.get('control_banners', {}))
+                if known:
+                    self.assertIn('AB', result['archived'])
+                    self.assertIn('AB', result['deferred'])
+        legacy = self.review.additions(0)
+        self.assertEqual(legacy['cases'], [])
+        self.assertEqual(legacy['total'], 0)
+        self.assertIn('AB', legacy['archived'])
+        self.assertEqual(self.review.additions(1)['archived'], ['AB'])
+        queue.assemble(self.report, self.manifest, 'test-token', 8792, set())
+        html = self.report.read_text('utf-8')
+        self.assertNotIn('data-id="AB"', html)
+        self.assertNotIn(self.url, html)
+        self.assertNotIn(self.files[0], html)
+
+    def test_restricted_control_is_hidden_then_returns_to_the_same_open_tab(self):
+        import unified_review
+        self.control()
+        before = self.payload()
+        known = {'AB', 'AB#' + before['revision']}
+        with storage.db(self.path) as c:
+            self.context(c, restricted=True)
+        self.assert_deferred(photo_clarification.PROTECTED)
+        (self.folder / 'duplicate-review-current.json').write_text(json.dumps(self.manifest), 'utf-8')
+        with storage.db(self.path, read_only=True) as c, closing(sqlite3.connect(
+                self.path.with_name('nsfw-retrained-audit.sqlite'))) as audit:
+            cards, _ = unified_review.current_cases(self.folder, [self.spec], c, audit, [])
+            self.assertEqual(cards, [])
+        self.assertEqual(self.client.post('/api/photos', json=before).status_code, 409)
+        with storage.db(self.path) as c:
+            self.context(c)
+        for result in (self.review.live_controls(known, versioned=True), self.review.live_questions(known)):
+            self.assertNotIn('AB', result['archived'])
+            self.assertEqual(result['controls'], ['AB'])
+            self.assertEqual(result['question_revisions']['AB'], before['revision'])
+        self.assertFalse(self.review.state())
+
     def test_ordinary_stages_are_separate_from_owner_decisions(self):
         info = self.review.live_questions(set())
         html = info['cases'][0]['html']
@@ -136,6 +193,8 @@ class PhotoTests(TestCase):
             self.review.submit({'AB': {'decision': 'same', 'question_revision': payload['revision']}})
         self.assertEqual(self.review.submit({'AB': {'decision': 'distinct',
             'question_revision': info['question_revisions']['AB']}}, acknowledge=True)['AB']['status'], 'waiting')
+        self.assertEqual(self.review.additions(0)['total'], 1)
+        self.assertNotIn('AB', self.review.live_questions(set())['question_revisions'])
 
     def test_suggestions_are_read_only_and_never_select_or_close_a_question(self):
         first = self.review.live_questions(set())
@@ -202,7 +261,7 @@ class PhotoTests(TestCase):
             self.assertNotIn(self.files[0], html)
             with storage.db(self.path) as c:
                 self.context(c, restricted=True)
-            self.assertNotIn('Подсказка Sol', self.review.live_questions(set())['cases'][0]['html'])
+            self.assert_deferred(photo_clarification.PROTECTED)
         with patch.dict(sys.modules, photo_advice=SimpleNamespace()):
             with storage.db(self.path) as c:
                 self.context(c)
@@ -285,12 +344,7 @@ class PhotoTests(TestCase):
     def test_restricted_neighbor_never_leaks_to_html_or_queue(self):
         with storage.db(self.path) as c:
             self.context(c, restricted=True)
-        queue.assemble(self.report, self.manifest, 'test-token', 8792, set())
-        for html in (self.report.read_text('utf-8'), self.review.live_questions(set())['cases'][0]['html'],
-                     self.review.additions(0)['cases'][0]['html']):
-            self.assertIn('data-step="waiting"', html)
-            self.assertNotIn(self.url, html)
-            self.assertNotIn(self.files[0], html)
+        self.assert_deferred(photo_clarification.PROTECTED)
         with self.assertRaises(ValueError):
             self.review.submit({'AB': {'decision': 'same'}})
         self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
@@ -346,6 +400,29 @@ class PhotoTests(TestCase):
             storage.remember(c, 'feed-composition-media:album', self.files[1:5])
             self.assertEqual(queue.category_media(c, row, self.folder)[0], [])
 
+    def test_restricted_category_is_hidden_and_original_category_actions_return(self):
+        with storage.db(self.path) as c:
+            storage.save(c, 'interests', dict(kind='NSFW', query='NSFW', paused=False))
+            row = dict(item=self.a, items=[self.a], state='pending', key=nsfw_policy.identity(self.a))
+            row['id'] = storage.save(c, nsfw_policy.REVIEW_KIND, row)
+            cid = queue.nsfw_revision(c, row)
+            spec = dict(id=cid, kind='nsfw', reason='Сверка', review_id=row['id'], review_key=row['key'], keys=[])
+            spec['html'] = queue.section(spec, [])
+            self.context(c, restricted=True)
+        self.review.replace_manifest(dict(cases=[spec]))
+        for result in (self.review.live_questions({cid}), self.review.additions(0)):
+            self.assertEqual(result['cases'], [])
+            self.assertIn(cid, result['archived'])
+        self.assertEqual(self.client.post('/api/decisions', json={cid: {'decision': 'adult'}}).status_code, 409)
+        with storage.db(self.path) as c:
+            self.context(c)
+        result = self.review.live_questions({cid})
+        self.assertNotIn(cid, result['archived'])
+        self.assertEqual(result['cases'][0]['id'], cid)
+        self.assertIn('value="adult"', result['cases'][0]['html'])
+        self.assertIn('value="excluded"', result['cases'][0]['html'])
+        self.assertFalse(self.review.state())
+
     def test_category_age_restrictions_cover_reason_feedback_and_secondary_sources(self):
         with storage.db(self.path) as c:
             item = dict(self.b, url='https://t.me/other/34', photo_scope='')
@@ -356,19 +433,19 @@ class PhotoTests(TestCase):
             c.execute("DELETE FROM metadata WHERE key='feed-composition-media:album'")
             storage.remember(c, review_media.key(item), dict(files=[name]))
         self.assertEqual(self.client.get('/media/' + name).status_code, 404)
-        self.assertIn('data-step="waiting"', self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.PROTECTED)
         with storage.db(self.path) as c:
             storage.save(c, 'nsfw_reviews', row)
             storage.remember(c, 'nsfw:feedback:' + row['key'], dict(reason='Персонажу 17 лет'))
         self.assertEqual(self.client.get('/media/' + name).status_code, 404)
-        self.assertIn('data-step="waiting"', self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.PROTECTED)
 
     def test_protected_source_never_passes_legacy_no_html_check(self):
         self.spec.pop('html')
         with storage.db(self.path) as c:
             c.execute("UPDATE listings SET value=json_set(value,'$.url','https://t.me/c/100/3') WHERE lot=?",
                       (self.a['lot'],))
-        self.assertNotIn('https://t.me/c/', self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.PROTECTED)
         self.assertEqual(self.client.post('/api/decisions', json={'AB': {'decision': 'same'}}).status_code, 409)
 
     def test_independent_barcode_allows_comparison_without_guessing_gallery(self):
@@ -415,15 +492,12 @@ class PhotoTests(TestCase):
 
     def test_no_photo_left_means_waiting_even_in_signed_control(self):
         self.control()
+        revision = self.payload()['revision']
         with storage.db(self.path) as c:
             storage.remember(c, 'feed-composition-media:album', [])
-        result = self.review.live_controls(set(), versioned=True)
-        self.assertEqual(result['controls'], ['AB'])
-        self.assertIn('data-step="waiting"', result['cases'][0]['html'])
-        self.assertNotIn('class="decision"', result['cases'][0]['html'])
-        self.assertNotIn('class="photo-submit"', result['cases'][0]['html'])
+        self.assert_deferred()
         self.assertEqual(self.client.post('/api/decisions', json={'AB': {'decision': 'same',
-            'question_revision': result['question_revisions']['AB']}}).status_code, 409)
+            'question_revision': revision}}).status_code, 409)
 
     def test_old_shared_album_without_context_needs_owner_photo(self):
         with storage.db(self.path) as c:
@@ -452,25 +526,22 @@ class PhotoTests(TestCase):
                 self.assertEqual(self.client.get('/media/' + frame).status_code, 404)
             self.assertEqual(self.client.get('/media/' + self.files[-1]).status_code, 200)
             self.assertEqual(read.call_count, 1)
-        queue.assemble(self.report, self.manifest, 'test-token', 8792, set())
-        for html in (live['cases'][0]['html'], self.review.live_questions(set())['cases'][0]['html'],
-                     self.review.additions(0)['cases'][0]['html'], self.report.read_text('utf-8')):
-            self.assertIn('data-step="waiting"', html)
-            self.assertNotIn(self.url, html)
-            for name in self.files[:5]:
-                self.assertNotIn(name, html)
+        self.assertEqual(live['cases'], [])
+        self.assert_deferred(photo_clarification.PROTECTED)
+        for name in self.files[:5]:
+            self.assertNotIn(name, self.report.read_text('utf-8'))
         with storage.db(self.path, read_only=True) as c:
             projection = photo_clarification.Projection(c, self.keys)
             self.assertFalse(projection.by_lot[self.b['lot']].protected)
             self.assertFalse(storage.meta(c, 'nsfw:veto:' + nsfw_policy.identity(self.a)))
         with self.assertRaises(ValueError):
-            self.review.submit({'AB': {'decision':'same', 'question_revision':live['question_revisions']['AB']}})
+            self.review.submit({'AB': {'decision':'same', 'question_revision':first['question_revisions']['AB']}})
 
     def test_offline_hold_survives_missing_job_history(self):
         with storage.db(self.path) as c:
             c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")
             storage.remember(c, 'photo-history-warning:' + digest(self.url, self.fingerprint), True)
-        self.assertIn('data-step="waiting"', self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.PROTECTED)
         self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
 
     def test_identical_ordered_album_preserves_only_current_owner_photo(self):
@@ -493,16 +564,16 @@ class PhotoTests(TestCase):
         self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 200)
         with storage.db(self.path) as c:
             albums.attach(c, 'legacy', self.files[:5][::-1])
-        self.assertIn(photo_clarification.VERSIONS, self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.VERSIONS)
         self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
         with storage.db(self.path) as c:
             albums.attach(c, 'legacy', self.files[:5])
             c.execute("UPDATE listings SET value=json_set(value,'$.source_fingerprint','new') WHERE lot='legacy'")
-        self.assertIn(photo_clarification.VERSIONS, self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.VERSIONS)
         with storage.db(self.path) as c:
             c.execute("""UPDATE listings SET value=json_set(value,'$.source_fingerprint','',
                       '$.nsfw_reason','Персонажу 17 лет') WHERE lot='legacy'""")
-        self.assertIn(photo_clarification.PROTECTED, self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.PROTECTED)
 
     def test_cached_category_frame_only_checks_its_own_review(self):
         with storage.db(self.path) as c:
@@ -601,8 +672,7 @@ class PhotoTests(TestCase):
         payload = self.payload()
         payload['labels'][self.files[0]] = 'unsure'
         self.review.clarify_photos(payload)
-        result = self.review.live_questions(set())
-        self.assertIn('data-step="waiting"', result['cases'][0]['html'])
+        self.assert_deferred()
         self.assertFalse(self.review.state())
         with storage.db(self.path, read_only=True) as c:
             self.assertEqual(photo_clarification.confirmed(c, self.a, self.files), [])
@@ -612,4 +682,4 @@ class PhotoTests(TestCase):
         with storage.db(self.path) as c:
             storage.remember(c, 'nsfw:veto:' + nsfw_policy.identity(self.a), 'Запрет')
         self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 409)
-        self.assertNotIn(self.url, self.review.live_questions(set())['cases'][0]['html'])
+        self.assert_deferred(photo_clarification.PROTECTED)

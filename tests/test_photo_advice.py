@@ -177,7 +177,7 @@ class Advice(TestCase):
         with storage.db(self.f.path, read_only=True) as c:
             self.assertIsNone(c.execute("select 1 from metadata where key glob 'photo-advice:*'").fetchone())
 
-    def test_large_album_is_split_without_losing_frames(self):
+    def large_album(self):
         from io import BytesIO
         from PIL import Image
         import albums
@@ -188,6 +188,33 @@ class Advice(TestCase):
             files.append(albums.cache(self.data, b.getvalue()))
         with storage.db(self.f.path) as c:
             storage.remember(c, 'feed-composition-media:album', files)
+
+    def test_unknown_batch_does_not_block_next_or_replay_on_later_ticks(self):
+        self.large_album()
+
+        def send(req):
+            if self.handler.call_count == 1:
+                raise httpx.ReadTimeout('synthetic provider detail')
+            return self.respond(req)
+
+        self.handler.side_effect = send
+        self.assertEqual(self.process(), 0)
+        self.assertEqual(self.process(), 1)
+        self.assertEqual(self.process(), 0)
+        self.assertEqual(self.handler.call_count, 2)
+        self.assertEqual(self.hub.usage.call_count, 2)
+        with photo_sol._ledger(self.data) as db:
+            rows = db.execute('SELECT result FROM calls ORDER BY rowid').fetchall()
+            self.assertEqual(json.loads(rows[0][0])['reason'], 'read_timeout')
+            self.assertNotIn('synthetic provider detail', rows[0][0])
+            self.assertEqual(json.loads(rows[1][0])['status'], 'ok')
+        with storage.db(self.f.path, read_only=True) as c:
+            index, _ = self.f.review.current_questions(c)
+            self.assertEqual(len(index.photos['AB']['suggestions']), 1)
+            self.assertIn('AB', index.open_ids)
+
+    def test_large_album_is_split_without_losing_frames(self):
+        self.large_album()
         self.assertEqual(self.process(), 12)
         self.assertEqual(self.process(), 1)
         self.assertEqual(self.process(), 0)

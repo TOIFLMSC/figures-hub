@@ -105,15 +105,21 @@ class Review:
         with self.lock:
             manifest=self.manifest
             specs=tuple(self.specs.values())
-            total=len(self.cases)
         with self.read_only() as c:
+            c.execute('BEGIN')
             warnings=self.refresh_history(c)
             benchmark=self._cached_benchmark(specs) if background_metrics else nsfw_shadow.stats(c,specs)
-            priorities=queue.ReviewPriorities(c)
-            return dict(cases=queue.live_offer_rows(c,list(queue.display_cases(
-                            c,[spec for spec in manifest['cases'][offset:] if 'html' in spec],warnings=warnings))),
-                        priorities={spec['id']:priorities.case(spec) for spec in specs},
-                        total=total,archived=sorted(queue.archived_cases(c,specs,priorities)),
+            index=self.questions(c,manifest,warnings=warnings)
+            deferred=queue.unavailable_questions(index)
+            # Ordinary categories can use the manifest directly, without a nightly card.
+            available={cid for cid,q in index.questions.items() if q['state']=='open'}
+            saved={cid for cid,q in index.questions.items() if q['state'] in ('waiting','answered','applied')}
+            cards=[index.cards.get(spec['id'],spec) for spec in manifest['cases'][offset:]
+                   if spec['id'] in available]
+            return dict(cases=queue.live_offer_rows(c,cards),
+                        priorities={cid:q['priority'] for cid,q in index.questions.items()},
+                        total=len(available | saved),archived=sorted(index.archived | deferred),
+                        deferred=sorted(deferred),
                         replacements={spec['supersedes']:spec['id'] for spec in specs if spec.get('supersedes')},learning=learning.load(c).stats(),nsfw_benchmark=benchmark)
 
     def questions(self, c, manifest, *, warnings=None):
@@ -132,16 +138,14 @@ class Review:
         with self.read_only() as c:
             c.execute('BEGIN')
             index=self.questions(c,manifest,warnings=self.refresh_history(c))
-            revisions={cid:q['revision'] for cid,q in index.questions.items()
-                       if q['state']=='open' or cid in index.photos}
+            revisions={cid:q['revision'] for cid,q in index.questions.items() if q['state']=='open'}
             cards=[index.cards.get(spec['id'],spec) for spec in manifest['cases']
                    if spec['id'] in revisions and spec['id']+'#'+revisions[spec['id']] not in known]
+            deferred=queue.unavailable_questions(index)
             return dict(cases=queue.live_offer_rows(c,cards),question_revisions=revisions,
                         priorities={cid:q['priority'] for cid,q in index.questions.items()},
                         controls=[cid for cid in revisions if index.questions[cid]['route']=='control'],
-                        archived=sorted(index.archived | {cid for cid,q in index.questions.items()
-                                                        if q['state'] in ('blocked','recovery','stale')
-                                                        and cid not in index.photos}),
+                        archived=sorted(index.archived | deferred),deferred=sorted(deferred),
                         replacements={s['supersedes']:s['id'] for s in manifest['cases'] if s.get('supersedes')})
 
     def live_controls(self,known,*,versioned=False):

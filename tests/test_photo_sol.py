@@ -127,18 +127,19 @@ class Sol(TestCase):
         self.assertEqual(self.handler.call_count, 1)
         self.guard.assert_not_called()
 
-    def test_flush_unpriced_receipt_does_not_unblock_spending(self):
+    def test_flush_unpriced_receipt_keeps_unknown_key_quarantined(self):
         self.init()
         self.handler.side_effect = httpx.ReadTimeout('timeout')
         self.hub.usage.side_effect = OSError
         self.assertIsNone(self.ask())
-        self.assertFalse(sol.enabled(self.data))
+        self.assertTrue(sol.enabled(self.data))
         self.hub.usage.side_effect = None
         self.assertTrue(sol.flush(self.data, self.hub))
         self.assertTrue(sol.flush(self.data, self.hub))
         self.assertEqual(self.hub.usage.call_count, 2)
         self.assertEqual(self.hub.usage.call_args.args[-2:], (None, None))
-        self.assertFalse(sol.enabled(self.data))
+        self.assertTrue(sol.enabled(self.data))
+        self.assertIsNone(self.ask())
         self.assertEqual(self.handler.call_count, 1)
         self.guard.assert_not_called()
 
@@ -252,20 +253,70 @@ class Sol(TestCase):
         self.assertNotEqual(*[call.args[0].headers['X-Client-Request-Id']
                               for call in self.handler.call_args_list])
 
-    def test_unknown_charge_blocks_all_months(self):
+    def test_unknown_never_replays_but_other_jobs_continue_with_full_reserve(self):
         self.init()
-        self.handler.side_effect = httpx.ReadTimeout('synthetic timeout')
-        self.assertIsNone(self.ask())
-        self.assertFalse(sol.enabled(self.data))
-        self.hub.usage.assert_called_once_with(sol.PROFILE, sol.MODEL,
-                                               self.handler.call_args.args[0].headers['X-Client-Request-Id'],
-                                               None, None)
-        with patch.object(sol, '_month', return_value='2027-01'):
-            self.assertIsNone(self.ask(2))
+        self.handler.side_effect = [httpx.ReadTimeout('sensitive'), response(),
+                                    httpx.Response(503, text='sensitive'), response()]
+        with patch.object(sol, '_month', return_value='2026-12'):
             self.assertIsNone(self.ask())
-            with self.assertRaises(RuntimeError):
-                sol.enable(self.data)
-        self.assertEqual(self.handler.call_count, 1)
+            self.hub.usage.assert_called_once_with(sol.PROFILE, sol.MODEL,
+                self.handler.call_args.args[0].headers['X-Client-Request-Id'], None, None)
+            self.assertTrue(sol.enabled(self.data))
+            self.assertIsNone(self.ask())
+            self.assertIsNotNone(self.ask(2))
+            self.assertIsNone(self.ask(3))
+            # Two full unknown reserves leave less than the cost bound for another call.
+            self.assertIsNone(self.ask(4))
+            self.assertIsNotNone(self.ask(2))
+            self.assertEqual(self.handler.call_count, 3)
+        with patch.object(sol, '_month', return_value='2027-01'):
+            self.assertIsNone(self.ask())
+            self.assertIsNone(self.ask(3))
+            self.assertIsNotNone(self.ask(4))
+        with closing(sqlite3.connect(self.ledger)) as db:
+            failed = [json.loads(row[0]) for row in db.execute('SELECT result FROM calls WHERE settled IS NULL')]
+        self.assertEqual([x['reason'] for x in failed], ['read_timeout', 'http_503'])
+        self.assertNotIn('sensitive', str(failed))
+        self.assertEqual(self.handler.call_count, 4)
+
+    def test_old_terminal_unknown_compatible_across_months(self):
+        self.init()
+        item = album()
+        item['candidates']['C00000001'] = 'Ada'
+        key = sol._request(item)[0]
+        with sol._ledger(self.data, write=True) as db:
+            db.execute('INSERT INTO calls VALUES(?,?,?,NULL,?,1)',
+                       (key, '2026-12', '5.28072', '{"status":"unknown"}'))
+        with patch.object(sol, '_month', return_value='2027-01'):
+            self.assertIsNone(self.ask())
+            self.assertIsNotNone(self.ask(2))
+            self.handler.assert_called_once()
+            self.assertEqual(self.hub.usage.call_count, 1)
+
+    def test_unknown_rollover_counts_in_both_months_and_keeps_cache(self):
+        self.init()
+        with patch.object(sol, '_month', return_value='2026-12') as month:
+            def timeout(req):
+                month.return_value = '2027-01'
+                raise httpx.ReadTimeout('synthetic')
+            self.handler.side_effect = timeout
+            self.assertIsNone(self.ask())
+            self.handler.side_effect = [response(), httpx.Response(504), response()]
+            self.assertIsNotNone(self.ask(2))
+            self.assertIsNone(self.ask(3))
+            self.assertIsNone(self.ask(4))
+            self.assertEqual(self.handler.call_count, 3)
+
+    def test_explicit_cache_contract_cannot_silently_change(self):
+        self.init()
+        orig = sol.photo_api.payload
+        def changed(*args):
+            value = orig(*args)
+            value['input'][0]['content'][0]['prompt_cache_breakpoint'] = {'mode':'explicit'}
+            return value
+        with patch.object(sol.photo_api, 'payload', changed):
+            self.assertIsNone(self.ask())
+        self.handler.assert_not_called()
 
     def test_refusal_and_malformed_answer_are_terminal(self):
         self.init()
@@ -288,31 +339,32 @@ class Sol(TestCase):
                 self.init()
                 self.handler.side_effect = [reply]
                 self.assertIsNone(self.ask())
-                self.assertFalse(sol.enabled(self.data))
-                self.assertIsNone(self.ask(2))
+                self.assertTrue(sol.enabled(self.data))
+                self.assertIsNone(self.ask())
+                self.assertEqual(self.handler.call_count, n)
 
     def test_exact_monthly_budget_and_rollover(self):
         self.init()
-        self.handler.side_effect = [response(tokens=250000)] * 9 + [response(tokens=109640), response(), response()]
+        self.handler.side_effect = [response(tokens=250000)] * 11 + [response(tokens=134640), response(), response()]
         with patch.object(sol, '_month', return_value='2026-12'):
-            for n in range(1, 12):
+            for n in range(1, 14):
                 self.assertIsNotNone(self.ask(n))
-            self.assertIsNone(self.ask(12))
-            self.assertEqual(self.handler.call_count, 11)
+            self.assertIsNone(self.ask(14))
+            self.assertEqual(self.handler.call_count, 13)
         with patch.object(sol, '_month', return_value='2027-01'):
-            self.assertIsNotNone(self.ask(12))
+            self.assertIsNotNone(self.ask(14))
             self.assertIsNotNone(self.ask(1))
-        self.assertEqual(self.handler.call_count, 12)
+        self.assertEqual(self.handler.call_count, 14)
 
     def test_reservation_competition_on_last_available_call(self):
         self.init()
-        self.handler.side_effect = [response(tokens=250000)] * 9 + [response(tokens=109640), response()]
-        for n in range(1, 11):
+        self.handler.side_effect = [response(tokens=250000)] * 11 + [response(tokens=134640), response()]
+        for n in range(1, 13):
             self.assertIsNotNone(self.ask(n))
         with ThreadPoolExecutor(2) as pool:
-            results = list(pool.map(self.ask, (11, 12)))
+            results = list(pool.map(self.ask, (13, 14)))
         self.assertEqual(sum(result is not None for result in results), 1)
-        self.assertEqual(self.handler.call_count, 11)
+        self.assertEqual(self.handler.call_count, 13)
 
     def test_reservation_expires_before_send_on_month_change(self):
         self.init()
@@ -339,7 +391,7 @@ class Sol(TestCase):
                 self.assertFalse(sol.enabled(self.data))
                 with closing(sqlite3.connect(self.ledger)) as db:
                     self.assertEqual(db.execute('SELECT reserved_usd,settled FROM calls').fetchone(),
-                                     ('5.28072', None))
+                                     ('4.23072', None))
                 self.assertIsNone(pool.submit(self.ask, 2).result(timeout=2))
                 month.return_value = '2027-01'
             finally:
