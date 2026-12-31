@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 import uvicorn
 
@@ -23,6 +24,7 @@ import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
 import nsfw_policy
 import nsfw_shadow
+import pilot_answers
 import storage
 
 
@@ -1055,6 +1057,16 @@ def create_app(review, report, token, port):
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     origin = f'http://127.0.0.1:{port}'
+    pilot_route = '/api/pilot-answers'
+    data_dir = Path(review.database).resolve().parent
+
+    async def authorized(request):
+        keys = request.headers.getlist('x-review-token')
+        if len(keys) != 1:
+            return False
+        if request.url.path == pilot_route:
+            return await run_in_threadpool(pilot_answers.authorized, data_dir, keys[0], token)
+        return secrets.compare_digest(keys[0].encode('utf-8'), token.encode('utf-8'))
 
     @app.middleware('http')
     async def local(request: Request, call_next):
@@ -1066,7 +1078,7 @@ def create_app(review, report, token, port):
                 return JSONResponse({'detail': 'Недопустимый источник запроса'}, status_code=403)
             if request.method == 'OPTIONS':
                 response = JSONResponse({})
-            elif not secrets.compare_digest(request.headers.get('x-review-token', ''), token):
+            elif not await authorized(request):
                 response = JSONResponse({'detail': 'Неверный ключ локального отчёта'}, status_code=403)
             else:
                 response = await call_next(request)
@@ -1104,6 +1116,25 @@ def create_app(review, report, token, port):
         if controls=='questions':
             return review.live_questions(set(known.split(',')))
         return review.additions(max(0,offset),background_metrics=True)
+
+    @app.post(pilot_route)
+    async def pilot_exchange(request: Request):
+        try:
+            body = bytearray()
+            async for part in request.stream():
+                if len(body) + len(part) > 64 * 1024:
+                    raise ValueError
+                body.extend(part)
+            payload = pilot_answers.decode(body)
+            return await run_in_threadpool(pilot_answers.exchange, data_dir, payload)
+        except pilot_answers.UnknownTrial as exc:
+            raise HTTPException(403, 'Партия недоступна.') from exc
+        except pilot_answers.Conflict as exc:
+            raise HTTPException(409, 'Ответы или состав партии изменились. Обновите страницу.') from exc
+        except ValueError as exc:
+            raise HTTPException(400, 'Проверьте номер партии и ответы.') from exc
+        except OSError as exc:
+            raise HTTPException(503, 'Журнал ответов временно недоступен.') from exc
 
     @app.post('/api/decisions')
     def decisions(data: dict,ack:bool=False):
