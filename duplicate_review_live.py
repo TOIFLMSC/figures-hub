@@ -208,7 +208,7 @@ class Review:
         c.row_factory=sqlite3.Row
         return closing(c)
 
-    def submit_category(self,c,spec,choice,note):
+    def submit_category(self,c,spec,choice,note,*,blind=False):
         try:current=storage.get(c,nsfw_policy.REVIEW_KIND,spec['review_id'])
         except LookupError:return None
         if not current or current['state']!='pending' or not queue.matches_category(c,current,spec):
@@ -226,7 +226,8 @@ class Review:
         finally:
             c.execute('RELEASE category_review')
         detail='Категория подтверждена.' if choice=='adult' else 'Исключено из категории.'
-        detail+=shadow_summary(result.get('shadow'),choice)
+        if not blind:
+            detail+=shadow_summary(result.get('shadow'),choice)
         return 'applied',detail
 
     def submit(self, decisions, acknowledge=False):
@@ -356,10 +357,18 @@ class Review:
                     continue
                 if case_id in archived:continue
                 if self.specs[case_id].get('kind')=='nsfw':
-                    result=self.submit_category(c,self.specs[case_id],choice,note)
+                    blind=bool(index and index.questions[case_id]['route']=='control')
+                    independent=bool(index and index.questions[case_id].get('independent_sample'))
+                    result=self.submit_category(c,self.specs[case_id],choice,note,blind=blind)
+                    if independent and choice!='uncertain' and (not result or result[0]!='applied'):
+                        raise ValueError(result[1] if result else 'Сверка изменилась. Обновите страницу.')
                     if result is not None:
                         status,detail=result
-                        c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',(case_id,'[]',choice,note,status,detail,now()))
+                        updated=now()
+                        c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',(case_id,'[]',choice,note,status,detail,updated))
+                        if independent:
+                            import category_sample
+                            category_sample.record(c,case_id,choice,updated)
                     continue
                 learning.predict_before_answer(c,case_id,model)
                 c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',

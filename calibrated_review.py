@@ -62,6 +62,12 @@ def family_rows(group):
             if item['kind'] == 'family' and item['case_id'] in group['sample']]
 
 
+def family_controls(c):
+    """Identify older frozen rows by the signed nightly plan, without rewriting the journal."""
+    return {row['id'] for plan in nightly.active_plans(c) if plan.get('policy') == batch.CALIBRATED_POLICY
+            for group in plan['groups'] for row in family_rows(group)}
+
+
 def journal(folder):
     path = Path(folder) / 'nsfw-retrained-audit.sqlite'
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=10)) as c:
@@ -82,7 +88,8 @@ def publish_sample(folder, plan):
     import nsfw_retrained_audit as audit
     audit.configure()
     review = family_live_review.FamilyReview(audit.RetrainedAudit(folder))
-    review.append_followup(dict(rows=rows, created=plan['created'], dataset_captured=plan['category_captured']),
+    review.append_followup(dict(rows=[dict(row, blind_control=True) for row in rows],
+                                created=plan['created'], dataset_captured=plan['category_captured']),
                            {row['id'] for row in rows})
 
 

@@ -66,7 +66,7 @@ class PairedControls(TestCase):
             spec=dict(id='case',kind='nsfw',keys=[],review_id=rid,review_key=row['key'],cycle=cycle,evidence_revision=evidence,media_revision=media)
             p=dict(case_id='case',kind='nsfw',review_id=rid,key=row['key'],decision='adult',cycle=cycle,evidence=evidence,media=media,
                    input=inp,source_signatures=[nsfw_policy.model_signature(c,row['item'])])
-            spec.update(html='<div class="cards"></div>',media_ready=True)
+            spec.update(html='<p class="reason">Оценка модели 98%</p><div class="cards"></div>',media_ready=True)
             p.update(confidence=.98)
             plan=dict(models=['base'],created=now(),policy=batch_review.CALIBRATED_POLICY,groups=[dict(id='trial',sample=['case'],proposals=[p])])
             storage.remember(c,'review-batch-plan:test',dict(authorized=True,plan=plan,signature=duplicate_review_pilot.pilot_signature(plan)))
@@ -75,11 +75,19 @@ class PairedControls(TestCase):
             trial=dict(entries={'f':entry},created=0)
         review=Review(db,dict(cases=[spec]))
         with storage.db(db,read_only=True) as c:
-            question=review.questions(c,dict(cases=[spec])).questions['case']
+            index=review.questions(c,dict(cases=[spec]))
+            question=index.questions['case']
         self.assertEqual(question['route'],'control')
+        card=index.cards['case']['html']
+        self.assertIn('пакет 1 · позиция 1/1', card)
+        self.assertNotIn('98%', card)
+        self.assertNotIn('Оценка модели', card)
+        self.assertNotIn('Подтвердить категорию (взрослая фигурка)', card)
         with self.assertRaises(ValueError):
             review.submit({'case':dict(decision='excluded',note='owner')})
-        review.submit({'case':dict(decision='excluded',note='owner',question_revision=question['revision'])})
+        with patch.object(nsfw_shadow, 'record_owner_decision', return_value=[dict(model='base',prediction='adult')]):
+            saved=review.submit({'case':dict(decision='excluded',note='owner',question_revision=question['revision'])})
+        self.assertNotIn('модел',saved['case']['detail'])
         with storage.db(db) as c:
             selected=race.controls(c,trial,[['base']])
             self.assertEqual(race.controls(c,trial,[['different']]),{})
@@ -129,7 +137,7 @@ class PairedControls(TestCase):
         new=rel.remember(root,dict(models=models[1]),dict(against=old,revision=race.stamp(root)))
         trial=race.begin(root)
         labels={str(i):i%2 for i in range(20)}
-        trial['entries']={k:dict(at='1',row={},scores=[0,v]) for k,v in labels.items()}
+        trial['entries']={k:dict(at='1',row={'id':int(k)},scores=[0,v]) for k,v in labels.items()}
         rel.save(root/race.STATE,trial)
         with patch.object(race,'votes',return_value=labels),patch.object(race,'pending_rows',return_value=([],{})),patch.object(race,'independent',return_value={k:k for k in labels}):
             self.assertEqual(race.check(data)['state'],'passed')

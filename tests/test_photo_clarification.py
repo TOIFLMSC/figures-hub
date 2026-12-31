@@ -169,13 +169,10 @@ class PhotoTests(TestCase):
 
     def test_control_never_shows_cached_advice_from_an_ordinary_question(self):
         import photo_advice
-        permit = dict(characters={'Hero': 'Hero'}, files=self.files[:1])
-        (self.folder / photo_advice.PERMITS).write_text(
-            json.dumps({photo_advice.source(self.a): permit}), encoding='utf-8')
         with storage.db(self.path) as c:
             index, _ = self.review.current_questions(c)
             album = index.photos['AB']['album']
-            storage.remember(c, photo_advice._key(album, permit), {self.files[0]: 'other'})
+            storage.remember(c, photo_advice._key(album), {self.files[0]: 'other'})
         ordinary = self.review.live_questions(set())
         self.assertIn('Подсказка Sol', ordinary['cases'][0]['html'])
         saved = dict(self.spec, html=ordinary['cases'][0]['html'])
@@ -222,6 +219,9 @@ class PhotoTests(TestCase):
         self.assertEqual(result['controls'], ['AB'])
         self.assertIn('data-step="comparison"', result['cases'][0]['html'])
         self.assertIn('pilot-proposal', result['cases'][0]['html'])
+        self.assertNotIn('97%', result['cases'][0]['html'])
+        self.assertNotIn(queue.IDENTITY_OPTIONS['distinct'], result['control_banners']['AB'])
+        self.assertNotIn('97%', result['control_banners']['AB'])
         self.assertFalse(self.review.state())
         self.assertEqual(self.review.submit({'AB': {'decision': 'distinct',
             'question_revision': result['question_revisions']['AB']}}, acknowledge=True)['AB']['status'], 'waiting')

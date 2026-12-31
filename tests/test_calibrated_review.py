@@ -11,6 +11,30 @@ import storage
 
 
 class CalibratedReviewTests(TestCase):
+    def test_family_control_is_blind_but_regular_pilot_keeps_its_forecast(self):
+        row = dict(id='F', previous='pending', decision='adult', confidence=.98,
+                   method='gallery-adult', variants=2, card_html='<article>Family</article>',
+                   provisional_adult=True)
+        group = cal.make_group([dict(case_id='F', kind='family', decision='adult', row=row)], 3, 'sample')
+        actual = dict(cal.family_rows(group)[0], number=7)
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        storage.setup(folder/'personal.sqlite')
+        plan = dict(policy=batch.CALIBRATED_POLICY, groups=[group])
+        with storage.db(folder/'personal.sqlite') as c:
+            storage.remember(c, cal.nightly.REGISTRY, dict(plans=['p']))
+            storage.remember(c, 'review-batch-plan:p', dict(
+                authorized=True, plan=plan, signature=cal.pilot.pilot_signature(plan)))
+        card = cal.family_live_review.FamilyReview.render_specs([actual], 9, folder)[0]['html']
+        self.assertIn('Семейство 7 из 9', card)
+        self.assertIn('Пакет 1/1 · Карточка 1 из 1', card)
+        self.assertNotIn('Новый прогноз', card)
+        self.assertNotIn('Взрослая версия', card)
+        self.assertNotIn('Взрослая категория', card)
+        new = dict(actual, blind_control=True)
+        self.assertNotIn('Новый прогноз', cal.family_live_review.FamilyReview.render_specs([new], 9)[0]['html'])
+        pilot = dict(row, number=1, previous='excluded', method='mixed')
+        self.assertIn('Новый прогноз', cal.family_live_review.FamilyReview.render_specs([pilot], 1)[0]['html'])
+
     def test_thresholds_and_abstention(self):
         required = {'a', 'b', 'c', 'd'}
         def prediction(values):

@@ -352,6 +352,7 @@ def register_controls(data, *, manual=False, existing_only=False, report=None, r
     import duplicate_review_queue as queue
     import pending_family_batch as batch
     import nsfw_retrained_audit as retrained
+    import storage
     from family_live_review import FamilyReview
     from domain import now
 
@@ -395,7 +396,15 @@ def register_controls(data, *, manual=False, existing_only=False, report=None, r
     if groups:
         retrained.configure();review=FamilyReview(retrained.RetrainedAudit(data))
         plan=dict(id='nightly-family-'+secrets.token_hex(6),created=now(),dataset_captured=report['dataset_captured'],review_only=True,groups=groups)
-        result['plan']=plan['id'];result['registered']=batch.register(review,plan)
+        # A category check may have reserved an individual case during preflight.
+        # Keep the catalogue write barrier until the separate family journal is committed.
+        with storage.db(data/'personal.sqlite') as c:
+            _,blocked,_=nightly.reserved(c)
+            if any(blocked.intersection(row['review_ids']) or
+                   any(storage.get(c,'nsfw_reviews',rid)['state']!='pending' for rid in row['review_ids'])
+                   for row in accepted):
+                raise ValueError('Состав очереди изменился во время подготовки семейства.')
+            result['plan']=plan['id'];result['registered']=batch.register(review,plan)
         review.render(retrained.audit.PORT)
     filename='nightly-family-manual-preflight.json' if manual else 'nightly-family-control-preflight.json'
     visual.atomic_json(workspace/filename,result)

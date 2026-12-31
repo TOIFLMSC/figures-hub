@@ -213,9 +213,25 @@ class LiveReviewTests(TestCase):
         self.assertEqual(result['controls'],['AB','BC'])
         self.assertEqual([item['id'] for item in result['cases']],['BC'])
         self.assertIn('2 из 3',result['cases'][0]['html'])
+        self.assertNotIn('90%',result['control_banners']['AB'])
+        self.assertNotIn('Одна комплектация',result['control_banners']['AB'])
+        self.assertNotIn('90%',result['cases'][0]['html'])
+        self.assertNotIn('Одна комплектация',result['cases'][0]['html'])
         self.assertIn('Bookari NSFW 18+ · Telegram</a> · 12 500 JPY',result['cases'][0]['html'])
         self.assertIn('Цена неизвестна',review.specs['BC']['html'])
         self.assertEqual(review.live_controls({'AB','BC'})['cases'],[])
+        import unified_review
+        folder=self.path.parent
+        (folder/'duplicate-review-current.json').write_text(json.dumps(review.manifest),'utf-8')
+        proposals=[dict(case_id=cid,keys=review.cases[cid],algorithm=dict(decision='same',reason='Пилот'))
+                   for cid in ('AB','AC')]
+        with storage.db(self.path) as c:
+            storage.remember(c,'duplicate-pilot-report:test',pilot_signature(proposals))
+        with storage.db(self.path,read_only=True) as c, closing(sqlite3.connect(folder/'nsfw-retrained-audit.sqlite')) as audit:
+            cards,_=unified_review.current_cases(folder,[],c,audit,[dict(id='test',proposals=proposals)])
+        html={card['id']:card['html'] for card in cards}
+        self.assertNotIn('Пилот',html['AB'])
+        self.assertIn('Пилот',html['AC'])
         with patch('review_priority.ranks',return_value={self.keys[0]:2,self.keys[1]:2,self.keys[2]:0}):
             result=review.live_controls({'AB','BC'})
             self.assertEqual(result['controls'],['BC','AB'])

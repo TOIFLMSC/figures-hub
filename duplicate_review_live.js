@@ -435,7 +435,7 @@ async function refreshControls(){
         && !confirmed[card.dataset.id]).map(card=>card.dataset.id);
     for(const entry of incoming.cases){
         const old=caseById(entry.id);
-        if(!old||confirmed[entry.id]||old.dataset.signedPilot&&!entry.html.includes('data-step='))continue;
+        if(!old||confirmed[entry.id]||old.dataset.signedPilot&&!active.has(entry.id)&&!entry.html.includes('data-step='))continue;
         const sameQuestion=old.dataset.questionRevision===incoming.question_revisions?.[entry.id];
         const sameManual=old.dataset.signedPilot==='true' ||
             (old.dataset.manualRevision||'')===(incoming.manual_revisions?.[entry.id]||'');
@@ -445,7 +445,7 @@ async function refreshControls(){
         const fresh=template.content.firstElementChild;
         if(!fresh?.classList.contains('case')||fresh.dataset.id!==entry.id)throw new Error('Карточка сверки изменилась');
         // The signed page owns this flag even when the ordinary manifest has no pilot marker.
-        if (old.dataset.signedPilot==='true') {
+        if (old.dataset.signedPilot==='true' && !active.has(entry.id)) {
             fresh.dataset.signedPilot='true';
             for (const hint of fresh.querySelectorAll('.photo-advice')) {
                 hint.textContent='';
@@ -470,7 +470,7 @@ async function refreshControls(){
             retireManualDraft(id,local[id]);
         }
         card.dataset.questionRevision=questionRevision;
-        if(card.dataset.signedPilot)continue;
+        if(card.dataset.signedPilot && !active.has(id))continue;
         card.dataset.nightlyControl=String(active.has(id));
         card.dataset.manualReview=String(manual.has(id));
         const revision=incoming.manual_revisions?.[id]||'';
@@ -480,14 +480,18 @@ async function refreshControls(){
         card.dataset.manualRevision=revision;
         if(manual.has(id))card.querySelector('.pilot-proposal')?.remove();
         const banner=incoming.control_banners?.[id];
-        if(active.has(id)&&banner&&card.dataset.step!=='photos'&&card.dataset.step!=='waiting'){
+        if(active.has(id)&&card.dataset.step!=='photos'&&card.dataset.step!=='waiting'){
             let proposal=card.querySelector('.pilot-proposal');
-            if(!proposal){
+            if(!banner && incoming.control_banners)proposal?.remove();
+            if(banner && !proposal){
                 proposal=document.createElement('div');
                 proposal.className='pilot-proposal';
                 card.querySelector('.cards').before(proposal);
             }
-            if(proposal.innerHTML!==banner)proposal.innerHTML=banner;
+            if(banner && proposal.innerHTML!==banner)proposal.innerHTML=banner;
+            const reason=card.querySelector('.reason');
+            if(reason && !card.dataset.step)reason.textContent='Контрольная выборка.';
+            card.querySelectorAll('.photo-advice').forEach(hint=>hint.remove());
         }
         if(manual.has(id)&&card.querySelector('.reason')&&!card.querySelector('.manual-reason')){
             const message=document.createElement('p');
@@ -495,7 +499,10 @@ async function refreshControls(){
             message.textContent=revision.startsWith('ordinary-')?'Ручная сверка':'Ручная сверка · для автоматического решения недостаточно данных.';
             card.querySelector('.reason').before(message);
         }
-        if(active.has(id))card.querySelector('.manual-reason')?.remove();
+        if(active.has(id)){
+            card.querySelector('.manual-reason')?.remove();
+            searchText.set(card,card.textContent.toLowerCase());
+        }
     }
     if(incoming.cases.length)lastStateRefresh=-Infinity;
 }
