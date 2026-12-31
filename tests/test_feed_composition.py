@@ -6,12 +6,15 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import codex_bridge
+import albums
 import feed_composition
 import feed_queue
 import nsfw_policy
+import review_media
+import vk_dataset
 import storage as s
 import worker
-from domain import Settings, digest, dispatch_origin, now
+from domain import Item, Settings, digest, dispatch_origin, now
 
 
 STANDARD = """Стандартная версия
@@ -79,6 +82,13 @@ class FeedCompositionTests(TestCase):
 
     def listings(self, c):
         return [json.loads(row[0]) for row in c.execute('SELECT value FROM listings ORDER BY lot')]
+
+    def simulate_legacy_conflict(self, c, item, **changes):
+        """A historical inconsistency can predate the current write guard."""
+        changed = dict(item, **changes)
+        with self.assertRaises(ValueError):
+            s.store_item(c, changed.copy())
+        c.execute('UPDATE listings SET value=? WHERE lot=?', (s.dump(changed), item['lot']))
 
     def test_approved_dlc_preserves_standard_without_enrolling_it_or_sending_an_alert(self):
         self.run_feed([self.adult, self.standard])
@@ -225,6 +235,297 @@ class FeedCompositionTests(TestCase):
             self.assertFalse(feed_composition.read(c, self.post)['verified_variants'])
             self.assertEqual(len(s.rows(c, 'nsfw_reviews')), 1)
 
+    def mixed_post(self):
+        self.post['text'] = """Предзаказ открыт
+Производитель: Studio
+Источник: Story
+Масштаб: 1/6
+Персонаж: Hero
+Артикул: 54321
+Высота: 46,5 см
+Персонаж: Other
+Артикул: 54322
+Высота: 42 см
+Цена за одну фигурку: 32 900 ₽
+Депозит: 13 200 ₽"""
+        hero = dict(self.adult, name='Hero', variant='', height_cm=46.5, evidence='Артикул 54321',
+                    query_match=True, image='https://images.example/1', gallery_urls=['https://images.example/1'])
+        other = dict(hero, name='Other', model_family='Other', character='Other', height_cm=42,
+                     evidence='Артикул 54322', nsfw_status='review', nsfw_reason='Персонажу 17 лет')
+        return hero, other
+
+    def check_mixed_post(self):
+        with s.db(self.path) as c:
+            report = feed_composition.read(c, self.post)
+            self.assertFalse(report['complete'])
+            self.assertTrue(report['category_restriction'])
+            self.assertEqual([p['state'] for p in report['products']], ['matched', 'restricted'])
+            self.assertEqual([offer['character'] for offer in report['offers']], ['Hero'])
+            self.assertNotIn('Other', json.dumps(report))
+            self.assertNotIn('54322', json.dumps(report))
+            self.assertFalse(s.rows(c, 'nsfw_reviews'))
+            self.assertFalse(c.execute("SELECT 1 FROM notices WHERE status!='База'").fetchone())
+            self.assertFalse(c.execute("SELECT 1 FROM albums WHERE files!='[]'").fetchone())
+            saved, = self.listings(c)
+            self.assertEqual(saved['character'], 'Hero')
+            self.assertEqual(saved['photo_scope'], 'shared')
+            self.assertFalse(saved['gallery_urls'])
+            self.assertFalse(saved['image'])
+            context = feed_composition.review_context(c, self.url, source_fingerprint=digest(self.post['text']))
+            self.assertEqual(context, dict(product_count=2, mixed_reason='multiple_products',
+                                           price_scope='unit', restricted_count=1))
+            self.assertEqual(feed_composition.review_context(c, self.url), context)
+            self.assertIsNone(feed_composition.review_context(c, self.url, source_fingerprint='previous'))
+            s.remember(c, feed_queue.latest_key(self.post), 'new revision')
+            self.assertIsNone(feed_composition.review_context(c, self.url))
+
+    def test_mixed_feed_restricts_age_before_reviews_and_preserves_the_price(self):
+        hero, other = self.mixed_post()
+        self.run_feed([other, hero])
+        self.check_mixed_post()
+
+    def test_mixed_initial_search_respects_owner_veto_before_reviews(self):
+        hero, other = self.mixed_post()
+        other['nsfw_reason'] = 'Требуется подтверждение'
+        with s.db(self.path) as c:
+            s.remember(c, 'nsfw:veto:' + nsfw_policy.identity(other), 'Запрет владельца')
+        self.run_single('interests', 'NSFW', [hero, other])
+        self.check_mixed_post()
+
+    def test_mixed_feed_keeps_boundaries_when_extractor_skips_one_item(self):
+        hero, _ = self.mixed_post()
+        self.run_feed([hero])
+        with s.db(self.path) as c:
+            report = feed_composition.read(c, self.post)
+            self.assertFalse(report['complete'])
+            self.assertEqual([p['state'] for p in report['products']], ['matched', 'unresolved'])
+            self.assertEqual(self.listings(c)[0]['photo_scope'], 'shared')
+            self.assertFalse(feed_composition.reusable(c, self.post, [self.q]))
+            self.assertFalse(c.execute("SELECT 1 FROM notices WHERE status!='База'").fetchone())
+
+    def test_mixed_feed_preserves_the_restricted_boundary_on_partial_replay(self):
+        hero, other = self.mixed_post()
+        self.run_feed([hero, other])
+        self.run_feed([hero], repeat=True)
+        with s.db(self.path) as c:
+            report = feed_composition.read(c, self.post)
+            self.assertEqual([p['state'] for p in report['products']], ['matched', 'restricted'])
+            self.assertEqual(feed_composition.review_context(c, self.url)['restricted_count'], 1)
+            self.assertEqual(len(self.listings(c)), 1)
+
+    def test_rebuild_without_a_price_keeps_existing_single_offer_and_its_interest(self):
+        hero, _ = self.mixed_post()
+        self.run_feed([hero])
+        with s.db(self.path) as c:
+            original = self.listings(c)
+            matches = list(c.execute('SELECT * FROM matches'))
+            self.assertEqual(len(matches), 1)
+        self.post = dict(self.post, text=self.post['text'].split('Цена за одну')[0])
+        job = self.run_feed([], replay=True)
+        with s.db(self.path) as c:
+            report = feed_composition.read(c, self.post)
+            self.assertFalse(report['complete'])
+            self.assertFalse(job['rebuild_coverage_complete'])
+            self.assertEqual(self.listings(c), original)
+            self.assertEqual(list(c.execute('SELECT * FROM matches')), matches)
+
+    def test_mixed_verified_composition_survives_partial_replay(self):
+        hero, other = self.mixed_post()
+        other.update(nsfw=False, nsfw_status='', nsfw_reason='', interest_ids=[])
+        self.run_feed([hero, other])
+        with s.db(self.path) as c:
+            self.assertTrue(feed_composition.read(c, self.post)['complete'])
+            original = self.listings(c)
+        self.run_feed([hero], repeat=True)
+        with s.db(self.path) as c:
+            report = feed_composition.read(c, self.post)
+            self.assertTrue(report['complete'])
+            self.assertFalse(report['last_attempt']['complete'])
+            self.assertEqual(len(report['offers']), 2)
+            self.assertEqual(self.listings(c), original)
+
+    def test_mixed_feed_does_not_leak_a_rejected_neighbour_through_another_offer(self):
+        hero, other = self.mixed_post()
+        self.post['text'] += '\nБонус за предзаказ: открытка Other'
+        hero['evidence'] += '. Другой товар Other запрещён'
+        self.run_feed([hero, other])
+        with s.db(self.path) as c:
+            report = feed_composition.read(c, self.post)
+            self.assertFalse(report['offers'])
+            self.assertNotIn('Other', json.dumps(report))
+            self.assertFalse(self.listings(c))
+
+    def test_explicit_set_only_survives_as_a_single_seller_offer(self):
+        hero, _ = self.mixed_post()
+        self.post['text'] = self.post['text'].replace('за одну фигурку', 'за комплект')
+        bundle = dict(hero, name='Парный набор', character='Hero и Other', variant='Парный набор',
+                      height_cm=None, evidence='Артикул 54321 и артикул 54322')
+        self.run_feed([bundle])
+        with s.db(self.path) as c:
+            report = feed_composition.read(c, self.post)
+            self.assertTrue(report['complete'])
+            self.assertEqual(report['price_scope'], 'set')
+            self.assertEqual([d['character'] for d in self.listings(c)], ['Hero и Other'])
+            self.assertIsNone(feed_composition.review_context(c, self.url))
+
+    def test_mass_sale_is_excluded_before_any_composition_or_matching(self):
+        hero, _ = self.mixed_post()
+        self.post['text'] = """Распродажа
+Alice от Studio 1
+Артикул: 12345
+Bob от Studio 2
+Артикул: 23456
+Rose от Studio 3
+Артикул: 34567
+Цена за одну фигурку: 32 900 ₽"""
+        self.run_feed([hero])
+        self.invoke.assert_not_called()
+        with s.db(self.path) as c:
+            self.assertIsNone(feed_composition.read(c, self.post))
+            self.assertIsNone(feed_composition.review_context(c, self.url))
+            self.assertFalse(self.listings(c))
+
+    def test_mixed_telegram_album_is_cached_once_for_source_attribution_only(self):
+        hero, other = self.mixed_post()
+        self.run_feed([hero, other])
+        blobs = [b'\xff\xd8\xff\xe0image' + bytes([i]) + b'\xff\xd9' for i in range(6)]
+        with patch.object(albums.tg, 'album', return_value=blobs) as fetch:
+            self.assertTrue(albums.process(self.path))
+            self.assertFalse(albums.process(self.path))
+            fetch.assert_called_once_with(self.source, 1, expected_fingerprint=digest(self.post['text']))
+        with s.db(self.path) as c:
+            saved, = self.listings(c)
+            files = feed_composition.source_album(c, self.url, source_fingerprint=digest(self.post['text']))
+            self.assertEqual(files, [albums.cache(self.path.parent, blob) for blob in blobs])
+            self.assertFalse(feed_composition.source_album(c, self.url, source_fingerprint='previous'))
+            s.remember(c, review_media.key(saved), dict(files=files))
+            self.assertFalse(review_media.cached_files(c, saved))
+            self.assertFalse(review_media.original_files(c, saved, self.path.parent))
+            self.assertIsNone(review_media.listing_cache_candidate(c, saved['lot']))
+            self.assertFalse(c.execute("SELECT 1 FROM albums WHERE files!='[]' OR retry IS NOT NULL").fetchone())
+            s.remember(c, feed_queue.latest_key(self.post), 'new revision')
+            self.assertFalse(feed_composition.source_album(c, self.url, source_fingerprint=digest(self.post['text'])))
+        self.assertEqual(albums.for_delivery(self.path, saved['lot']), [])
+
+    def test_mixed_telegram_album_cannot_bind_after_concurrent_revision_change(self):
+        hero, other = self.mixed_post()
+        self.run_feed([hero, other])
+
+        def changed(*args, **kwargs):
+            with s.db(self.path) as c:
+                s.remember(c, feed_queue.latest_key(self.post), 'new revision')
+            return [b'\xff\xd8\xff\xe0image' + bytes([i]) + b'\xff\xd9' for i in range(6)]
+
+        with patch.object(albums.tg, 'album', side_effect=changed):
+            self.assertTrue(albums.process(self.path))
+            self.assertFalse(albums.process(self.path))
+        with s.db(self.path) as c:
+            self.assertFalse(c.execute("SELECT 1 FROM albums WHERE files!='[]'").fetchone())
+            self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key LIKE 'feed-composition-media:%'").fetchone())
+
+    def test_mixed_telegram_album_rechecks_photo_ids_even_if_the_caption_did_not_change(self):
+        hero, other = self.mixed_post()
+        self.run_feed([hero, other])
+        edited = dict(self.post, photo_ids=list(range(10, 16)))
+        old_blobs = [b'\xff\xd8\xff\xe0old' + bytes([i]) + b'\xff\xd9' for i in range(6)]
+        new_blobs = [b'\xff\xd8\xff\xe0new' + bytes([i]) + b'\xff\xd9' for i in range(6)]
+
+        def changed(*args, **kwargs):
+            with s.db(self.path) as c:
+                original = self.listings(c)
+                s.remember(c, feed_queue.latest_key(edited), worker.discovery.fingerprint(edited))
+                feed_composition.stage(c, edited, [hero, other], [self.q])
+                self.assertEqual(self.listings(c), original)
+            return old_blobs
+
+        with patch.object(albums.tg, 'album', side_effect=changed) as fetch:
+            self.assertTrue(albums.process(self.path))
+            with s.db(self.path) as c:
+                self.assertFalse(feed_composition.source_album(c, self.url, source_fingerprint=digest(edited['text'])))
+                self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key LIKE 'feed-composition-media:%'").fetchone())
+            fetch.side_effect = None
+            fetch.return_value = new_blobs
+            self.assertTrue(albums.process(self.path))
+            self.assertFalse(albums.process(self.path))
+            self.assertEqual(fetch.call_count, 2)
+        with s.db(self.path) as c:
+            files = feed_composition.source_album(c, self.url, source_fingerprint=digest(edited['text']))
+            self.assertEqual(files, [albums.cache(self.path.parent, blob) for blob in new_blobs])
+
+    def test_mixed_reimport_keeps_historical_album_but_blocks_unconfirmed_delivery(self):
+        hero, other = self.mixed_post()
+        blobs = [b'\xff\xd8\xff\xe0old' + bytes([i]) + b'\xff\xd9' for i in range(6)]
+        files = [albums.cache(self.path.parent, blob) for blob in blobs]
+        saved = Item.model_validate(dict(hero, source_url=self.source, source_fingerprint=digest(self.post['text']),
+                                         source_photo_count=6, shop_id=self.shop['id'])).normalized()
+        with s.db(self.path) as c:
+            s.store_item(c, saved)
+            albums.attach(c, saved['lot'], files)
+        self.assertEqual(albums.for_delivery(self.path, saved['lot']), blobs)
+        self.run_feed([hero, other])
+        self.assertFalse(albums.for_delivery(self.path, saved['lot'], include_promotional=True))
+        with s.db(self.path) as c:
+            self.assertEqual(json.loads(c.execute('SELECT files FROM albums WHERE lot=?', (saved['lot'],)).fetchone()[0]),
+                             files)
+
+    def mixed_vk_post(self):
+        hero, other = self.mixed_post()
+        self.source = 'https://vk.ru/example_shop'
+        self.url = 'https://vk.ru/wall-123_42'
+        self.post.pop('photo_ids')
+        self.post.update(url=self.url, source=self.source, origin='browser-visible', observed=now(),
+                         images=['https://sun1.userapi.com/one.jpg', 'https://sun1.userapi.com/two.jpg'])
+        self.shop.update(sources=[dict(url=self.source, role='Все данные')])
+        with s.db(self.path) as c:
+            s.save(c, 'shops', self.shop)
+        blobs = [b'\xff\xd8\xff\xe0image1\xff\xd9', b'\xff\xd8\xff\xe0image2\xff\xd9']
+        with patch.object(worker.vk_bridge, 'album', return_value=blobs) as fetch:
+            self.run_feed([dict(hero, url=self.url), dict(other, url=self.url)])
+            self.assertFalse(review_media.process_listing_vk(self.path))
+            fetch.assert_called_once()
+        return hero, other, blobs
+
+    def check_mixed_vk_change(self, selection):
+        self.mixed_vk_post()
+        fingerprint = digest(self.post['text'])
+        with s.db(self.path) as c:
+            vk_dataset.enrich_observation(c, self.post)
+            files = feed_composition.source_album(c, self.url, source_fingerprint=fingerprint)
+            self.assertEqual(len(files), 2)
+            vk_dataset.enrich_observation(c, dict(self.post, images=self.post['images'][selection]))
+            self.assertFalse(feed_composition.source_album(c, self.url, source_fingerprint=fingerprint))
+            self.assertFalse(self.listings(c)[0]['gallery_urls'])
+
+    def test_mixed_vk_observation_rechecks_order_before_merging(self):
+        self.check_mixed_vk_change(slice(None, None, -1))
+
+    def test_mixed_vk_observation_rechecks_missing_frames_before_merging(self):
+        self.check_mixed_vk_change(slice(1))
+
+    def test_mixed_vk_gallery_only_enters_the_source_attribution_cache(self):
+        hero, other, blobs = self.mixed_vk_post()
+        with s.db(self.path) as c:
+            saved, = self.listings(c)
+            self.assertFalse(saved['image'])
+            self.assertFalse(saved['gallery_urls'])
+            self.assertFalse(c.execute("SELECT 1 FROM albums WHERE files!='[]'").fetchone())
+            files = feed_composition.source_album(c, self.url, source_fingerprint=digest(self.post['text']))
+            self.assertEqual(files, [albums.cache(self.path.parent, blob) for blob in blobs])
+            s.remember(c, 'photo-assignment:' + saved['lot'], [files[0]])
+            albums.attach(c, saved['lot'], [files[0]])
+            vk_dataset.enrich_observation(c, dict(self.post, images=self.post['images'] +
+                                                 ['https://sun1.userapi.com/third.jpg']))
+            self.assertFalse(feed_composition.source_album(c, self.url, source_fingerprint=digest(self.post['text'])))
+            self.assertFalse(self.listings(c)[0]['gallery_urls'])
+            self.assertEqual(s.meta(c, 'photo-assignment:' + saved['lot']), [files[0]])
+            self.assertEqual(json.loads(c.execute('SELECT files FROM albums').fetchone()[0]), [files[0]])
+        with patch.object(worker.vk_bridge, 'album', return_value=blobs):
+            self.run_feed([dict(hero, url=self.url), dict(other, url=self.url)], repeat=True)
+        with s.db(self.path) as c:
+            self.assertFalse(self.listings(c)[0]['gallery_urls'])
+            self.assertEqual(s.meta(c, 'photo-assignment:' + saved['lot']), [files[0]])
+            self.assertEqual(json.loads(c.execute('SELECT files FROM albums').fetchone()[0]), [files[0]])
+
     def test_partial_result_does_not_bind_an_inbox_repost_automatically(self):
         with s.db(self.path) as c:
             c.execute("INSERT INTO forum_inbox(id,album,url,state) VALUES(1,'1',?,'Ожидает')", (self.url,))
@@ -261,7 +562,7 @@ class FeedCompositionTests(TestCase):
             self.assertEqual(len(report['stored_lots']), 2)
             self.assertEqual(len(report['matches'][str(self.q['id'])]), 1)
             item = next(d for d in self.listings(c) if not d['nsfw'])
-            s.store_item(c, dict(item, deposit=10000))
+            self.simulate_legacy_conflict(c, item, deposit=10000)
             self.assertFalse(feed_composition.read(c, self.post)['stored_complete'])
             s.remember(c, 'nsfw:veto:' + nsfw_policy.identity(self.standard), 'Запрет')
             self.assertIsNone(feed_composition.read(c, self.post))
@@ -336,7 +637,7 @@ class FeedCompositionTests(TestCase):
             old = next(d for d in self.listings(c) if not d['nsfw'])
             c.execute('UPDATE family_members SET manual=1 WHERE edition=?', (old['key'],))
             self.assertFalse(feed_composition.reusable(c, self.post, [self.q]))
-            s.store_item(c, dict(old, nsfw_status='review', nsfw_reason='Имя относится к персонажу 16 лет'))
+            self.simulate_legacy_conflict(c, old, nsfw_status='review', nsfw_reason='Имя относится к персонажу 16 лет')
             self.assertFalse(feed_composition.read(c, self.post)['stored_complete'])
 
     def test_no_extra_synthetic_row_from_excluded_offer(self):

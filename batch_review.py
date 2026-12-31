@@ -310,7 +310,9 @@ def stable_category(c,row,proposal,folder,identities,input_ids,source_items):
             not ((proposal.get('text_agreement') or proposal.get('method')=='gallery-adult')
                  and proposal['decision']=='adult' and adult_age_conflict(row)) and
             sorted({nsfw_policy.model_signature(c,d) for d in row.get('items',[row['item']])})==proposal['source_signatures'] and
-            nsfw_shadow.current_revision(c,row,folder,identities,input_ids,source_items)==tuple(proposal[k] for k in ('cycle','evidence','media','input')))
+            nsfw_shadow.current_revision(c,row,folder,identities,input_ids,source_items)==tuple(proposal[k] for k in ('cycle','evidence','media','input'))
+            and nsfw_shadow.current_frame_guard(c,row,folder,proposal.get('forecasts',()),
+                                                proposal['decision'],input_ids,source_items))
 
 
 def independent_identity(c,manifest,groups,old):
@@ -612,7 +614,7 @@ def apply_group(folder,batch,*,revalidated=False):
                 continue
             if item['kind'] == 'family':
                 import calibrated_review
-                if not calibrated_review.valid_family(plan, item):
+                if not calibrated_review.valid_family(plan, item, folder):
                     stale.append(cid)
                 elif cid not in sample:
                     pending.append(item)

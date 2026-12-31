@@ -87,6 +87,32 @@ class RepostIdentityTests(TestCase):
                 self.check_saved(c, old['key'], old['lot'])
                 c.rollback()
 
+    def test_asuka_reversed_names_keep_the_same_offer_and_favorite(self):
+        heading = dict(self.heading, character='Asuka Langley / Аска Лэнгли', franchise='Evangelion',
+                       name='Статуя Asuka Langley - Evangelion от Forest Studio')
+        detail = dict(self.detail, character='Аска Лэнгли / Asuka Langley', franchise='Neon Genesis Evangelion',
+                      name='Asuka Langley 1/6')
+        self.post['text'] = self.post['text'].replace('Nova Ray / Нова Рэй', heading['character']).replace(
+            'Nova Ray', 'Asuka Langley')
+        for item in (heading, detail):
+            item['source_fingerprint'] = storage.digest(self.post['text'])
+        self.q.update(query='Asuka Langley', franchise='Evangelion')
+        with storage.db(self.path) as c:
+            storage.save(c, 'interests', self.q)
+            saved = self.ingest(c, heading)
+            c.execute("INSERT INTO forum_inbox(id,album,url,state) VALUES(1,'one',?,'Ожидает')", (self.url,))
+            review = dict(detail, nsfw=False, nsfw_status='review', nsfw_reason='Нужна сверка')
+            forum_inbox.commit(c, dict(id=1), [review], self.files, self.post)
+            storage.remember(c, 'photo-assignment:' + saved['lot'], self.files[:2])
+            row, = storage.rows(c, nsfw_policy.REVIEW_KIND)
+            nsfw_policy.decide(c, row['id'], 'adult', 'Подтверждено')
+        storage.setup(self.path)
+        with storage.db(self.path) as c:
+            for item in (detail, heading):
+                self.assertEqual(self.ingest(c, item)['lot'], saved['lot'])
+            self.check_saved(c, saved['key'], saved['lot'])
+            self.assertEqual(c.execute('SELECT edition FROM forum_inbox').fetchone()[0], saved['key'])
+
     def test_two_writers_see_the_latest_offer_inside_the_write_transaction(self):
         ready = Barrier(2)
         def write(item):

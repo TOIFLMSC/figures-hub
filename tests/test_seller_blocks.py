@@ -37,6 +37,160 @@ def item(**changes):
     return dict(base, **changes)
 
 
+class PublicationProducts(unittest.TestCase):
+    def setUp(self):
+        self.source = dict(url=post()['url'], date='2026-01-01', text="""Предзаказ открыт
+Производитель: Studio
+Источник: Story
+Масштаб: 1/6
+Персонаж: Hero
+Артикул: 54321
+Высота: 46,5 см
+
+Персонаж: Other
+Артикул: 54322
+Высота: 42 см
+
+Цена за одну фигурку: 21 600 ₽
+Депозит: 8 100 ₽""")
+        self.hero = item(variant='', price=21600, deposit=8100, height_cm=46.5, evidence='Артикул 54321')
+        self.other = dict(self.hero, character='Other', model_family='Other', height_cm=42,
+                          evidence='Артикул 54322')
+
+    def test_shared_quote_keeps_two_source_boundaries_even_with_one_offer(self):
+        report = local_extract.offer_coverage(self.source, [self.hero])
+        self.assertFalse(report['complete'])
+        self.assertFalse(report['verified_variants'])
+        self.assertEqual(report['mixed_reason'], 'multiple_products')
+        self.assertEqual(report['price_scope'], 'unit')
+        self.assertEqual(len(report['blocks']), 1)
+        quote = report['blocks'][0]
+        self.assertEqual((quote['kind'], quote['price'], quote['deposit'], quote['currency']),
+                         ('unit', 21600, 8100, 'RUB'))
+        first, second = report['products']
+        self.assertEqual([p['quote_indices'] for p in (first, second)], [[0], [0]])
+        self.assertEqual([first['state'], second['state']], ['matched', 'unresolved'])
+        self.assertEqual((first['article'], first['height_cm']), ('54321', 46.5))
+        self.assertNotIn('character', second)
+        self.assertNotIn('article', second)
+        for product, name in ((first, 'Hero'), (second, 'Other')):
+            start, end = product['span']
+            self.assertTrue(self.source['text'][start:end].startswith('Персонаж: '+name))
+            self.assertNotIn('Цена', self.source['text'][start:end])
+        self.assertFalse(local_extract.versioned_preorder(self.source, self.hero))
+        offers = [self.hero.copy()]
+        local_extract.recover_quotes({self.source['url']: self.source}, offers)
+        self.assertEqual(offers, [self.hero])
+
+    def test_seller_order_not_response_order_decides_product_identity(self):
+        report = local_extract.offer_coverage(self.source, [self.other, self.hero])
+        self.assertTrue(report['complete'])
+        self.assertFalse(report['verified_variants'])
+        self.assertEqual([p['article'] for p in report['products']], ['54321', '54322'])
+        for bad in (dict(self.other, evidence='Артикул 54321'), dict(self.other, height_cm=46.5),
+                    dict(self.other, deposit=7000), dict(self.other, character='Hero / Other')):
+            self.assertFalse(local_extract.offer_coverage(self.source, [self.hero, bad])['complete'])
+
+    def test_unlabelled_shared_price_is_not_evidence_of_a_sale_per_character(self):
+        source = dict(self.source, text=self.source['text'].replace('Цена за одну фигурку', 'Полная стоимость'))
+        self.assertIsNone(local_extract.extract(source, dict(name='Shop', id=1))[0])
+        report = local_extract.offer_coverage(source, [self.hero, self.other])
+        self.assertFalse(report['complete'])
+        self.assertEqual(report['price_scope'], 'unknown')
+        self.assertEqual(len(report['products']), 2)
+
+    def test_local_character_metadata_has_priority_over_a_shared_header(self):
+        text = self.source['text'].replace('Масштаб: 1/6\n', '')
+        text = text.replace('Персонаж: Hero', 'Персонаж: Hero\nМасштаб: 1/6')
+        text = text.replace('Персонаж: Other', 'Персонаж: Other\nМасштаб: 1/4\nСтудия: New\nТайтл: Other Story')
+        source = dict(self.source, text=text)
+        other = dict(self.other, scale='1/4', maker='New', franchise='Other Story')
+        report = local_extract.offer_coverage(source, [other, self.hero])
+        self.assertTrue(report['complete'])
+        self.assertEqual([p['scale'] for p in report['products']], ['1/6', '1/4'])
+        self.assertEqual([p['maker'] for p in report['products']], ['Studio', 'New'])
+        self.assertEqual([p['franchise'] for p in report['products']], ['Story', 'Other Story'])
+        for wrong in (dict(other, scale='1/6'), dict(other, maker='Studio'), dict(other, franchise='Story')):
+            self.assertFalse(local_extract.offer_coverage(source, [self.hero, wrong])['complete'])
+        self.assertFalse(local_extract.offer_coverage(source, [self.hero, self.other])['complete'])
+
+    def test_ambiguous_header_cannot_supply_a_shared_scale(self):
+        source = dict(self.source, text=self.source['text'].replace('Масштаб: 1/6', 'Масштаб: 1/6\nМасштаб: 1/4'))
+        report = local_extract.offer_coverage(source, [self.hero, self.other])
+        self.assertFalse(report['complete'])
+        self.assertFalse(any(p['state'] == 'matched' for p in report['products']))
+
+    def test_explicit_set_and_bonus_do_not_create_an_extra_individual_sale(self):
+        source = dict(self.source, text=self.source['text'] + '\nЦена за комплект: 40 000 ₽\n'
+                      'Бонус за предзаказ: открытка')
+        report = local_extract.offer_coverage(source, [self.hero, self.other])
+        self.assertFalse(report['complete'])
+        self.assertEqual(report['price_scope'], 'mixed')
+        self.assertEqual([(b['kind'], b['price']) for b in report['blocks']],
+                         [('unit', 21600), ('set', 40000), ('bonus', None)])
+        bundle = dict(self.hero, character='Hero и Other', variant='Парный набор',
+                      price=40000, deposit=None, height_cm=None, evidence='Артикул 54321 и артикул 54322')
+        report = local_extract.offer_coverage(source, [self.hero, self.other, bundle])
+        self.assertTrue(report['complete'])
+        self.assertEqual([p['quote_indices'] for p in report['products']], [[0, 1], [0, 1]])
+        self.assertIsNot(report['products'][0]['quote_indices'], report['products'][1]['quote_indices'])
+        self.assertFalse(local_extract.versioned_preorder(source, self.hero))
+        only_set = dict(self.source, text=self.source['text'].replace('за одну фигурку', 'за набор'))
+        report = local_extract.offer_coverage(only_set, [self.hero, self.other])
+        self.assertFalse(report['complete'])
+        self.assertEqual(report['price_scope'], 'set')
+        self.assertFalse(any(p['state'] == 'matched' for p in report['products']))
+
+    def test_set_only_is_one_sale_with_actual_named_members(self):
+        source = dict(self.source, text=self.source['text'].replace('за одну фигурку', 'за набор'))
+        bundle = dict(self.hero, character='Hero и Other', variant='Парный набор',
+                      height_cm=None, evidence='Артикул 54321 и артикул 54322')
+        report = local_extract.offer_coverage(source, [bundle])
+        self.assertTrue(report['complete'])
+        self.assertFalse(report['verified_variants'])
+        self.assertEqual([p['state'] for p in report['products']], ['set_member', 'set_member'])
+        self.assertEqual([p['quote_indices'] for p in report['products']], [[0], [0]])
+        self.assertFalse(local_extract.offer_coverage(source, [dict(bundle, character='Hero и Third')])['complete'])
+        self.assertFalse(local_extract.offer_coverage(source, [dict(bundle, character='Hero')])['complete'])
+
+    def test_empty_sales_do_not_confirm_unresolved_product_boundaries(self):
+        text = self.source['text'].split('Цена за одну')[0]
+        for tail in ('', 'Бонус за предзаказ: открытка'):
+            report = local_extract.offer_coverage(dict(self.source, text=text + tail), [])
+            self.assertFalse(report['complete'])
+            self.assertEqual([p['state'] for p in report['products']], ['unresolved', 'unresolved'])
+
+    def test_independent_quotes_do_not_swap_deposits_or_create_a_set(self):
+        text = self.source['text'].replace('Цена за одну фигурку: 21 600 ₽\nДепозит: 8 100 ₽',
+                                           'Полная стоимость: 32 900 ₽\nДепозит: 13 200 ₽')
+        text = text.replace('Персонаж: Other', 'Полная стоимость: 21 600 ₽\nДепозит: 8 100 ₽\nПерсонаж: Other')
+        source = dict(self.source, text=text)
+        other = dict(self.other, price=32900, deposit=13200)
+        report = local_extract.offer_coverage(source, [other, self.hero])
+        self.assertTrue(report['complete'])
+        self.assertEqual([p['quote_indices'] for p in report['products']], [[0], [1]])
+        self.assertEqual(report['price_scope'], 'unit')
+        self.assertFalse(local_extract.offer_coverage(source, [self.hero, self.other])['complete'])
+        self.assertFalse(local_extract.versioned_preorder(source, self.hero))
+
+    def test_unit_heading_and_price_span_with_emoji_and_windows_line_endings(self):
+        text = self.source['text'].replace('Цена за одну фигурку: 21 600 ₽',
+                                           'Цена за одну фигурку\nПолная стоимость: 21 600 ₽')
+        source = dict(self.source, text=text.replace('Персонаж:', '✨ Персонаж:').replace('\n', '\r\n'))
+        report = local_extract.offer_coverage(source, [self.other, self.hero])
+        self.assertTrue(report['complete'])
+        start, end = report['blocks'][0]['span']
+        self.assertEqual(source['text'][start:end], source['text'][source['text'].index('Цена за одну'):])
+        self.assertEqual([p['article'] for p in report['products']], ['54321', '54322'])
+
+    def test_unit_price_inside_first_product_is_not_applied_to_the_second(self):
+        text = self.source['text'].replace('Цена за одну фигурку: 21 600 ₽\nДепозит: 8 100 ₽', '')
+        text = text.replace('Персонаж: Other', 'Цена за одну фигурку: 21 600 ₽\nДепозит: 8 100 ₽\nПерсонаж: Other')
+        report = local_extract.offer_coverage(dict(self.source, text=text), [self.hero, self.other])
+        self.assertFalse(report['complete'])
+        self.assertNotEqual(report['products'][1]['state'], 'matched')
+
+
 class SellerBlocks(unittest.TestCase):
     def test_repeated_country_before_size_in_paid_bust_edition(self):
         source = dict(url='https://t.me/sugoitoysuncensored/1', text="""Предзаказ открыт Studio 1:6 Falcon

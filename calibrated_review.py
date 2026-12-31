@@ -35,11 +35,13 @@ def family_proposal(row, modes):
     return batch.calibrated_proposal(scores, set(scores) - {'text'})
 
 
-def valid_family(plan, item):
+def valid_family(plan, item, folder):
+    import nsfw_shadow
     row = item['row']
     return (plan.get('policy') == batch.CALIBRATED_POLICY and item['case_id'] == row['id']
             and item['decision'] == row['decision'] and not row.get('owner_category')
-            and family_proposal(row, plan['models']) == (row['decision'], row['confidence'], row['method']))
+            and family_proposal(row, plan['models']) == (row['decision'], row['confidence'], row['method'])
+            and nsfw_shadow.frame_guard(folder, row['forecasts'], row['decision'], row['files']))
 
 
 def make_group(items, seed, group_id):
@@ -213,6 +215,7 @@ def rejected_ids(c, models):
 def ready_families(folder, report, modes):
     import nightly_family_forecasts as families
     import nsfw_visual_learning as visual
+    import nsfw_shadow
     candidates=[]
     with nightly.reader(folder) as c:
         rejected = rejected_ids(c, modes)
@@ -220,7 +223,7 @@ def ready_families(folder, report, modes):
         if rejected.intersection(row['review_ids']):
             continue
         verdict=family_proposal(row,modes)
-        if verdict:
+        if verdict and nsfw_shadow.frame_guard(folder,row['forecasts'],verdict[0],row['files']):
             candidates.append(dict(row,decision=verdict[0],confidence=verdict[1],method=verdict[2]))
     rows,outcomes=families.preflight(folder,candidates,calibrated=True)
     ready=dict(captured=report['dataset_captured'],rows=rows,preflight=outcomes)
@@ -290,7 +293,7 @@ def prepare(folder, *, seed=None,source=None,allow_empty=False):
                 raise ValueError('Версия модели семейства изменилась. Обновите прогнозы.')
             row = dict(row, method=verdict[2])
             item = dict(kind='family', case_id=row['id'], decision=row['decision'], row=row)
-            if not valid_family(dict(policy=batch.CALIBRATED_POLICY, models=category['modes']), item):
+            if not valid_family(dict(policy=batch.CALIBRATED_POLICY, models=category['modes']), item, folder):
                 raise ValueError('Версия модели семейства изменилась. Обновите прогнозы.')
             if any(storage.get(c, 'nsfw_reviews', rid)['state'] != 'pending' for rid in row['review_ids']):
                 continue

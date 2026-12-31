@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "project_id": "figures",
+  "revision": 2,
+  "models": [
+    {
+      "family_id": "openai-photo",
+      "title": "FH-PHOTO-01 · Photo attribution · Medium",
+      "versions": [
+        "FH-PHOTO-01",
+        "gpt-6-luna",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol"
+      ]
+    }
+  ],
+  "profiles": [
+    {
+      "profile_id": "figures.photo_eval",
+      "family_id": "openai-photo",
+      "operation": "benchmark",
+      "version": "FH-PHOTO-01",
+      "route": {
+        "execution": "provider",
+        "provider_id": "openai",
+        "billing": "api",
+        "project_ref": "figures"
+      },
+      "inputs": {
+        "categories": [
+          "public-product-photo",
+          "character-name"
+        ],
+        "egress": "openai-api",
+        "owner": "figures"
+      },
+      "triggers": [
+        "manual"
+      ],
+      "schedule_owner": "figures",
+      "entrypoints": [
+        "photo_api"
+      ],
+      "resources": {
+        "max_parallel": 1
+      },
+      "capabilities": [
+        "usage"
+      ],
+      "stop_policy": {
+        "boundary": "album",
+        "without_checkpoint": "defer",
+        "game_scope": "none"
+      },
+      "queue_policy": {
+        "retry": "never"
+      },
+      "metrics": [
+        "tokens",
+        "usd",
+        "seconds",
+        "progress",
+        "errors"
+      ],
+      "decision_ref": "FH-PHOTO-01 USD 20 total one-off only",
+      "integration_ref": "FH-PHOTO-01"
+    },
+    {
+      "profile_id": "figures.photo_sol",
+      "family_id": "openai-photo",
+      "operation": "inference",
+      "version": "gpt-6.2-sol",
+      "route": {
+        "execution": "provider",
+        "provider_id": "openai",
+        "billing": "api",
+        "project_ref": "figures"
+      },
+      "inputs": {
+        "categories": [
+          "public-product-photo",
+          "character-name"
+        ],
+        "egress": "openai-api",
+        "owner": "figures"
+      },
+      "triggers": [
+        "background"
+      ],
+      "schedule_owner": "figures",
+      "entrypoints": [
+        "duplicate_review_live",
+        "photo_sol"
+      ],
+      "resources": {
+        "max_parallel": 1
+      },
+      "capabilities": [
+        "usage"
+      ],
+      "stop_policy": {
+        "boundary": "album",
+        "without_checkpoint": "defer",
+        "game_scope": "none"
+      },
+      "queue_policy": {
+        "retry": "never"
+      },
+      "metrics": [
+        "tokens",
+        "usd"
+      ],
+      "decision_ref": "FH-SOL Medium USD 10 monthly Moscow time",
+      "integration_ref": "FH-SOL"
+    }
+  ]
+}

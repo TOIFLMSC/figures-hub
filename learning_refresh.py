@@ -21,16 +21,24 @@ def assigned_owner_photos(c):
     """A later frame attribution can turn an existing text label into a visual one."""
     import nsfw_policy
     import storage
+    import photo_attribution
     from collections import defaultdict
     result=defaultdict(list)
-    for lot,value,files,assignment in c.execute("""
-        SELECT l.lot,l.value,a.files,m.value FROM metadata m
-        JOIN listings l ON l.lot=substr(m.key,18)
+    rows=c.execute("""
+        SELECT l.lot,l.value,a.files,m.value FROM listings l
+        LEFT JOIN metadata m ON m.key='photo-assignment:'||l.lot
         LEFT JOIN albums a ON a.lot=l.lot
-        WHERE m.key GLOB 'photo-assignment:*' ORDER BY m.key"""):
-        selected=json.loads(assignment)
-        if not selected:continue
+        WHERE m.key IS NOT NULL OR l.lot IN (
+            SELECT json_extract(p.value,'$.lot') FROM metadata p WHERE p.key GLOB 'photo-clarification:*'
+        ) ORDER BY l.lot""").fetchall()
+    attributed=photo_attribution.scoped(c,(dict(json.loads(value),lot=lot) for lot,value,_,_ in rows))
+    for lot,value,files,assignment in rows:
+        selected=json.loads(assignment or '[]')
         item=json.loads(value)
+        if lot in attributed:
+            result['nsfw:feedback:'+nsfw_policy.identity(item)].append((lot,item['url'],sorted(attributed[lot])))
+            continue
+        if not selected:continue
         local=['/api/media/'+name for name in json.loads(files or '[]')]
         current=set(storage.assignment_frames(item,local,selected))
         cache=item.get('gallery_cache') or {}

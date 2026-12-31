@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 import albums
-from domain import Item, digest
+from domain import Item, Settings, digest
 import duplicate_review_live
 import offer_alignment_matrix as matrix
 import storage
@@ -58,6 +58,174 @@ class OfferMatrixTests(TestCase):
             self.assertEqual((saved['price'], saved['deposit'], saved['files']),
                              (d['price'], d['deposit'], self.files))
         self.assertEqual(report, self.report(*reversed(items)))
+
+    def test_g119_reviewed_version_keeps_three_sources_and_two_seller_columns(self):
+        first = self.offer('First', 'Reverse Bunny Ver.', name='Story Hero 1/4 Reverse Bunny Ver.',
+                           model_family='', character='Герой / Hero', scale='1/4', height_cm=20,
+                           price=19185, deposit=5437, evidence='Поставка из Китая', source_photo_count=8)
+        source = 'https://vk.ru/first'
+        shop = storage.get(self.c, 'shops', first['shop_id'])
+        shop['sources'].append(dict(url=source, role='Все данные'))
+        storage.save(self.c, 'shops', shop)
+        vk = dict(first, lot='vk', key='vk', name='Hero 1/4 Reverse Bunny Ver.',
+                  url='https://vk.ru/wall-123_1', source_url=source, source_fingerprint='other',
+                  source_photo_count=1)
+        second = self.offer('Second', '', name='Hero', model_family='', scale='1/4', height_cm=20,
+                            currency='JPY', price=25850, deposit=None, source_photo_count=10)
+        items = [first, vk, second]
+        for item in items:
+            item['files'] = [f'{n * 64}.jpg' for n in '0123456789'[:item['source_photo_count']]]
+            storage.store_item(self.c, item)
+            albums.attach(self.c, item['lot'], item['files'])
+            self.c.execute("UPDATE family_members SET family='family',variant='v',manual=1 WHERE edition=?",
+                           (item['key'],))
+            storage.remember(self.c, 'owner-variant-label:' + item['key'], 'Reverse Bunny Ver.')
+        for item in (vk, second):
+            self.c.execute("INSERT INTO duplicate_feedback VALUES(?,?,'same','','')",
+                           sorted((first['key'], item['key'])))
+        report = self.report(*items)
+        self.assertEqual(len(report['rows']), 1)
+        self.assertEqual(len(report['columns']), 2)
+        self.assertFalse(report['repeats'])
+        self.assertEqual({p['basis'] for p in report['links']}, {'recorded_label'})
+        self.assertEqual({d['url'] for d in report['offers'].values()}, {d['url'] for d in items})
+        self.assertEqual(report['offers'][second['lot']]['variant'], '')
+        self.assertEqual(report['offers'][vk['lot']]['deposit'], 5437)
+
+    def test_one_release_can_have_different_scales_and_partial_seller_lists(self):
+        items = [self.offer(shop, label, scale=scale, height_cm=height, name=f'Hero {scale} — {label}',
+                            model_family='Hero ' + scale, photo_scope='shared',
+                            preorder_bonus='Badge' if shop == 'First' else '', shipping=10)
+                 for shop in ('First', 'Second', 'Third')
+                 for label, scale, height in [('A', '1/6', 25), ('B', '1/8', 18)]
+                 if shop != 'Third' or label == 'B']
+        report = self.report(*items)
+        self.assertEqual(len(report['models']), 1)
+        self.assertCountEqual([row['lots'] for row in report['rows']],
+                              [['FirstA', 'SecondA'], ['FirstB', 'SecondB', 'ThirdB']])
+        self.assertEqual(report['offers']['FirstA']['bonus'], 'Badge')
+        self.assertEqual(report['offers']['SecondA']['bonus'], '')
+        self.assertEqual(report['offers']['ThirdB']['shipping'], 10)
+        self.assertEqual(len(report['links']), 10)
+        self.assertTrue(all(p['result'] in ('same', 'variants') for p in report['links']))
+        self.assertEqual(report, self.report(*reversed(items)))
+
+    def test_scale_alone_and_mixed_releases_do_not_establish_a_family(self):
+        first = self.offer('First', 'A')
+        second = self.offer('Second', 'B', name='Hero 1/8 — B', scale='1/8', height_cm=18)
+        self.assertEqual(len(self.report(first, second)['models']), 2)
+        for change in (dict(name='Hero 1/6 — A, другое издание'), dict(model_family='Hero 2'),
+                       dict(character='Other'), dict(franchise='Other'), dict(maker='Other'),
+                       dict(variant='B', name='Hero 1/6 — B', height_cm=12),
+                       dict(variant='B', name='Hero 1/6 — B', production='replica')):
+            with self.subTest(change=change):
+                sibling = dict(first, lot='sibling', key='sibling', **change)
+                item = dict(first, production='official') if 'production' in change else first
+                self.assertEqual(len(self.report(item, sibling)['models']), 2)
+
+    def test_unlabelled_scales_need_a_confirmed_sibling_and_distinct_dimensions(self):
+        first, sibling, second = [dict(self.offer(shop, '', name='Hero ' + scale, scale=scale,
+                                                 height_cm=height, photo_scope='shared'), lot=lot, key=lot)
+                                  for shop, scale, height, lot in [('First', '1/4', 38, 'large'),
+                                                                   ('First', '1/8', 19, 'small'),
+                                                                   ('Second', '1/8', 19, 'right')]]
+        report = self.report(first, sibling, second)
+        self.assertEqual(len(report['models']), 1)
+        self.assertCountEqual([row['lots'] for row in report['rows']], [['large'], ['right', 'small']])
+        self.assertEqual(next(p for p in report['links'] if p['reason'] == 'verified_scale_options')['witnesses'],
+                         ['small'])
+        for change in (dict(source_superseded=True), dict(price=None), dict(source_photo_count=5),
+                       dict(height_cm=28), dict(name='Hero 1/8 Alternate')):
+            with self.subTest(change=change):
+                report = self.report(first, dict(sibling, **change), second)
+                self.assertTrue(all(p['result'] == 'review' for p in report['links']
+                                    if (p['left'], p['right']) == ('large', 'right')))
+        storage.remember(self.c, 'owner-separated-families:test', dict(families=['small', 'right']))
+        report = self.report(first, sibling, second)
+        self.assertEqual(next(p for p in report['links'] if p['right'] == 'right' and p['left'] == 'large')['result'],
+                         'review')
+
+    def test_same_post_only_one_quote_per_verified_repeat_and_distinct_platform_sources(self):
+        a = self.offer('First', 'A')
+        b = dict(a, lot='second', key='second', name=a['name'].upper())
+        c = dict(a, lot='third', key='third', name=a['name'].lower())
+        report = self.report(a, b, c)
+        self.assertEqual(report['rows'][0]['current_lots'], [a['lot']])
+        self.assertEqual(report['offers']['second']['repeated_offer_of'], a['lot'])
+        self.assertEqual(report['offers']['third']['repeated_offer_of'], a['lot'])
+        self.assertEqual(len(report['offers']), 3)
+        report = self.report(a, b, dict(c, evidence='Поставка из Китая'))
+        self.assertEqual(sum(len(row['current_lots']) for row in report['rows']), 2)
+        self.assertFalse(report['offers']['third']['repeated_offer_of'])
+
+    def test_previous_label_cannot_override_a_different_release(self):
+        first = self.offer('First', 'A')
+        self.c.execute("INSERT INTO figure_families VALUES('family', 'Hero', '')")
+        for changes in (dict(character='Other'), dict(maker='Other'), dict(scale='1/8'),
+                        dict(model_family='Another release'), dict(height_cm=30), dict(evidence='SKU 12345-02'),
+                        dict(name='Hero 1/6 — A + extra head'), dict(variant='', name='Hero 1/6 — Deluxe')):
+            with self.subTest(changes=changes):
+                a = dict(first, evidence='SKU 12345-01')
+                b = self.offer('Second', 'A', **changes)
+                for item in (a, b):
+                    storage.remember(self.c, 'owner-variant-label:' + item['key'], 'A')
+                    self.c.execute("INSERT OR REPLACE INTO family_members VALUES(?, 'family', 'v', '', 1)",
+                                   (item['key'],))
+                report = self.report(a, b)
+                self.assertEqual(report['links'][0]['result'], 'review')
+                self.assertEqual(report['links'][0]['previous'], 'same')
+                self.assertEqual(len(report['conflicts']), 1)
+
+    def test_a_newer_source_revision_does_not_reuse_an_old_quote(self):
+        a, b = self.offer('First', 'A'), self.offer('Second', 'A')
+        import feed_queue
+        old = dict(url=b['url'], source=b['source_url'], fingerprint='A',
+                   source_fingerprint=b['source_fingerprint'], complete=True)
+        latest = feed_queue.latest_key(old)
+        storage.remember(self.c, latest, 'A')
+        storage.remember(self.c, 'feed-composition:old', old)
+        self.assertEqual(self.report(a, b)['links'][0]['result'], 'same')
+        storage.remember(self.c, latest, 'B')
+        for stage in ('pending', 'complete'):
+            with self.subTest(stage=stage):
+                if stage == 'complete':
+                    storage.remember(self.c, 'feed-composition:new',
+                                     dict(old, fingerprint='B', source_fingerprint='new-quote'))
+                report = self.report(a, b)
+                self.assertIn('stale_revision', report['offers'][b['lot']]['issues'])
+                self.assertFalse(report['offers'][b['lot']]['current'])
+                self.assertEqual(report['links'][0]['result'], 'review')
+                self.assertNotIn(b['lot'], [lot for row in report['rows'] for lot in row['current_lots']])
+        self.assertEqual(self.report(a, dict(b, source_fingerprint='new-quote'))['links'][0]['result'], 'same')
+
+    def test_archived_revisions_and_blocked_sources_are_retained_outside_active_matches(self):
+        a, b = self.offer('First', 'A'), self.offer('Second', 'A')
+        for change in (dict(status='archive'), dict(source_superseded=True), dict(source_replaced=True),
+                       dict(source_disabled=True), dict(deadline='2020-01-01'), dict(identity_ambiguous=True)):
+            with self.subTest(change=change):
+                report = self.report(a, dict(b, **change))
+                self.assertEqual(report['links'][0]['result'], 'review')
+                self.assertFalse(report['offers'][b['lot']]['current'])
+                self.assertTrue(report['offers'][a['lot']]['current'])
+                self.assertEqual(report['offers'][b['lot']]['price'], b['price'])
+
+    def test_repeat_with_missing_price_does_not_erase_a_saved_quote(self):
+        item = Item.model_validate(self.offer('First', 'A')).model_dump()
+        query = dict(Settings(query='Hero', kind='Персонаж').model_dump(), revision='test')
+        query['id'] = storage.save(self.c, 'interests', query)
+        saved = storage.transfer(self.c, 'interests', query, [item])[0][0]
+        for change in (dict(price=None), dict(price=None, name=item['name'].upper()), dict(price=127),
+                       dict(currency='JPY'), dict(deposit=5)):
+            hits, rejected = storage.transfer(self.c, 'interests', query, [dict(item, **change)])
+            self.assertEqual((hits, rejected), ([], 1))
+            self.assertEqual(self.c.execute('SELECT count(*) FROM listings').fetchone()[0], 1)
+            self.assertEqual(self.c.execute('SELECT count(*) FROM price_events').fetchone()[0], 1)
+            current = next(matrix._catalogue(self.c))['item']
+            self.assertEqual((current['lot'], current['price'], current['deposit']),
+                             (saved['lot'], saved['price'], saved['deposit']))
+        hits, rejected = storage.transfer(self.c, 'interests', query, [dict(item, name=item['name'].upper())])
+        self.assertEqual((hits[0]['lot'], rejected), (saved['lot'], 0))
+        self.assertEqual(self.c.execute('SELECT count(*) FROM price_events').fetchone()[0], 1)
 
     def test_different_paid_contents_and_independent_goods_remain_separate(self):
         base = self.offer('First', 'B')

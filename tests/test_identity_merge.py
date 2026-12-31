@@ -5,7 +5,8 @@ from unittest.mock import patch
 from contextlib import nullcontext
 import json
 import albums, families, identity_merge as im, storage as s, notifications
-from domain import Settings,now
+import edition_checks
+from domain import Item, Settings,now
 
 
 class IdentityTests(TestCase):
@@ -56,6 +57,133 @@ class IdentityTests(TestCase):
             for d in (a,b):albums.attach(c,d['lot'],['a'*64+'.jpg','b'*64+'.jpg'])
         self.assertFalse(im.auto_sweep(self.path));groups,_=im.read_snapshot(self.path)
         self.assertIn('Комплектация различается или не указана',im.pair_evidence(groups[a['key']],groups[b['key']])['warnings'])
+
+    def test_shared_jan_or_frames_cannot_override_a_different_release(self):
+        first=self.item('Aragorn 1/6', 'https://shop1.example/a', jan='4006381333931',
+                        model_family='Aragorn', variant='A', source_fingerprint='one')
+        second=dict(first,url='https://shop2.example/b',source_fingerprint='two')
+        for change in (dict(model_family='Aragorn 2'),dict(name='Aragorn 1/6 — extra head'),
+                       dict(character='Aragorn, Partner'),dict(evidence='SKU 12345-02'),
+                       dict(source_superseded=True),dict(source_fingerprint='one'),
+                       dict(production='replica')):
+            with self.subTest(change=change):
+                a=im.Edition('a','one','first',0,[dict(first,production='official',evidence='SKU 12345-01')])
+                b=im.Edition('b','two','second',0,[dict(second, production='official', evidence='SKU 12345-01') | change])
+                self.assertFalse(im.pair_evidence(a,b)['strong'])
+
+    def test_resolve_does_not_reuse_a_key_with_contradictory_release_evidence(self):
+        fields = dict(jan='4006381333931', production='official')
+        original = Item(**self.item('Aragorn', 'https://shop1.example/a', **fields)).normalized()
+        replica = Item(**self.item('Aragorn', 'https://shop2.example/b',
+                                   jan=fields['jan'], production='replica')).normalized()
+        with s.db(self.path) as c:
+            s.store_item(c, original)
+            self.assertEqual(replica['key'], original['key'])
+            self.assertNotEqual(edition_checks.resolve(c, dict(replica))['key'], original['key'])
+            # Simulate a legacy key with both official and replica listings.
+            s.store_item(c, replica)
+            for name in ('Aragorn', 'Aragorn Figure'):
+                third = Item(**self.item(name, 'https://shop3.example/c', **fields)).normalized()
+                with self.subTest(name=name):
+                    self.assertNotEqual(edition_checks.resolve(c, dict(third))['key'], original['key'])
+                    s.remember(c, 'edition:' + third['key'], original['key'])
+                    resolved = edition_checks.resolve(c, dict(third))
+                    self.assertNotEqual(resolved['key'], original['key'])
+                    self.assertTrue(resolved['identity_ambiguous'])
+                    s.store_item(c, resolved)
+                    repeated = edition_checks.resolve(c, dict(third))
+                    self.assertEqual((repeated['key'], repeated['lot']), (resolved['key'], resolved['lot']))
+            different = dict(original, franchise='Unrelated franchise', url='https://shop4.example/d')
+            self.assertFalse(edition_checks.identity(original, different))
+            a, b = [im.Edition(key, key, key, 0, [item])
+                    for key, item in (('a', original), ('b', different))]
+            self.assertFalse(im.pair_evidence(a, b)['strong'])
+
+    def test_existing_family_cannot_borrow_proof_from_one_of_two_sources(self):
+        first=self.item('Aragorn 1/6', 'https://shop1.example/a', jan='4006381333931')
+        second=dict(first,url='https://shop2.example/b')
+        stale=dict(first,url='https://shop3.example/c',source_superseded=True)
+        a=im.Edition('a','one','first',0,[first,stale])
+        b=im.Edition('b','two','second',0,[second])
+        self.assertFalse(im.pair_evidence(a,b)['strong'])
+
+    def test_sweep_rechecks_pending_owner_answer_before_merging(self):
+        first, second = self.ingest(self.item('Aragorn', 'https://shop1.example/a', source_fingerprint='old'),
+                                    self.item('Aragorn Figure', 'https://shop2.example/b'))
+        import duplicate_review_live
+        with s.db(self.path) as c:
+            c.executescript(duplicate_review_live.SCHEMA)
+            for d in (first, second):
+                albums.attach(c, d['lot'], [n * 64 + '.jpg' for n in 'abc'])
+            c.execute("INSERT INTO duplicate_review_answers VALUES(?,?,'distinct','','waiting','','')",
+                      ('case', json.dumps([first['key'], second['key']])))
+        with patch('albums.stored_fingerprint', side_effect=lambda folder, name: (100, name[:64])):
+            self.assertFalse(im.auto_sweep(self.path))
+            with s.db(self.path) as c:
+                self.assertEqual(c.execute('SELECT count(DISTINCT family) FROM family_members').fetchone()[0], 2)
+                c.execute('DELETE FROM duplicate_review_answers')
+                from feed_queue import latest_key
+                old = dict(url=first['url'], fingerprint='A', source_fingerprint='old')
+                s.remember(c, 'feed-composition:old', old)
+                s.remember(c, latest_key(old), 'B')
+            self.assertFalse(im.auto_sweep(self.path))
+            with s.db(self.path) as c:
+                s.remember(c, 'feed-composition:updated', dict(old, fingerprint='B', source_fingerprint='next'))
+            self.assertFalse(im.auto_sweep(self.path))
+            with s.db(self.path) as c:
+                s.remember(c, latest_key(old), 'A')
+            self.assertTrue(im.auto_sweep(self.path))
+
+    def test_sweep_respects_owner_protections_even_with_matching_categories(self):
+        import nsfw_policy
+        first, second = self.ingest(self.item('Aragorn', 'https://shop1.example/a'),
+                                    self.item('Aragorn Figure', 'https://shop2.example/b'))
+        with s.db(self.path) as c:
+            for d in (first, second):
+                albums.attach(c, d['lot'], [n * 64 + '.jpg' for n in 'abc'])
+            families_before = [families.membership(c, d['key'])['family'] for d in (first, second)]
+            listings = list(c.execute('SELECT * FROM listings ORDER BY lot'))
+        protections = [
+            {'nsfw:veto:' + nsfw_policy.identity(first): True},
+            {'nsfw:conflict:' + nsfw_policy.identity(second): {'decision': 'excluded'}},
+            {'shared-gallery-owner:' + im.digest(first['url']): {'grouping': 'distinct'}},
+            {'family-category-owner:' + families_before[0]: {'category': 'adult'},
+             'family-category-owner:' + families_before[1]: {'category': 'excluded'}},
+            {'owner-variant-label:' + first['key']: 'Standard',
+             'owner-variant-label:' + second['key']: 'Standard'},
+        ]
+        with patch('albums.stored_fingerprint', side_effect=lambda folder, name: (100, name[:64])):
+            for decisions in protections:
+                with self.subTest(decisions=decisions):
+                    with s.db(self.path) as c:
+                        for key, value in decisions.items():
+                            s.remember(c, key, value)
+                    self.assertFalse(im.auto_sweep(self.path))
+                    with s.db(self.path) as c:
+                        self.assertEqual(list(c.execute('SELECT * FROM listings ORDER BY lot')), listings)
+                        self.assertEqual([families.membership(c, d['key'])['family'] for d in (first, second)],
+                                         families_before)
+                        c.executemany('DELETE FROM metadata WHERE key=?', [(key,) for key in decisions])
+            self.assertTrue(im.auto_sweep(self.path))
+
+    def test_mixed_album_cannot_supply_trusted_frames_from_a_stale_assignment(self):
+        first, second = self.ingest(self.item('Aragorn', 'https://shop1.example/a'),
+                                    self.item('Aragorn Figure', 'https://shop2.example/b'))
+        files = [n * 64 + '.jpg' for n in 'abc']
+        with s.db(self.path) as c:
+            for d in (first, second):
+                albums.attach(c, d['lot'], files)
+            s.remember(c, 'feed-composition-mixed:' + im.digest(first['url'], first.get('source_fingerprint')), True)
+            s.remember(c, 'photo-assignment:' + first['lot'], ['/api/media/' + name for name in files])
+        with patch('albums.stored_fingerprint', side_effect=lambda folder, name: (100, name[:64])):
+            groups, _ = im.read_snapshot(self.path)
+            self.assertFalse(groups[first['key']].trusted)
+            self.assertFalse(groups[first['key']].photos)
+            self.assertFalse(im.auto_sweep(self.path))
+            with s.db(self.path) as c:
+                self.assertTrue(im.snapshot_unchanged(c, groups, list(groups.values())))
+                c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-mixed:*'")
+                self.assertFalse(im.snapshot_unchanged(c, groups, list(groups.values())))
 
     def test_catalog_siblings_preserve_three_variants(self):
         urls=['https://yumegram.ru/catalog/anime/title/aragorn/aragorn-ot-forest-studio-versiya-'+v+'-55555-0'+str(i+1)+'/' for i,v in enumerate(('a','b','c'))]

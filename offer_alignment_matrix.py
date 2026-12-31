@@ -15,7 +15,7 @@ import sqlite3
 import albums
 import collection_sources
 import dispatch_routes
-from domain import digest, dispatch_label, dispatch_origin, norm, preorder_bonus
+from domain import canonical_scale, digest, dispatch_label, dispatch_origin, norm, preorder_bonus
 import duplicate_review_pilot as pilot
 import edition_checks
 import families
@@ -31,9 +31,11 @@ from verified_source_family_link import _platform, _source_owner
 
 TERMS = ('url', 'source_url', 'source_fingerprint', 'shop_id', 'vendor', 'price',
          'currency', 'deposit', 'status', 'date', 'expected_by', 'deadline', 'released_on',
-         'rate', 'fee', 'shipping', 'total', 'total_range', 'raw_costs', 'days', 'defects')
+         'rate', 'fee', 'shipping', 'total', 'total_range', 'raw_costs', 'days', 'defects',
+         'source_superseded', 'source_replaced', 'source_disabled', 'source_non_sale',
+         'source_bulk_unattributed', 'identity_ambiguous')
 PRODUCT = ('name', 'character', 'maker', 'franchise', 'scale', 'height_cm', 'variant',
-           'model_family', 'jan', 'production', 'condition', 'tags', 'evidence', 'preorder_bonus')
+           'model_family', 'jan', 'article', 'production', 'condition', 'tags', 'evidence', 'preorder_bonus')
 MEDIA = ('source_photo_count', 'photo_scope', 'gallery_source', 'gallery_urls', 'gallery_cache', 'image')
 CATEGORY = ('nsfw', 'nsfw_status', 'nsfw_reason')
 SAVED = TERMS + PRODUCT + MEDIA + CATEGORY
@@ -107,7 +109,7 @@ def _complete(entry):
             and d.get('gallery_source') in (None, '', d['url']))
 
 
-def _issues(c, entry, shops, rule):
+def _issues(c, entry, shops, rule, revisions=None):
     d = entry['item']
     issues = []
     if (not _platform(d['url']) or not d.get('shop_id') or _source_owner(d, shops) != d['shop_id']
@@ -116,6 +118,13 @@ def _issues(c, entry, shops, rule):
     if (not d.get('source_fingerprint') or not d.get('currency') or not d.get('date')
             or d.get('identity_ambiguous') or d.get('source_superseded')):
         issues.append('incomplete_revision')
+    if d.get('status') not in sale_policy.LIVE or edition_checks.availability(d)['code'] not in sale_policy.LIVE:
+        issues.append('inactive_quote')
+    if storage.meta(c, 'post-identity-review:' + digest(d['url'], d.get('source_fingerprint'))):
+        issues.append('pending_source_review')
+    latest = (revisions or {}).get(d['url'])
+    if latest is not None and latest != {d.get('source_fingerprint')}:
+        issues.append('stale_revision')
     if (entry.get('source_text_state') in ('mismatch', 'multiple')
             or d.get('source_text') and digest(d['source_text']) != d.get('source_fingerprint')):
         issues.append('source_text_conflict')
@@ -147,7 +156,7 @@ def _protection(c, entry, quote_groups):
     """Compare each saved decision separately, preserving list order and ignoring dict order."""
     d = entry['item']
     keys = {kind: d['lot'] for kind in ('manual-edition', 'owner-photo-scope', 'photo-assignment',
-                                         'owner-gallery-order', 'owner-shared-quote')}
+                                        'owner-gallery-order', 'owner-shared-quote', 'preorder-bonus')}
     keys.update({'owner-variant-label': d['key'], 'edition:ambiguous': d['key'],
                  'shared-gallery-owner': digest(d['url'])})
     identity = nsfw_policy.identity(d)
@@ -202,6 +211,67 @@ def _option(d):
     return option
 
 
+def _release_heading(d):
+    """Remove only the declared scale and the exact paid option from a heading."""
+    scale = canonical_scale(d.get('scale') or '')
+    model = d.get('model_family') or ''
+    if not model or not re.fullmatch(r'1/[1-9]\d*', scale):
+        return ''
+    pattern = r'(?<!\d)1\s*[/：:]\s*' + scale.split('/')[1] + r'(?![\d.])'
+    title, heading = (re.sub(pattern, '', text).strip(' -—·:').casefold()
+                      for text in (model, d['name']))
+    variant = (d.get('variant') or '').casefold()
+    if variant and heading.endswith(variant) and heading != title:
+        heading = heading[:-len(variant)].strip(' -—·:')
+    return title if title == heading else ''
+
+
+def _same_release(x, y):
+    """An explicit shared model must explain both complete titles."""
+    title = _release_heading(x)
+    return bool(title and title == _release_heading(y)
+                and all(d.get('franchise') and d.get('height_cm') for d in (x, y))
+                and norm(x['franchise']) == norm(y['franchise'])
+                and edition_checks.same_post_characters(x.get('character'), y.get('character'))
+                and shared.same_model_entities((x, y))
+                and not shared.conflicting_product_codes((x, y))
+                and len({x.get('production'), y.get('production')} - {None, '', 'unknown'}) <= 1)
+
+
+def _scale_witness(x, y, posts):
+    """Require a priced sibling of the other scale in this exact publication."""
+    rows = posts[x['url']]
+    if (not shared.verified_source_options(rows)
+            or any(d.get('shop_id') != x['shop_id'] or not d.get('price')
+                   or d.get('status') not in sale_policy.LIVE or d.get('identity_ambiguous')
+                   or d.get('source_superseded') or d.get('source_replaced') or d.get('source_disabled')
+                   or not _same_release(x, d) for d in rows)):
+        return ''
+    matches = [d for d in rows if d['scale'] == y['scale'] and d['height_cm'] == y['height_cm']
+               and (d.get('variant') or '').casefold() == (y.get('variant') or '').casefold()
+               and _option(d) == _option(y) and _same_release(d, y)]
+    return matches[0]['lot'] if len(matches) == 1 else ''
+
+
+def _verify_scale_links(links):
+    """Only a direct, unblocked match to a priced sibling can corroborate the other scale."""
+    pairs = {frozenset((p['left'], p['right'])): p for p in links}
+    for link in links:
+        if link['reason'] != 'verified_scale_options':
+            continue
+        confirmed = []
+        for lot in link['witnesses']:
+            left = pairs.get(frozenset((lot, link['left'])))
+            right = pairs.get(frozenset((lot, link['right'])))
+            if (left and right and {left['result'], right['result']} == {'same', 'variants'}
+                    and all(p['evidence'] == p['result'] and not p['protected'] for p in (left, right))):
+                confirmed.append(lot)
+        link['witnesses'] = confirmed
+        if not confirmed:
+            link.update(result='review', basis='unverified_scale_options')
+            link['issues'].append('unverified_scale_options')
+
+
 def _solo_statue(d, posts):
     """Require the explicit single, the set and the other member in the same publication."""
     label = norm(d.get('variant') or '')
@@ -250,12 +320,19 @@ def _evidence(c, a, b, shops, posts):
                     and dispatch_routes._same_album(c, [a, b])):
                 return 'same', 'verified_dispatch'
             return 'review', 'unverified_dispatch'
-        if (x.get('shop_id') == y.get('shop_id') and _option(x) != _option(y)
-                and shared.verified_source_options(posts[x['url']])):
+        if (x.get('shop_id') == y.get('shop_id') and (_option(x) != _option(y) or x.get('scale') != y.get('scale'))
+                and shared.verified_source_options(posts[x['url']])
+                and (_same_release(x, y) or shared.complete_character_set(posts[x['url']]))):
             return 'variants', 'separately_priced_options'
         return 'review', 'same_post_insufficient'
     if not edition_checks.same_post_characters(x.get('character'), y.get('character')):
         return 'review', 'different_cast'
+    if x.get('scale') and y.get('scale') and x['scale'] != y['scale']:
+        if (_same_release(x, y) and x.get('shop_id') and y.get('shop_id')
+                and x.get('source_fingerprint') != y.get('source_fingerprint')
+                and (_scale_witness(x, y, posts) or _scale_witness(y, x, posts))):
+            return 'variants', 'verified_scale_options'
+        return 'review', 'different_scales'
     if not shared.same_model_entities([x, y]) or not all(
             x.get(k) and x.get(k) == y.get(k) for k in ('scale', 'height_cm')):
         return 'review', 'different_or_missing_dimensions_or_model'
@@ -271,12 +348,18 @@ def _evidence(c, a, b, shops, posts):
             return 'review', 'different_seller_terms'
     elif x.get('source_fingerprint') == y.get('source_fingerprint'):
         return 'review', 'copied_source'
+    if not x.get('variant') and not y.get('variant') and _same_release(x, y):
+        if (x.get('shop_id') != y.get('shop_id') and source_alignment.compatible(x, y)
+                and any(len(posts[d['url']]) > 1 and shared.verified_source_options(posts[d['url']])
+                        and any(p.get('scale') != d['scale'] and _same_release(d, p) for p in posts[d['url']])
+                        for d in (x, y))):
+            return 'same', 'explicit_scale'
     if not x.get('variant') or not y.get('variant'):
         return 'review', 'unspecified_option'
     if _option(x) != _option(y):
         if model_family_link.compatible_edition(x, y) and all(_solo_statue(d, posts) for d in (x, y)):
             return 'same', 'separately_sold_statue'
-        if all(d.get('model_family') for d in (x, y)) and all(
+        if _same_release(x, y) and all(
                 shared.verified_source_options(posts[d['url']]) for d in (x, y)):
             return 'variants', 'different_explicit_options'
         return 'review', 'different_option'
@@ -294,7 +377,7 @@ def _evidence(c, a, b, shops, posts):
     if (x['variant'].casefold() == y['variant'].casefold()
             and (source_alignment.compatible(x, y) or edition_checks.same_variant(x, y))):
         return 'same', 'explicit_composition'
-    if (_option(x).startswith('outfit:') and all(d.get('model_family') for d in (x, y))
+    if (_option(x).startswith('outfit:') and _same_release(x, y)
             and all(shared.verified_source_options(posts[d['url']]) for d in (x, y))):
         return 'same', 'explicit_outfit'
     return 'review', 'different_labels'
@@ -304,6 +387,14 @@ def _previous(a, b):
     if not a['family'] or not b['family'] or a['family'] != b['family']:
         return 'unlinked'
     return 'same' if a['variant'] == b['variant'] else 'variants'
+
+
+def _short_title(d):
+    """A missing option is compatible with a reviewed label only for a bare character title."""
+    if d.get('variant') or not d.get('character'):
+        return False
+    heading = norm(re.sub(r'(?<!\d)1\s*[/：:]\s*\d+(?![\d.])', '', d['name']))
+    return heading in {norm(part) for part in d['character'].split(' / ')}
 
 
 def _separations(c):
@@ -342,13 +433,23 @@ def _pair(c, a, b, shops, posts, decisions, separations):
         issues.append('conflicting_partition')
     same_label = a.get('owner_label') and a['owner_label'] == b.get('owner_label')
     confirmed = (previous == 'same' and same_label and x.get('maker') and x.get('maker') == y.get('maker')
+                 and edition_checks.same_post_characters(x.get('character'), y.get('character'))
+                 and shared.same_model_entities((x, y))
+                 and (not all(d.get('model_family') for d in (x, y))
+                      or shared.base_title(x) == shared.base_title(y))
+                 and len({x.get('production'), y.get('production')} - {None, '', 'unknown'}) <= 1
                  and x.get('height_cm') and x.get('height_cm') == y.get('height_cm')
+                 and x.get('scale') and x.get('scale') == y.get('scale')
                  and not shared.conflicting_product_codes((x, y))
                  and model_family_link.compatible_edition(x, y))
-    disputed = reason in ('different_cast', 'different_title_code_or_details', 'different_revisions',
+    if previous == 'same' and any(d.get('variant') for d in (x, y)) and not all(
+            d.get('variant') or _short_title(d) for d in (x, y)):
+        issues.append('existing_link_needs_review')
+    disputed = reason in ('different_cast', 'different_scales', 'different_or_missing_dimensions_or_model',
+                          'different_title_code_or_details', 'different_revisions',
                           'different_option', 'different_labels')
-    if previous == 'same' and disputed and not (confirmed and reason in (
-            'different_cast', 'different_title_code_or_details') and x['url'] != y['url']):
+    if previous == 'same' and disputed and not (
+            confirmed and reason == 'different_title_code_or_details' and x['url'] != y['url']):
         issues.append('existing_link_needs_review')
     if previous == 'same' and reason == 'unverified_dispatch' and x['key'] != y['key']:
         issues.append('existing_link_needs_review')
@@ -366,9 +467,12 @@ def _pair(c, a, b, shops, posts, decisions, separations):
     basis = reason
     if result == previous and evidence != previous:
         basis = 'recorded_label' if confirmed else 'stored_membership'
-    return dict(left=x['lot'], right=y['lot'], previous=previous, result=result,
+    link = dict(left=x['lot'], right=y['lot'], previous=previous, result=result,
                 evidence=evidence, reason=reason, basis=basis, answers=answers, separation=separation,
                 protected=protected, issues=issues, matching_files=sorted(set(a['files']) & set(b['files'])))
+    if reason == 'verified_scale_options':
+        link['witnesses'] = sorted({_scale_witness(x, y, posts), _scale_witness(y, x, posts)} - {''})
+    return link
 
 
 def _partition(lots, links, allowed):
@@ -403,7 +507,8 @@ def _rows(offers, parts):
         cells = defaultdict(list)
         for lot in part:
             cells[offers[lot]['column']].append(lot)
-        rows.append(dict(lots=part, cells=dict(cells)))
+        current = [lot for lot in part if offers[lot]['current'] and not offers[lot].get('repeated_offer_of')]
+        rows.append(dict(lots=part, cells=dict(cells), current_lots=current))
     return rows
 
 
@@ -417,11 +522,13 @@ def _quote_groups(c):
     return groups
 
 
-def _matrix(c, entries, catalogue, decisions, separations=None, quote_groups=None):
+def _matrix(c, entries, catalogue, decisions, separations=None, quote_groups=None, revisions=None):
     if separations is None:
         separations = _separations(c)
     if quote_groups is None:
         quote_groups = _quote_groups(c)
+    if revisions is None:
+        revisions = edition_checks.source_revisions(c)
     shops = storage.rows(c, 'shops')
     rule = collection_sources.policy(c)
     posts = defaultdict(list)
@@ -442,7 +549,7 @@ def _matrix(c, entries, catalogue, decisions, separations=None, quote_groups=Non
         protection = _protection(c, entry, quote_groups)
         entry['protected'] = bool(protection)
         entry['owner_label'] = protection.get('owner-variant-label')
-        entry['issues'] = _issues(c, entry, shops, rule)
+        entry['issues'] = _issues(c, entry, shops, rule, revisions)
         entry['resolved_key'] = families.resolve(c, d['key'])
         entry['resolved_family'] = families.resolve(c, entry['family'] or d['key'])
         column = dict(shop_id=d.get('shop_id'), route=dispatch_origin(d))
@@ -456,11 +563,19 @@ def _matrix(c, entries, catalogue, decisions, separations=None, quote_groups=Non
                            owner_label=entry['owner_label'], protection_digests=protection,
                            source_text_state=entry.get('source_text_state', 'unavailable'),
                            option=_option(d), route=dispatch_label(d), bonus=preorder_bonus(d),
-                           files=entry['files'], issues=entry['issues'], protected=entry['protected'])
+                           files=entry['files'], issues=entry['issues'], protected=entry['protected'],
+                           current=not bool(set(entry['issues']) - {'category_review', 'incomplete_gallery'}))
         observed[(entry['family'], entry['variant']) if entry['variant'] else (None, lot)].append(lot)
     links = [_pair(c, a, b, shops, posts, decisions, separations) for a, b in combinations(entries, 2)]
+    _verify_scale_links(links)
     rows, ambiguous = _partition(offers, links, {'same'})
     models, model_ambiguity = _partition(offers, links, {'same', 'variants'})
+    repeated, _ = _partition(offers, [p for p in links if p['reason'] == 'exact_reimport'], {'same'})
+    for part in repeated:
+        for lot in part[1:]:
+            offers[lot]['repeated_offer_of'] = part[0]
+    for d in offers.values():
+        d.setdefault('repeated_offer_of', '')
     unmatched = sorted(lot for part in rows if len(part) == 1 for lot in part)
     conflicts = [link for link in links if link['issues'] and (link['answers'] or link['separation']
                 or link['previous'] != 'unlinked' or link['evidence'] != 'review')]
@@ -520,9 +635,9 @@ def _scope(group, catalogue):
     return entries, siblings, sorted(lots - present)
 
 
-def _audit_group(c, group, catalogue, decisions, separations, quote_groups):
+def _audit_group(c, group, catalogue, decisions, separations, quote_groups, revisions):
     entries, siblings, missing = _scope(group, catalogue)
-    matrix = _matrix(c, entries, catalogue, decisions, separations, quote_groups)
+    matrix = _matrix(c, entries, catalogue, decisions, separations, quote_groups, revisions)
     matrix['missing'] = missing
     matrix['other_publication_offers'] = {
         e['item']['lot']: dict({k: e['item'].get(k) for k in SAVED}, files=e['files'],
@@ -594,12 +709,13 @@ def _conservation(group, before, after):
 def compare_snapshots(before_path, after_path, groups, *, captions=None):
     """Compare two frozen catalogues, returning proposals separately from stored partitions."""
     with closing(_snapshot(before_path)) as old, closing(_snapshot(after_path)) as new:
-        snapshots = [(c, list(_catalogue(c, captions)), _decisions(c), _separations(c), _quote_groups(c))
+        snapshots = [(c, list(_catalogue(c, captions)), _decisions(c), _separations(c),
+                      _quote_groups(c), edition_checks.source_revisions(c))
                      for c in (old, new)]
         result = {}
         for name, group in sorted(groups.items()):
-            before, after = [_audit_group(c, group, catalogue, decisions, separated, quotes)
-                             for c, catalogue, decisions, separated, quotes in snapshots]
+            before, after = [_audit_group(c, group, *context)
+                             for c, *context in snapshots]
             result[name] = dict(labels=group.get('labels', {}), before=before, after=after,
                                 conservation=_conservation(group, before, after))
     return dict(schema=1, applied=False, groups=result,

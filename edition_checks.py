@@ -1,9 +1,10 @@
 """Availability and edition resolution. Never use fuzzy search as proof of identity."""
+from collections import defaultdict
 from datetime import date, datetime
 import json
 import re
 from urllib.parse import urlsplit
-from domain import MOSCOW, digest, norm, dispatch_origin
+from domain import MOSCOW, compatible_title, digest, norm, dispatch_origin
 
 LABELS={'preview':'Анонс','ended':'Предзаказ завершён','sold':'Нет в наличии',
         'check':'Требует проверки','preorder':'Предзаказ','stock':'В наличии','order':'Под заказ'}
@@ -52,6 +53,25 @@ def annotate(d):
     if d['availability']['code'] not in ('preorder','stock','order'):
         d['status']='archive'
     return d
+
+
+def source_revisions(c):
+    """An empty set marks a known publication awaiting its new composition report."""
+    import feed_queue
+    from storage import meta
+
+    revisions = defaultdict(set)
+    for row in c.execute("SELECT value FROM metadata WHERE key GLOB 'feed-composition:*'"):
+        report = json.loads(row[0])
+        if not report.get('url') or not report.get('fingerprint'):
+            continue
+        latest = meta(c, feed_queue.latest_key(report))
+        if latest is None:
+            continue
+        fingerprints = revisions[report['url']]
+        if latest == report['fingerprint'] and report.get('source_fingerprint'):
+            fingerprints.add(report['source_fingerprint'])
+    return revisions
 
 
 def jan(value):
@@ -155,8 +175,27 @@ def _same_description(a, b):
     return version(a)==version(b) and ('+' in a['name'])==('+' in b['name'])
 
 
+def release_disagreement(a, b):
+    """An explicit release or paid version must be compatible even with a common JAN."""
+    from shared_gallery_resolution import base_title
+
+    if (a.get('model_family') and b.get('model_family') and base_title(a) != base_title(b)):
+        return True
+    if len({a.get('production'), b.get('production')} - {None, '', 'unknown'}) > 1:
+        return True
+    if a.get('character') and b.get('character') and not same_post_characters(a['character'], b['character']):
+        return True
+    if a.get('franchise') and b.get('franchise') and not compatible_title(a['franchise'], b['franchise']):
+        return True
+    if bool(a.get('variant')) != bool(b.get('variant')):
+        return True
+    if a.get('variant') or (a.get('model_family') and b.get('model_family')):
+        return not _same_description(a, b)
+    return False
+
+
 def identity(a,b):
-    if incompatible(a,b):
+    if incompatible(a,b) or release_disagreement(a, b):
         return ''
     if category_differs(a,b) and not same_variant(a,b):
         return ''
@@ -498,22 +537,20 @@ def single_post_protected(c, d, old):
 def single_post_disagreement(d, old):
     """A repeated reading of the same revision may contradict prior commercial facts."""
     import nsfw_policy
-    from local_extract import article_codes
     if (d.get('url') != old.get('url') or not d.get('source_fingerprint')
             or d['source_fingerprint'] != old.get('source_fingerprint')
             or not d.get('shop_id') or d['shop_id'] != old.get('shop_id')
             or nsfw_policy.identity(d) != nsfw_policy.identity(old)):
         return False
     route, previous_route = dispatch_origin(d), dispatch_origin(old)
-    if (d.get('variant') or old.get('variant')) and not (route and route == previous_route):
+    if route != previous_route:
         return False
-    if (nsfw_policy.explicit_age_conflict(d) or len(article_codes(d) | article_codes(old)) > 1
-            or incompatible(d, old)):
+    # Contradictory readings of one paid option must not replace the saved terms.
+    if d.get('price') is None and old.get('price') is not None:
         return True
-    # Separate routes have independent terms. Within a route only the price
-    # may change without a new publication revision.
-    if route and previous_route and route != previous_route:
-        return False
+    if nsfw_policy.explicit_age_conflict(d) or incompatible(d, old):
+        return True
+    # Within a known route only the price may change without a new revision.
     if any(d.get(k) != old.get(k) for k in ('currency', 'deposit')):
         return True
     # A previously archived legacy headline may be restored as a live quote.
@@ -521,7 +558,7 @@ def single_post_disagreement(d, old):
             old.get('status') == 'archive' and not route and not previous_route
             and legacy_post(old) and legacy_post(d)):
         return True
-    if route and route == previous_route:
+    if route:
         return False
     return d.get('price') != old.get('price') and {d.get('price'), old.get('price')} != stock_prices(old)
 
@@ -647,13 +684,18 @@ def resolve(c,d,extra=()):
             remember(c,'edition:ambiguous:'+original,True)
             key=digest('catalog SKU',original,sku);ambiguous=True
     conflicts=set()
+    release_conflicts=set()
     candidates={}
     for other in rows:
         other['jan']=barcode(other)
-        if other['url']==d['url'] and other['key']==key and not incompatible(d,other):
+        if release_disagreement(d, other):
+            release_conflicts.add(other['key'])
+            conflicts.add(other['key'])
             continue
         if incompatible(d,other):
             conflicts.add(other['key'])
+            continue
+        if other['url']==d['url'] and other['key']==key:
             continue
         # Cross-category matches belong in the family layer. Reusing another
         # edition here could also reuse its lot on the next import.
@@ -663,7 +705,13 @@ def resolve(c,d,extra=()):
         if reason:
             candidates[other['key']]=reason
     valid={k:r for k,r in candidates.items() if k not in conflicts}
-    if key in conflicts:
+    if key in release_conflicts:
+        # The ordinary edition key omits production and model_family. Keep the
+        # split stable on reimport, even when an old alias points to a mixed key.
+        key = digest('release', original, d.get('production'), d.get('model_family'),
+                     d.get('variant'), d.get('franchise'), d.get('character'))
+        d['identity_ambiguous'] = True
+    elif key in conflicts:
         from local_extract import article_codes
         codes=sorted(code.casefold() for code in article_codes(d))
         discriminator=sku or ('|'.join(codes) if codes else '')

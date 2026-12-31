@@ -4,6 +4,7 @@ background_python.py
 batch_review.py
 budget.py
 catalog_bridge.py
+category_recheck.py
 codex_bridge.py
 collection_sources.py
 comparisons.py
@@ -46,6 +47,7 @@ forum.py
 forum_actions.py
 forum_inbox.py
 forum_transport.py
+historical_photos.py
 identity_merge.py
 initial_search.py
 interest_art.py
@@ -69,6 +71,8 @@ nsfw_visual_learning.py
 offer_groups.py
 parcel_reference.py
 pending_family_resolution.py
+photo_attribution.py
+photo_clarification.py
 pilot_answers.py
 private_config.py
 public_media.py

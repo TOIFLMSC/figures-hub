@@ -22,12 +22,12 @@ def open_families(audit):
     return rows, len(plan['rows'])
 
 
-def live_controls(c, audit, specs, known, *, versioned=False):
+def live_controls(c, audit, specs, known, *, versioned=False, warnings=None):
     """Present the same owner questions as the heartbeat, with a legacy display filter."""
     audit.row_factory = sqlite3.Row
     audit.execute('BEGIN')
     reserved = nightly_family_forecasts.reserved_family_rows(audit)[1]
-    index = review_questions.build(c, dict(cases=list(specs.values())), family_reserved=reserved)
+    index = review_questions.build(c, dict(cases=list(specs.values())), family_reserved=reserved, warnings=warnings)
     records = nightly_review.registry(c).get('manual_queue', {})
     available = sorted(index.cards, key=lambda cid: index.questions[cid]['priority'])
     if not versioned:
@@ -40,7 +40,8 @@ def live_controls(c, audit, specs, known, *, versioned=False):
     refresh = {cid for cid, rev in revisions.items() if versioned and cid+'@'+rev not in known}
     if versioned:
         refresh.update(cid for cid, rev in question_revisions.items()
-                       if cid+'#'+rev not in known and any(key.startswith(cid+'#') for key in known))
+                       if cid+'#'+rev not in known and
+                       (cid in index.photos or any(key.startswith(cid+'#') for key in known)))
     banners = {cid: index.cards[cid]['html'].split('<div class="pilot-proposal">',1)[1].split('</div>',1)[0]
                for cid in controls if cid in known and '<div class="pilot-proposal">' in index.cards[cid]['html']}
     visible = known | set(available)
@@ -82,6 +83,10 @@ def current_cases(data, controls, c, audit, pilots):
             banner = f'<div class="pilot-proposal"><strong>{queue.esc(label)}</strong><br>{queue.esc(proposal["reason"])}</div>'
             spec['html'] = spec['html'].replace('<div class="cards">', banner + '<div class="cards">', 1)
             cases[cid] = dict(spec,signed_pilot=True)
+    index = review_questions.build(c, manifest, family_reserved=reserved)
+    for cid, item in cases.items():
+        if cid in index.photos:
+            item['html'] = index.cards[cid]['html']
     priorities=queue.ReviewPriorities(c)
     for row, spec in zip(families, family_live_review.FamilyReview.render_specs(families, family_offset,data), strict=True):
         if row['id'] in cases:
@@ -91,7 +96,7 @@ def current_cases(data, controls, c, audit, pilots):
         cases[row['id']] = dict(spec, family_review=True,display_priority=priorities.family(row))
     for case in cases.values():
         if not case.get('family_review'):case['html']=queue.distinct_galleries(case['html'],data)
-    return list(cases.values()), family_offset
+    return list(queue.display_cases(c,cases.values())), family_offset
 
 
 def render(data, controls, pilots):

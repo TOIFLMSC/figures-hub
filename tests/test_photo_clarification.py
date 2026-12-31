@@ -1,0 +1,615 @@
+"""Synthetic mixed albums for the ordinary and sampled review paths."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from io import BytesIO
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+import albums
+import batch_review
+import category_recheck
+import duplicate_review_queue as queue
+import feed_composition
+import identity_merge
+import historical_photos
+import nightly_review
+import nsfw_policy
+import photo_clarification
+import review_media
+import storage
+from domain import Settings, digest, now
+from duplicate_review_live import Review, create_app
+from duplicate_review_pilot import pilot_signature
+
+
+class PhotoTests(TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.folder / 'personal.sqlite'
+        storage.setup(self.path)
+        self.files = []
+        for color in ('red', 'green', 'blue', 'gold', 'black', 'white'):
+            buffer = BytesIO()
+            Image.new('RGB', (80, 80), color).save(buffer, 'PNG')
+            self.files.append(albums.cache(self.folder, buffer.getvalue()))
+        self.source = 'https://t.me/figures'
+        self.url = self.source + '/100'
+        self.fingerprint = digest('Synthetic gallery')
+        self.report = self.folder / 'review.html'
+        with storage.db(self.path) as c:
+            q = dict(Settings(query='Hero', kind='Персонаж').model_dump(), revision='test')
+            q['id'] = storage.save(c, 'interests', q)
+            shop = dict(name='Shop', sources=[dict(url=self.source, role='Все данные')])
+            shop['id'] = storage.save(c, 'shops', shop)
+            base = dict(name='Hero', character='Hero', maker='Studio', scale='1/6', franchise='Story',
+                        date=now()[:10], price=37500, status='preorder', vendor='Shop', currency='RUB',
+                        shop_id=shop['id'])
+            self.a, self.b = storage.transfer(c, 'interests', q, [
+                dict(base, url=self.url, source_fingerprint=self.fingerprint, source_photo_count=5,
+                     photo_scope='shared', height_cm=30, evidence='Артикул 12345'),
+                dict(base, url='https://t.me/seller/123', source_fingerprint='different', height_cm=31,
+                     evidence='Артикул 12346', vendor='Seller', source_photo_count=1)])[0]
+            albums.attach(c, self.a['lot'], self.files[:5])
+            albums.attach(c, self.b['lot'], [self.files[-1]])
+            self.context(c)
+        self.keys = sorted([self.a['key'], self.b['key']])
+        groups, _ = identity_merge.read_snapshot(self.path)
+        self.spec = dict(id='AB', kind='review', keys=self.keys, reason='Совпадение кадров',
+                         identity_revision=queue.identity_revision(groups, self.keys))
+        self.spec['html'] = queue.section(self.spec, [
+            queue.identity_card(groups[key], self.folder, chr(65+i)) for i, key in enumerate(self.keys)])
+        self.manifest = dict(cases=[self.spec])
+        self.review = Review(self.path, self.manifest)
+        self.addCleanup(self.review.close_history)
+        self.enterContext(patch('duplicate_review_learning.predict_before_answer'))
+        self.client = TestClient(create_app(self.review, self.report, 'test-token', 8792),
+                                 base_url='http://127.0.0.1:8792', headers={'X-Review-Token': 'test-token'})
+
+    def context(self, c, restricted=False):
+        report = dict(url=self.url, source=self.source, version=feed_composition.VERSION,
+                      source_fingerprint=self.fingerprint, fingerprint='post', revision='album',
+                      mixed_reason='multiple_products', price_scope='unit',
+                      products=[dict(state='matched'), dict(state='restricted' if restricted else 'matched')])
+        storage.remember(c, feed_composition._context_key(self.url), 'feed-composition:test')
+        storage.remember(c, 'feed-composition:test', report)
+        storage.remember(c, 'feed-composition-mixed:' + digest(self.url, self.fingerprint), True)
+        storage.remember(c, 'feed-composition-media:album', self.files[:5])
+
+    def control(self):
+        groups, _ = identity_merge.read_snapshot(self.path)
+        item = dict(case_id='AB', kind='identity', keys=self.keys, decision='distinct', confidence=.97,
+                    revision=batch_review.identity_revision(groups, self.keys))
+        plan = dict(id='night', groups=[dict(id='group', sample=['AB'], proposals=[item])])
+        with storage.db(self.path) as c:
+            storage.remember(c, nightly_review.REGISTRY, dict(plans=['night']))
+            storage.remember(c, 'review-batch-plan:night',
+                             dict(plan=plan, signature=pilot_signature(plan), authorized=True))
+        with closing(sqlite3.connect(self.path.with_name('nsfw-retrained-audit.sqlite'))) as c, c:
+            c.execute('CREATE TABLE family_review_plan(signature,plan_json)')
+            c.execute('CREATE TABLE family_review_followups(signature,plan_json)')
+            c.execute('CREATE TABLE family_review_answers(case_id)')
+            family = dict(rows=[])
+            c.execute('INSERT INTO family_review_plan VALUES (?,?)', (pilot_signature(family), json.dumps(family)))
+
+    def payload(self):
+        version = self.review.live_questions(set())['question_revisions']['AB']
+        return dict(case_id='AB', revision=version,
+                    labels=dict(zip(self.files, ('character', 'shared', 'other', 'ad', 'unsure'))))
+
+    def test_ordinary_stages_are_separate_from_owner_decisions(self):
+        info = self.review.live_questions(set())
+        html = info['cases'][0]['html']
+        self.assertIn('data-step="photos"', html)
+        self.assertIn('На каких фото только Hero?', html)
+        self.assertIn('Цена за одну фигурку', html)
+        self.assertNotIn('class="decision"', html)
+        self.assertEqual(html.count('class="photo-check"'), 5)
+        self.assertEqual(self.client.post('/api/decisions', json={'AB': {'decision': 'same'}}).status_code, 409)
+        payload = self.payload()
+        self.assertEqual(self.client.post('/api/photos', json=payload, headers={'X-Review-Token': 'other'}).status_code, 403)
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 200)
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 200)
+        self.assertEqual(self.client.post('/api/photos', json=dict(payload, labels={})).status_code, 409)
+        self.assertFalse(self.review.state())
+        info = self.review.live_questions({'AB#' + payload['revision']})
+        html = info['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertNotIn('class="photo-check"', html)
+        self.assertIn('Совместный кадр', html)
+        for frame in self.files[2:5]:
+            self.assertNotIn(frame, html)
+        self.assertNotEqual(info['question_revisions']['AB'], payload['revision'])
+        with storage.db(self.path, read_only=True) as c:
+            self.assertEqual(photo_clarification.confirmed(c, self.a, self.files), ['/api/media/' + self.files[0]])
+            self.assertEqual(c.execute("SELECT count(*) FROM metadata WHERE key LIKE 'photo-clarification:%'").fetchone()[0], 1)
+            self.assertFalse(c.execute('SELECT 1 FROM duplicate_feedback').fetchone())
+        with self.assertRaises(ValueError):
+            self.review.submit({'AB': {'decision': 'same', 'question_revision': payload['revision']}})
+        self.assertEqual(self.review.submit({'AB': {'decision': 'distinct',
+            'question_revision': info['question_revisions']['AB']}}, acknowledge=True)['AB']['status'], 'waiting')
+
+    def test_suggestions_are_read_only_and_never_select_or_close_a_question(self):
+        first = self.review.live_questions(set())
+        notes = dict(zip(self.files, ('character', 'other', 'shared', 'ad', 'unsure', 'character')))
+        notes['unrelated.png'] = 'other'
+        provider = SimpleNamespace(suggestions=lambda c, album: notes)
+        with patch.dict(sys.modules, photo_advice=provider):
+            current = self.review.live_questions(set())
+            self.assertEqual(first['question_revisions'], current['question_revisions'])
+            html = current['cases'][0]['html']
+            self.assertEqual(html.count('Подсказка Sol'), 5)
+            self.assertIn('другой персонаж', html)
+            self.assertNotIn('unrelated.png', html)
+            self.assertNotIn(self.files[-1], html)
+            self.assertNotIn(' checked', html)
+            self.assertNotIn(' selected', html)
+            self.assertEqual(self.client.get('/api/queue?controls=questions',
+                headers={'X-Review-Token': 'other'}).status_code, 403)
+            self.assertEqual(self.client.get('/api/queue?controls=nightly&versioned=1',
+                headers={'X-Review-Token': 'other'}).status_code, 403)
+            self.assertFalse(self.review.state())
+            with storage.db(self.path, read_only=True) as c:
+                self.assertFalse(c.execute('SELECT 1 FROM duplicate_feedback').fetchone())
+                self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key LIKE 'photo-clarification:%'").fetchone())
+            labels = dict(zip(self.files[:5], ('other', 'character', 'shared', 'ad', 'unsure')))
+            self.review.clarify_photos(dict(case_id='AB', revision=first['question_revisions']['AB'], labels=labels))
+            html = self.review.live_questions(set())['cases'][0]['html']
+            self.assertNotIn('Подсказка Sol', html)
+            self.assertIn(self.files[1], html)
+            self.assertNotIn(self.files[0], html)
+
+    def test_control_never_shows_cached_advice_from_an_ordinary_question(self):
+        import photo_advice
+        permit = dict(characters={'Hero': 'Hero'}, files=self.files[:1])
+        (self.folder / photo_advice.PERMITS).write_text(
+            json.dumps({photo_advice.source(self.a): permit}), encoding='utf-8')
+        with storage.db(self.path) as c:
+            index, _ = self.review.current_questions(c)
+            album = index.photos['AB']['album']
+            storage.remember(c, photo_advice._key(album, permit), {self.files[0]: 'other'})
+        ordinary = self.review.live_questions(set())
+        self.assertIn('Подсказка Sol', ordinary['cases'][0]['html'])
+        saved = dict(self.spec, html=ordinary['cases'][0]['html'])
+        self.control()
+        old = {'AB', 'AB#' + ordinary['question_revisions']['AB']}
+        for result in (self.review.live_controls(old, versioned=True), self.review.live_questions(old)):
+            self.assertIn('data-step="photos"', result['cases'][0]['html'])
+            self.assertNotIn('Подсказка Sol', result['cases'][0]['html'])
+        with storage.db(self.path, read_only=True) as c:
+            index, _ = self.review.current_questions(c)
+            self.assertEqual(index.photos['AB']['suggestions'], {})
+        queue.assemble(self.report, dict(cases=[saved]), 'test-token', 8792, set(), pilot=True)
+        self.assertNotIn('Подсказка Sol', self.report.read_text('utf-8'))
+
+    def test_advice_is_limited_to_current_allowed_choices(self):
+        def suggestions(c, album):
+            return {self.files[0]: 'character', self.files[1]: 'other', self.files[2]: '<script>',
+                    self.files[3]: ['character'], self.files[-1]: 'shared'}
+        with patch.dict(sys.modules, photo_advice=SimpleNamespace(suggestions=suggestions)):
+            html = self.review.live_questions(set())['cases'][0]['html']
+            self.assertEqual(html.count('Подсказка Sol'), 2)
+            self.assertNotIn('<script>', html)
+            with storage.db(self.path) as c:
+                storage.remember(c, 'feed-composition-media:album', self.files[1:5])
+            html = self.review.live_questions(set())['cases'][0]['html']
+            self.assertEqual(html.count('Подсказка Sol'), 1)
+            self.assertNotIn(self.files[0], html)
+            with storage.db(self.path) as c:
+                self.context(c, restricted=True)
+            self.assertNotIn('Подсказка Sol', self.review.live_questions(set())['cases'][0]['html'])
+        with patch.dict(sys.modules, photo_advice=SimpleNamespace()):
+            with storage.db(self.path) as c:
+                self.context(c)
+            self.assertNotIn('Подсказка Sol', self.review.live_questions(set())['cases'][0]['html'])
+
+    def test_control_keeps_case_and_sample_and_requires_fresh_revision(self):
+        self.control()
+        result = self.review.live_controls(set(), versioned=True)
+        self.assertEqual(result['controls'], ['AB'])
+        self.assertIn('data-step="photos"', result['cases'][0]['html'])
+        payload = self.payload()
+        self.review.clarify_photos(payload)
+        result = self.review.live_controls({'AB', 'AB#' + payload['revision']}, versioned=True)
+        self.assertEqual(result['controls'], ['AB'])
+        self.assertIn('data-step="comparison"', result['cases'][0]['html'])
+        self.assertIn('pilot-proposal', result['cases'][0]['html'])
+        self.assertFalse(self.review.state())
+        self.assertEqual(self.review.submit({'AB': {'decision': 'distinct',
+            'question_revision': result['question_revisions']['AB']}}, acknowledge=True)['AB']['status'], 'waiting')
+
+    def test_waiting_owner_answer_is_rechecked_before_merge(self):
+        self.review.clarify_photos(self.payload())
+        version = self.review.live_questions(set())['question_revisions']['AB']
+        answer = dict(decision='same', question_revision=version, note='Сверено')
+        self.assertEqual(self.review.submit({'AB': answer}, acknowledge=True)['AB']['status'], 'waiting')
+        with storage.db(self.path) as c:
+            self.context(c, restricted=True)
+        self.review.retry()
+        saved = self.review.state()['AB']
+        self.assertEqual((saved['status'], saved['decision'], saved['note']), ('review', 'same', 'Сверено'))
+        with storage.db(self.path, read_only=True) as c:
+            self.assertEqual(c.execute('SELECT count(DISTINCT family) FROM family_members').fetchone()[0], 2)
+            self.assertNotEqual(c.execute('SELECT decision FROM duplicate_feedback').fetchone()[0], 'same')
+        self.review.retry()
+        self.assertEqual(self.review.state()['AB'], saved)
+
+    def test_waiting_owner_answer_survives_restart_and_reordered_files(self):
+        self.review.clarify_photos(self.payload())
+        version = self.review.live_questions(set())['question_revisions']['AB']
+        self.review.submit({'AB': dict(decision='same', question_revision=version)}, acknowledge=True)
+        with storage.db(self.path) as c:
+            storage.remember(c, 'feed-composition-media:album', self.files[:5][::-1])
+        reopened = Review(self.path, self.manifest)
+        reopened.retry()
+        self.assertEqual(reopened.state()['AB']['status'], 'applied')
+
+    def test_stale_waiting_answer_cannot_close_a_strong_transitive_pair(self):
+        self.review.clarify_photos(self.payload())
+        with storage.db(self.path) as c:
+            q = storage.rows(c, 'interests')[0]
+            third, = storage.transfer(c, 'interests', q, [dict(
+                name='Hero', character='Hero', maker='Studio', scale='1/6', franchise='Story',
+                date=now()[:10], price=100, status='stock', vendor='Seller', currency='RUB',
+                url='https://t.me/third/123', height_cm=33)])[0]
+            albums.attach(c, third['lot'], [self.files[-1]])
+        cases = [self.spec, dict(id='BC', kind='review', keys=sorted([self.b['key'], third['key']]),
+                                 html='<div class="cards"></div>'),
+                 dict(id='AC', kind='review', keys=sorted([self.a['key'], third['key']]),
+                      html='<div class="cards"></div>')]
+        self.review.replace_manifest(dict(cases=cases))
+        with storage.db(self.path) as c:
+            c.execute('''INSERT INTO duplicate_review_features(case_id,left_key,right_key,scope,features,captured)
+                         VALUES(?,?,?,?,?,?)''', ('AC', *cases[-1]['keys'], 'scope',
+                         json.dumps(dict(strong=True, warnings=[], trusted=2)), now()))
+        revision = self.review.live_questions(set())['question_revisions']['AB']
+        self.review.submit({'AB': dict(decision='same', question_revision=revision),
+                            'BC': dict(decision='same')}, acknowledge=True)
+        with storage.db(self.path) as c:
+            storage.remember(c, 'feed-composition-media:album', self.files[1:5])
+        self.review.retry()
+        self.assertEqual(self.review.state()['AB']['status'], 'review')
+        self.assertNotIn('AC', self.review.state())
+        with storage.db(self.path, read_only=True) as c:
+            self.assertFalse(c.execute('SELECT 1 FROM duplicate_review_derived').fetchone())
+            self.assertEqual(c.execute('SELECT count(DISTINCT family) FROM family_members').fetchone()[0], 3)
+
+    def test_restricted_neighbor_never_leaks_to_html_or_queue(self):
+        with storage.db(self.path) as c:
+            self.context(c, restricted=True)
+        queue.assemble(self.report, self.manifest, 'test-token', 8792, set())
+        for html in (self.report.read_text('utf-8'), self.review.live_questions(set())['cases'][0]['html'],
+                     self.review.additions(0)['cases'][0]['html']):
+            self.assertIn('data-step="waiting"', html)
+            self.assertNotIn(self.url, html)
+            self.assertNotIn(self.files[0], html)
+        with self.assertRaises(ValueError):
+            self.review.submit({'AB': {'decision': 'same'}})
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
+
+    def test_source_only_album_survives_reordering_but_not_file_change(self):
+        with storage.db(self.path) as c:
+            c.execute('DELETE FROM albums WHERE lot=?', (self.a['lot'],))
+        payload = self.payload()
+        with storage.db(self.path) as c:
+            storage.remember(c, 'feed-composition-media:album', self.files[:5][::-1])
+        self.assertEqual(self.payload(), payload)
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 200)
+        with storage.db(self.path) as c:
+            storage.remember(c, 'feed-composition-media:album', self.files[1:])
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 409)
+
+    def test_old_detached_frame_stays_blocked_after_source_album_reset(self):
+        with storage.db(self.path) as c:
+            c.execute('DELETE FROM albums WHERE lot=?', (self.a['lot'],))
+            self.context(c, restricted=True)
+        path = '/media/' + self.files[0]
+        self.assertEqual(self.client.get(path).status_code, 404)
+        with storage.db(self.path) as c:
+            c.execute("DELETE FROM metadata WHERE key='feed-composition-media:album'")
+        self.assertEqual(self.client.get(path).status_code, 404)
+
+    def test_category_only_frame_requires_current_receipt(self):
+        with storage.db(self.path) as c:
+            item = dict(self.b, url='https://t.me/other/34', photo_scope='')
+            storage.save(c, 'nsfw_reviews', dict(item=item, items=[item], state='pending',
+                                                  key=nsfw_policy.identity(item)))
+            name = self.files[0]
+            c.execute('DELETE FROM albums WHERE lot=?', (self.a['lot'],))
+            c.execute("DELETE FROM metadata WHERE key='feed-composition-media:album'")
+            storage.remember(c, review_media.key(item), dict(files=[name], feed_version='fresh'))
+            storage.remember(c, 'feed:latest:' + digest(item.get('source_url') or 'https://t.me/other', item['url']), 'fresh')
+        self.assertEqual(self.client.get('/media/' + name).status_code, 200)
+        with storage.db(self.path) as c:
+            storage.remember(c, 'feed:latest:' + digest(item.get('source_url') or 'https://t.me/other', item['url']), 'changed')
+        self.assertEqual(self.client.get('/media/' + name).status_code, 404)
+
+    def test_category_media_uses_only_clarified_portrait_for_detached_or_old_album(self):
+        with storage.db(self.path) as c:
+            c.execute('DELETE FROM albums WHERE lot=?', (self.a['lot'],))
+        self.review.clarify_photos(self.payload())
+        row = dict(item=self.a, items=[self.a], key=nsfw_policy.identity(self.a))
+        with storage.db(self.path) as c:
+            files, shared, _ = queue.category_media(c, row, self.folder)
+            self.assertEqual(files, ['media/' + self.files[0]])
+            self.assertFalse(shared)
+            albums.attach(c, self.a['lot'], self.files[:5])
+            self.assertEqual(queue.category_media(c, row, self.folder)[0], ['media/' + self.files[0]])
+            storage.remember(c, 'feed-composition-media:album', self.files[1:5])
+            self.assertEqual(queue.category_media(c, row, self.folder)[0], [])
+
+    def test_category_age_restrictions_cover_reason_feedback_and_secondary_sources(self):
+        with storage.db(self.path) as c:
+            item = dict(self.b, url='https://t.me/other/34', photo_scope='')
+            row = dict(item=item, items=[item, self.a], state='pending', key=nsfw_policy.identity(item))
+            row['id'] = storage.save(c, 'nsfw_reviews', dict(row, reason='Персонажу 17 лет'))
+            name = self.files[0]
+            c.execute('DELETE FROM albums WHERE lot=?', (self.a['lot'],))
+            c.execute("DELETE FROM metadata WHERE key='feed-composition-media:album'")
+            storage.remember(c, review_media.key(item), dict(files=[name]))
+        self.assertEqual(self.client.get('/media/' + name).status_code, 404)
+        self.assertIn('data-step="waiting"', self.review.live_questions(set())['cases'][0]['html'])
+        with storage.db(self.path) as c:
+            storage.save(c, 'nsfw_reviews', row)
+            storage.remember(c, 'nsfw:feedback:' + row['key'], dict(reason='Персонажу 17 лет'))
+        self.assertEqual(self.client.get('/media/' + name).status_code, 404)
+        self.assertIn('data-step="waiting"', self.review.live_questions(set())['cases'][0]['html'])
+
+    def test_protected_source_never_passes_legacy_no_html_check(self):
+        self.spec.pop('html')
+        with storage.db(self.path) as c:
+            c.execute("UPDATE listings SET value=json_set(value,'$.url','https://t.me/c/100/3') WHERE lot=?",
+                      (self.a['lot'],))
+        self.assertNotIn('https://t.me/c/', self.review.live_questions(set())['cases'][0]['html'])
+        self.assertEqual(self.client.post('/api/decisions', json={'AB': {'decision': 'same'}}).status_code, 409)
+
+    def test_independent_barcode_allows_comparison_without_guessing_gallery(self):
+        with storage.db(self.path) as c:
+            c.execute("""UPDATE listings SET value=json_set(value,'$.jan','4901234567894',
+                      '$.height_cm',30,'$.evidence','')""")
+        result = self.review.live_questions(set())
+        html = result['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertIn('JAN', html)
+        self.assertNotIn(self.files[0], html)
+        self.assertNotIn('Фото с подтверждённой привязкой', html)
+        self.assert_incompatible_offers_need_photos()
+
+    def assert_incompatible_offers_need_photos(self):
+        for field, first, second in [('production','official','replica'), ('model_family','One','Two')]:
+            with self.subTest(field=field):
+                with storage.db(self.path) as c:
+                    for lot,value in [(self.a['lot'], first), (self.b['lot'], second)]:
+                        c.execute("UPDATE listings SET value=json_set(value,?,?) WHERE lot=?",
+                                  ('$.'+field,value,lot))
+                self.assertIn('data-step="photos"', self.review.live_questions(set())['cases'][0]['html'])
+                with storage.db(self.path) as c:
+                    c.execute("UPDATE listings SET value=json_remove(value,?)", ('$.'+field,))
+
+    def test_only_an_independently_assigned_duplicate_is_a_reference(self):
+        with storage.db(self.path) as c:
+            c.execute("""UPDATE listings SET value=json_set(value,'$.variant','A',
+                      '$.evidence','Артикул 12345')""")
+            c.execute("UPDATE listings SET value=json_set(value,'$.shop_id',99,'$.height_cm',30.5) WHERE lot=?",
+                      (self.b['lot'],))
+            albums.attach(c, self.b['lot'], [self.files[0]])
+            storage.remember(c, 'photo-assignment:' + self.b['lot'], ['/api/media/' + self.files[0]])
+        result = self.review.live_questions(set())
+        html = result['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertIn('Точная копия привязанного кадра другого продавца', html)
+        self.assertNotIn(self.files[1], html)
+        self.assert_incompatible_offers_need_photos()
+        with storage.db(self.path) as c:
+            self.assertIsNone(photo_clarification.confirmed(c, self.a, self.files))
+            storage.remember(c, 'photo-assignment:' + self.b['lot'], [])
+        self.assertIn('data-step="photos"', self.review.live_questions(set())['cases'][0]['html'])
+
+    def test_no_photo_left_means_waiting_even_in_signed_control(self):
+        self.control()
+        with storage.db(self.path) as c:
+            storage.remember(c, 'feed-composition-media:album', [])
+        result = self.review.live_controls(set(), versioned=True)
+        self.assertEqual(result['controls'], ['AB'])
+        self.assertIn('data-step="waiting"', result['cases'][0]['html'])
+        self.assertNotIn('class="decision"', result['cases'][0]['html'])
+        self.assertNotIn('class="photo-submit"', result['cases'][0]['html'])
+        self.assertEqual(self.client.post('/api/decisions', json={'AB': {'decision': 'same',
+            'question_revision': result['question_revisions']['AB']}}).status_code, 409)
+
+    def test_old_shared_album_without_context_needs_owner_photo(self):
+        with storage.db(self.path) as c:
+            c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('data-step="photos"', html)
+        self.assertIn('В публикации общая галерея', html)
+        self.assertNotIn('Цена за одну фигурку', html)
+        self.assertNotIn('Фото с подтверждённой привязкой', html)
+
+    def test_single_surviving_shared_offer_is_held_by_batch_warning_only(self):
+        self.control()
+        with storage.db(self.path) as c:
+            c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")
+        first = self.review.live_controls(set(), versioned=True)
+        self.assertIn('data-step="photos"', first['cases'][0]['html'])
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 200)
+        with storage.db(self.path) as c:
+            storage.save(c, 'jobs', dict(kind='feed', gaps=['Персонажу 17 лет'],
+                                        decisions=[dict(url=self.url), dict(url=self.b['url'])]))
+        with patch.object(historical_photos, 'warnings_by_url', wraps=historical_photos.warnings_by_url) as read:
+            self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
+            live = self.review.live_controls(set(), versioned=True)
+            self.assertEqual(read.call_count, 1)
+            for frame in self.files[:5]:
+                self.assertEqual(self.client.get('/media/' + frame).status_code, 404)
+            self.assertEqual(self.client.get('/media/' + self.files[-1]).status_code, 200)
+            self.assertEqual(read.call_count, 1)
+        queue.assemble(self.report, self.manifest, 'test-token', 8792, set())
+        for html in (live['cases'][0]['html'], self.review.live_questions(set())['cases'][0]['html'],
+                     self.review.additions(0)['cases'][0]['html'], self.report.read_text('utf-8')):
+            self.assertIn('data-step="waiting"', html)
+            self.assertNotIn(self.url, html)
+            for name in self.files[:5]:
+                self.assertNotIn(name, html)
+        with storage.db(self.path, read_only=True) as c:
+            projection = photo_clarification.Projection(c, self.keys)
+            self.assertFalse(projection.by_lot[self.b['lot']].protected)
+            self.assertFalse(storage.meta(c, 'nsfw:veto:' + nsfw_policy.identity(self.a)))
+        with self.assertRaises(ValueError):
+            self.review.submit({'AB': {'decision':'same', 'question_revision':live['question_revisions']['AB']}})
+
+    def test_offline_hold_survives_missing_job_history(self):
+        with storage.db(self.path) as c:
+            c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")
+            storage.remember(c, 'photo-history-warning:' + digest(self.url, self.fingerprint), True)
+        self.assertIn('data-step="waiting"', self.review.live_questions(set())['cases'][0]['html'])
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
+
+    def test_identical_ordered_album_preserves_only_current_owner_photo(self):
+        with storage.db(self.path) as c:
+            c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")
+            legacy = dict(self.a, lot='legacy', key='old', name='Other', character='Other',
+                          source_fingerprint='', source_photo_count=5)
+            c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                      ('legacy', 'old', json.dumps(legacy)))
+            albums.attach(c, 'legacy', self.files[:5])
+            storage.remember(c, 'photo-assignment:' + self.a['lot'], ['/api/media/' + self.files[0]])
+            projection = photo_clarification.Projection(c, self.keys)
+            self.assertEqual(projection.by_lot[self.a['lot']].assigned, {self.files[0]})
+            self.assertFalse(projection.by_lot['legacy'].assigned)
+            self.assertFalse(projection.by_lot['legacy'].choices)
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertIn(self.files[0], html)
+        self.assertNotIn(self.files[1], html)
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 200)
+        with storage.db(self.path) as c:
+            albums.attach(c, 'legacy', self.files[:5][::-1])
+        self.assertIn(photo_clarification.VERSIONS, self.review.live_questions(set())['cases'][0]['html'])
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
+        with storage.db(self.path) as c:
+            albums.attach(c, 'legacy', self.files[:5])
+            c.execute("UPDATE listings SET value=json_set(value,'$.source_fingerprint','new') WHERE lot='legacy'")
+        self.assertIn(photo_clarification.VERSIONS, self.review.live_questions(set())['cases'][0]['html'])
+        with storage.db(self.path) as c:
+            c.execute("""UPDATE listings SET value=json_set(value,'$.source_fingerprint','',
+                      '$.nsfw_reason','Персонажу 17 лет') WHERE lot='legacy'""")
+        self.assertIn(photo_clarification.PROTECTED, self.review.live_questions(set())['cases'][0]['html'])
+
+    def test_cached_category_frame_only_checks_its_own_review(self):
+        with storage.db(self.path) as c:
+            target = dict(self.a, url='https://t.me/other/33', photo_scope='', nsfw_reason='Персонажу 17 лет')
+            other = dict(self.b, url='https://t.me/other/34', photo_scope='')
+            for item in (target, other):
+                storage.save(c, 'nsfw_reviews', dict(item=item, items=[item], state='pending',
+                                                      key=nsfw_policy.identity(item)))
+            storage.remember(c, review_media.key(target), dict(files=[self.files[-1]]))
+        with patch.object(photo_clarification, 'blocked_category', wraps=photo_clarification.blocked_category) as check:
+            self.assertEqual(self.client.get('/media/' + self.files[-1]).status_code, 404)
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(check.call_args.args[1]['item']['url'], target['url'])
+
+    def test_retry_rechecks_saved_category_under_write_lock_and_fresh_reservations(self):
+        self.control()
+        specs = [dict(id='old', kind='nsfw', review_id=12, superseded=True),
+                 dict(id='current', kind='nsfw', review_id=12)]
+        self.review.replace_manifest(dict(cases=specs))
+        with storage.db(self.path) as c:
+            c.execute("INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)",
+                      ('current', '[]', 'excluded', 'Сохранённый ответ', 'review', category_recheck.BLOCKED, now()))
+        with patch('nightly_family_forecasts.reserved_family_reviews', return_value=({'family'}, {12})), \
+                patch.object(category_recheck, '_apply') as apply:
+            self.review.retry()
+            apply.assert_not_called()
+        def apply(c, spec, answer):
+            self.assertTrue(c.in_transaction)
+            self.assertEqual(spec, specs[1])
+            self.assertEqual(answer['note'], 'Сохранённый ответ')
+            with self.assertRaises(sqlite3.OperationalError):
+                with storage.db(self.path, timeout=0):
+                    self.fail('Ожидалась блокировка записи')
+        with patch.object(category_recheck, '_apply', side_effect=apply) as operation, \
+                patch.object(category_recheck, 'retry', wraps=category_recheck.retry) as retry:
+            self.review.retry()
+            self.review.retry()
+            self.assertEqual(operation.call_count, 1)
+            self.assertEqual(retry.call_count, 1)
+            self.assertEqual(retry.call_args.args[1], self.review.specs)
+            self.assertIn('AB', retry.call_args.kwargs['reserved_cases'])
+        with storage.db(self.path, read_only=True) as c:
+            self.assertEqual(c.execute("SELECT status FROM duplicate_review_answers").fetchone()[0], 'applied')
+
+    def test_retry_never_replays_a_missing_or_changed_manifest(self):
+        self.review.replace_manifest(dict(cases=[dict(id='only', kind='nsfw', review_id=12)]))
+        with storage.db(self.path) as c:
+            c.execute("INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)",
+                      ('unknown', '[]', 'excluded', '', 'review', category_recheck.BLOCKED, now()))
+        with patch.object(category_recheck, 'retry') as retry:
+            self.review.retry()
+            retry.assert_not_called()
+            with storage.db(self.path) as c:
+                c.execute("UPDATE duplicate_review_answers SET case_id='only'")
+            self.path.with_name('duplicate-review-current.json').write_text(json.dumps(dict(
+                cases=[dict(id='only', kind='nsfw', review_id=12, superseded=True)])), 'utf-8')
+            self.review.retry()
+            retry.assert_not_called()
+
+    def test_stale_tab_and_partial_payload_cannot_change_assignments(self):
+        payload = self.payload()
+        incomplete = dict(payload, labels={self.files[0]: 'character'})
+        with self.assertRaises(ValueError):
+            self.review.clarify_photos(incomplete)
+        with storage.db(self.path) as c:
+            storage.remember(c, 'photo-assignment:' + self.a['lot'], ['/api/media/' + self.files[0]])
+        with self.assertRaises(ValueError):
+            self.review.clarify_photos(payload)
+        with storage.db(self.path, read_only=True) as c:
+            self.assertEqual(storage.meta(c, 'photo-assignment:' + self.a['lot']), ['/api/media/' + self.files[0]])
+            self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key LIKE 'photo-clarification:%'").fetchone())
+
+    def test_changed_source_cannot_reuse_old_labels(self):
+        payload = self.payload()
+        self.review.clarify_photos(payload)
+        with storage.db(self.path) as c:
+            c.execute("UPDATE listings SET value=json_set(value,'$.source_fingerprint','edited') WHERE lot=?",
+                      (self.a['lot'],))
+            self.assertIsNone(photo_clarification.confirmed(c, self.a, self.files))
+        with self.assertRaises(ValueError):
+            self.review.clarify_photos(payload)
+
+    def test_one_submission_wins_between_tabs(self):
+        payload = self.payload()
+        second = Review(self.path, self.manifest)
+        def post(review, label):
+            try:
+                review.clarify_photos(dict(payload, labels=dict(payload['labels'], **{self.files[0]: label})))
+                return 'saved'
+            except ValueError:
+                return 'conflict'
+        with ThreadPoolExecutor(2) as pool:
+            self.assertCountEqual(pool.map(post, (self.review, second), ('character', 'shared')), ['saved', 'conflict'])
+
+    def test_uncertain_input_waits_without_repeating_question(self):
+        payload = self.payload()
+        payload['labels'][self.files[0]] = 'unsure'
+        self.review.clarify_photos(payload)
+        result = self.review.live_questions(set())
+        self.assertIn('data-step="waiting"', result['cases'][0]['html'])
+        self.assertFalse(self.review.state())
+        with storage.db(self.path, read_only=True) as c:
+            self.assertEqual(photo_clarification.confirmed(c, self.a, self.files), [])
+
+    def test_owner_veto_blocks_old_and_new_pages(self):
+        payload = self.payload()
+        with storage.db(self.path) as c:
+            storage.remember(c, 'nsfw:veto:' + nsfw_policy.identity(self.a), 'Запрет')
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 409)
+        self.assertNotIn(self.url, self.review.live_questions(set())['cases'][0]['html'])

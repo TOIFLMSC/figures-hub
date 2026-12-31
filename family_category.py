@@ -11,6 +11,7 @@ import albums
 import edition_checks
 import nsfw_policy
 import nsfw_shadow
+import photo_attribution
 import review_media
 import sale_policy
 import storage as s
@@ -45,9 +46,11 @@ def _current(c,family,inventory=None,*,promotional=None):
     source_conflicts={};age_conflicts={}
     reprint=s.meta(c,'reviewed-reprint:'+family,{})
     rows=[]
-    for row in c.execute('''SELECT l.value,l.edition,m.variant,a.files FROM family_members m
+    listings=c.execute('''SELECT l.value,l.edition,m.variant,a.files FROM family_members m
                             JOIN listings l ON l.edition=m.edition LEFT JOIN albums a ON a.lot=l.lot
-                            WHERE m.family=? ORDER BY l.lot''',(family,)):
+                            WHERE m.family=? ORDER BY l.lot''',(family,)).fetchall()
+    attributed=photo_attribution.scoped(c,(json.loads(row['value']) for row in listings))
+    for row in listings:
         item=json.loads(row['value'])
         if item.get('source_superseded') or not sale_policy.supported(item):continue
         url=item['url']
@@ -55,6 +58,18 @@ def _current(c,family,inventory=None,*,promotional=None):
             offers=by_source[url]
             owner=s.meta(c,'shared-gallery-owner:'+digest(url),{})
             scope,target=shared.source_scope(c,url,offers,related[url],owner)
+            if scope=='single-requires-attribution' and len(offers)==1:
+                # A joint shot can occur in a single-product post. Only the owner's
+                # current individual frames may resolve the missing attribution.
+                import photo_clarification
+                import sfw_media
+                lot=item['lot']
+                if (item.get('source_fingerprint') and not photo_clarification.blocked_category(c,{'item':item})
+                        and (lot in attributed or s.meta(c,'photo-assignment:'+lot))):
+                    if lot not in attributed:
+                        attributed[lot]=sfw_media.names(c,[item],folder=folder,excluded=promotional)[lot]
+                    if attributed[lot]:
+                        scope,target='individual',family
             keys={nsfw_policy.identity(entry['item']) for entry in offers if not entry['item'].get('source_superseded')}
             extra=[candidate for candidate in source_items[url] if nsfw_policy.identity(candidate) not in keys]
             matched=(extra and reprint and sorted(entry['item']['lot'] for entry in offers)==reprint['lots']
@@ -68,9 +83,11 @@ def _current(c,family,inventory=None,*,promotional=None):
         key=nsfw_policy.identity(item)
         files=sorted(set([*json.loads(row['files'] or '[]'),*(item.get('gallery_cache') or {}).values(),
                           *review_media.cached_files(c,item)])-promotional)
+        if item['lot'] in attributed:
+            files=sorted(set(attributed[item['lot']])-promotional)
         veto=s.meta(c,'nsfw:veto:'+key)
         conflict=s.meta(c,'nsfw:conflict:'+key)
-        blocked=bool(source_conflicts[url] or veto or conflict)
+        blocked=bool(source_conflicts[url] or veto or conflict or item['lot'] in attributed and not files)
         protected=blocked or bool(age_conflicts[url]) or nsfw_policy.explicit_age_conflict(item)
         proof=dict(lot=item['lot'],edition=row['edition'],variant=row['variant'],url=item['url'],
                    source=nsfw_policy.model_signature(c,item),files=files,scope=item.get('photo_scope',''),
@@ -311,7 +328,8 @@ def _offer_status(c, item, feedback, model, meta):
         if (model.get('decision') != status or not model.get('batch')
                 or not nsfw_policy.model_matches(c, item, model, media_index=meta.get('_model_media'))):
             return 'review'
-    if status == 'adult' and (not reason or reason == nsfw_policy.OWNER_CATEGORY_REASON):
+    if status == 'adult' and (not reason or reason == nsfw_policy.OWNER_CATEGORY_REASON
+                              or reason.strip().casefold() in ('результат модели', 'прогноз модели')):
         return 'review'
     return status
 

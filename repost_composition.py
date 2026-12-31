@@ -1,4 +1,5 @@
 """Seller evidence for an inbox entry. The owner's selection lives in forum_inbox."""
+from datetime import datetime, UTC
 import json
 import time
 
@@ -35,6 +36,31 @@ def evidence(c, row):
 
 def latest(c, url):
     return s.meta(c, feed_queue.latest_key(dict(url=url)), '')
+
+
+def verified_edit(previous, observed):
+    """Compare full source observations. A caption-only recheck cannot prove an album."""
+    fields = ('url', 'source', 'date', 'text', 'photo_ids')
+    if any(key not in previous or previous[key] != observed.get(key) for key in fields):
+        return False
+    ids = observed['photo_ids']
+    if (not isinstance(ids, list) or not ids or any(type(i) is not int or i <= 0 for i in ids)
+            or len(set(ids)) != len(ids) or 'edited' not in previous or not observed.get('edited')
+            or any(previous.get(k) != observed.get(k) for k in ('id', 'album', 'album_ids', 'photo'))
+            or any(observed.get(k) for k in ('images', 'rebuild_generation'))
+            or previous.get('images') != observed.get('images')):
+        return False
+    try:
+        published = datetime.fromisoformat(previous['date'])
+        old = datetime.fromisoformat(previous['edited']) if previous['edited'] is not None else published
+        new = datetime.fromisoformat(observed['edited'])
+    except (TypeError, ValueError):
+        return False
+    if published.tzinfo is None and len(previous['date']) == 10:
+        published = published.replace(tzinfo=UTC)
+        if previous['edited'] is None:
+            old = published
+    return all(t.tzinfo for t in (published, old, new)) and published <= old < new
 
 
 def listings(c, url):
@@ -104,7 +130,8 @@ def coverage(post, items):
     """Use the feed parser, including its independent checks of price and deposit."""
     report = local_extract.offer_coverage(post, items)
     blocks = [b for b in report['blocks'] if b['status'] != 'ignored']
-    if len(items) == len(blocks) == 1 and blocks[0]['kind'] == 'unknown':
+    if (not report.get('products') and not report.get('mixed_reason')
+            and len(items) == len(blocks) == 1 and blocks[0]['kind'] == 'unknown'):
         # One unconditional price with no paid heading is a simple offer.
         # A title alone is insufficient evidence for a second option.
         block = blocks[0]

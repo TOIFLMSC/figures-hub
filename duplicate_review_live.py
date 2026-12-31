@@ -17,18 +17,22 @@ from fastapi.responses import FileResponse, JSONResponse
 import uvicorn
 
 import albums
+import category_recheck
 from domain import now
+import historical_photos
 import identity_merge
 import duplicate_review_learning as learning
 import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
 import nsfw_policy
 import nsfw_shadow
+import photo_clarification
 import pilot_answers
 import storage
 
 
 CHOICES = {'same', 'variants', 'distinct', 'uncertain'}
+STALE_PHOTOS = 'Состав публикации или привязка фото изменились после сохранения ответа. Нужна повторная сверка.'
 log = logging.getLogger(__name__)
 SCHEMA = '''CREATE TABLE IF NOT EXISTS duplicate_review_answers(
     case_id TEXT PRIMARY KEY, keys_json TEXT NOT NULL, decision TEXT NOT NULL,
@@ -57,6 +61,10 @@ class Review:
         self.benchmark_cache=None
         self.benchmark_updated=0
         self.benchmark_running=False
+        self.history_warnings=None
+        self.history_lock=RLock()
+        self.history_observer=None
+        self.history_version=None
         self.replace_manifest(manifest)
         with storage.db(database) as c:
             c.execute(SCHEMA)
@@ -99,21 +107,23 @@ class Review:
             specs=tuple(self.specs.values())
             total=len(self.cases)
         with self.read_only() as c:
+            warnings=self.refresh_history(c)
             benchmark=self._cached_benchmark(specs) if background_metrics else nsfw_shadow.stats(c,specs)
             priorities=queue.ReviewPriorities(c)
-            return dict(cases=queue.live_offer_rows(c,[spec for spec in manifest['cases'][offset:] if 'html' in spec]),
+            return dict(cases=queue.live_offer_rows(c,list(queue.display_cases(
+                            c,[spec for spec in manifest['cases'][offset:] if 'html' in spec],warnings=warnings))),
                         priorities={spec['id']:priorities.case(spec) for spec in specs},
                         total=total,archived=sorted(queue.archived_cases(c,specs,priorities)),
                         replacements={spec['supersedes']:spec['id'] for spec in specs if spec.get('supersedes')},learning=learning.load(c).stats(),nsfw_benchmark=benchmark)
 
-    def questions(self, c, manifest):
+    def questions(self, c, manifest, *, warnings=None):
         import review_questions
         folder=Path(self.database).resolve().parent
         family_reserved=set()
         if (folder/'nsfw-retrained-audit.sqlite').is_file():
             from nightly_family_forecasts import reserved_family_reviews
             family_reserved=reserved_family_reviews(folder)[1]
-        return review_questions.build(c,manifest,family_reserved=family_reserved)
+        return review_questions.build(c,manifest,family_reserved=family_reserved,warnings=warnings)
 
     def live_questions(self, known):
         """Refresh ordinary and control cards using their evidence, independent of page offsets."""
@@ -121,15 +131,17 @@ class Review:
             manifest=self.manifest
         with self.read_only() as c:
             c.execute('BEGIN')
-            index=self.questions(c,manifest)
-            revisions={cid:q['revision'] for cid,q in index.questions.items() if q['state']=='open'}
+            index=self.questions(c,manifest,warnings=self.refresh_history(c))
+            revisions={cid:q['revision'] for cid,q in index.questions.items()
+                       if q['state']=='open' or cid in index.photos}
             cards=[index.cards.get(spec['id'],spec) for spec in manifest['cases']
                    if spec['id'] in revisions and spec['id']+'#'+revisions[spec['id']] not in known]
             return dict(cases=queue.live_offer_rows(c,cards),question_revisions=revisions,
                         priorities={cid:q['priority'] for cid,q in index.questions.items()},
                         controls=[cid for cid in revisions if index.questions[cid]['route']=='control'],
                         archived=sorted(index.archived | {cid for cid,q in index.questions.items()
-                                                        if q['state'] in ('blocked','recovery','stale')}),
+                                                        if q['state'] in ('blocked','recovery','stale')
+                                                        and cid not in index.photos}),
                         replacements={s['supersedes']:s['id'] for s in manifest['cases'] if s.get('supersedes')})
 
     def live_controls(self,known,*,versioned=False):
@@ -139,7 +151,38 @@ class Review:
             specs=self.specs
         with self.read_only() as c, closing(sqlite3.connect(audit.as_uri()+'?mode=ro',uri=True)) as family:
             c.execute('BEGIN')
-            return unified_review.live_controls(c,family,specs,known,versioned=versioned)
+            return unified_review.live_controls(c,family,specs,known,versioned=versioned,
+                                                warnings=self.refresh_history(c))
+
+    def open_history(self):
+        """SQLite data_version is comparable only on the same connection."""
+        with self.history_lock:
+            if self.history_observer is None:
+                uri=Path(self.database).resolve().as_uri()+'?mode=ro'
+                self.history_observer=sqlite3.connect(uri,uri=True,check_same_thread=False)
+
+    def close_history(self):
+        with self.history_lock:
+            if self.history_observer is not None:
+                self.history_observer.close()
+                self.history_observer=None
+                self.history_version=None
+                self.history_warnings=None
+
+    def refresh_history(self,c):
+        with self.history_lock:
+            if self.history_observer is None:
+                return frozenset(historical_photos.warnings_by_url(c))
+            observer=self.history_observer
+            version=observer.execute('PRAGMA data_version').fetchone()[0]
+            if self.history_version!=version:
+                self.history_warnings=frozenset(historical_photos.warnings_by_url(observer))
+                self.history_version=version
+            return self.history_warnings
+
+    def media_allowed(self,c,name):
+        self.open_history()
+        return photo_clarification.media_allowed(c,name,warnings=self.refresh_history(c))
 
     def state(self, c=None, case_ids=None):
         if c is None:
@@ -190,16 +233,41 @@ class Review:
         with self.lock:
             return self._submit(decisions,acknowledge)
 
+    def current_questions(self,c):
+        path=Path(self.database).resolve().with_name('duplicate-review-current.json')
+        latest=json.loads(path.read_text('utf-8')) if path.is_file() else self.manifest
+        return self.questions(c,latest),{spec['id']:spec for spec in latest['cases']}
+
+    def clarify_photos(self, payload):
+        with self.lock, storage.db(self.database) as c:
+            index,current=self.current_questions(c)
+            cid=payload.get('case_id')
+            if not isinstance(cid,str) or cid not in self.cases or cid not in current:
+                raise ValueError(photo_clarification.CHANGED)
+            question=index.questions[cid]
+            if (question['keys']!=self.cases[cid] or self.specs[cid].get('identity_revision')
+                    != current[cid].get('identity_revision')):
+                raise ValueError(photo_clarification.CHANGED)
+            self.check_control(c,question,None)
+            return photo_clarification.save(c,index,payload)
+
+    def check_control(self,c,question,groups):
+        if question['kind']=='identity' and question.get('control_revision'):
+            import batch_review
+            if groups is None:groups,_=identity_merge.read_snapshot(self.database)
+            keys=question['keys']
+            if (not set(keys)<=groups.keys() or batch_review.identity_revision(groups,keys)!=question['control_revision']
+                    or queue.current_identity_keys(c,groups,keys)!=set(keys)):
+                raise ValueError('Состав контрольной выборки изменился. Обновите страницу.')
+        return groups
+
     def check_question_revisions(self,c,decisions,archived):
         import review_questions
         # The journal wins over an obsolete page, including a lost acknowledgement.
         pending=decisions.keys()-review_questions.answers(c).keys()
         if not pending:return
         folder=Path(self.database).resolve().parent
-        path=folder/'duplicate-review-current.json'
-        latest=json.loads(path.read_text('utf-8')) if path.is_file() else self.manifest
-        index=self.questions(c,latest)
-        current={spec['id']:spec for spec in latest['cases']}
+        index,current=self.current_questions(c)
         groups=None
         for cid in pending:
             question=index.questions.get(cid,{})
@@ -209,9 +277,11 @@ class Review:
             if legacy and question.get('state')=='archived' and cid in archived:
                 continue
             # Older direct callers may supply a comparison without any rendered HTML.
-            direct=(legacy and question.get('state')=='recovery' and not spec.get('html')
+            direct=(legacy and question.get('state')=='recovery' and not question.get('step') and not spec.get('html')
                     and not current[cid].get('html') and current[cid].get('media_ready') is not False)
             if ((question.get('state')!='open' and not direct) or question['keys']!=self.cases[cid]
+                    or (cid in index.photos and (question['step']!='comparison'
+                                                 or answer.get('question_revision')!=question['revision']))
                     or (question['route']=='control' and 'question_revision' not in answer)
                     or ('question_revision' in answer and answer['question_revision']!=question['revision'])
                     or ('manual_revision' in answer and answer['manual_revision']!=index.manual_revisions.get(cid))):
@@ -223,13 +293,8 @@ class Review:
                 row=storage.get(c,nsfw_policy.REVIEW_KIND,spec['review_id'])
                 if queue.category_media(c,row,folder)[2]!=spec['media_revision']:
                     raise ValueError('Фотографии изменились. Обновите страницу.')
-            if question['kind']=='identity' and question.get('control_revision'):
-                import batch_review
-                if groups is None:groups,_=identity_merge.read_snapshot(self.database)
-                keys=question['keys']
-                if (not set(keys)<=groups.keys() or batch_review.identity_revision(groups,keys)!=question['control_revision']
-                        or queue.current_identity_keys(c,groups,keys)!=set(keys)):
-                    raise ValueError('Состав контрольной выборки изменился. Обновите страницу.')
+            groups=self.check_control(c,question,groups)
+        return index
 
     def _submit(self, decisions, acknowledge=False):
         if not isinstance(decisions, dict) or len(decisions) > len(self.cases):
@@ -251,7 +316,7 @@ class Review:
             from nightly_review import registry,reserved
             import manual_review
             manual=registry(c).get('manual_queue',{})
-            self.check_question_revisions(c,decisions,archived)
+            index=self.check_question_revisions(c,decisions,archived)
             if any(cid in manual or decisions[cid].get('manual_revision') for cid,_,_ in prepared):
                 reserved_cases,reserved_reviews,_=reserved(c)
                 folder=Path(self.database).resolve().parent
@@ -299,6 +364,9 @@ class Review:
                 learning.predict_before_answer(c,case_id,model)
                 c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',
                           (case_id, json.dumps(self.cases[case_id]), choice, note, 'waiting', '', now()))
+                if index and case_id in index.photos:
+                    proof=photo_clarification.comparison_proof(self.specs[case_id], index.photos[case_id])
+                    storage.remember(c,'review-photo-proof:'+case_id,proof)
                 # Keep the case answer independently. A conflicting pair becomes a
                 # veto for the automatic catalogue sweep until the owner resolves it.
                 for left, right in combinations(self.cases[case_id], 2):
@@ -321,10 +389,35 @@ class Review:
             with self.lock:
                 with self.read_only() as c:
                     pending=c.execute("SELECT 1 FROM duplicate_review_answers WHERE status='waiting' LIMIT 1").fetchone()
+                    saved_categories={row[0] for row in c.execute('''SELECT a.case_id FROM duplicate_review_answers a
+                        LEFT JOIN duplicate_review_derived d USING(case_id)
+                        WHERE a.status='review' AND a.decision='excluded' AND a.keys_json='[]'
+                          AND d.case_id IS NULL AND (a.detail=? OR a.detail LIKE ?)''',
+                        (category_recheck.BLOCKED, category_recheck.BLOCKED+' %'))}
                 if pending:
                     with storage.db(self.database) as c:self.apply_waiting(c)
+                if any(self.specs.get(cid,{}).get('kind')=='nsfw' for cid in saved_categories):
+                    self.retry_categories()
         except Exception:
             log.exception('Catalogue review update failed; saved replies can be retried')
+
+    def retry_categories(self):
+        """Read reservations after the write lock. Keep superseded cycles for conflict checks."""
+        import nightly_review
+        with storage.db(self.database) as c:
+            reserved_cases,reserved_reviews,_=nightly_review.reserved(c)
+            folder=Path(self.database).resolve().parent
+            if (folder/'nsfw-retrained-audit.sqlite').is_file():
+                from nightly_family_forecasts import reserved_family_reviews
+                family_cases,family_reviews=reserved_family_reviews(folder)
+                reserved_cases.update(family_cases)
+                reserved_reviews.update(family_reviews)
+            path=folder/'duplicate-review-current.json'
+            if path.is_file():
+                latest=json.loads(path.read_text('utf-8'))['cases']
+                if {spec['id']:spec for spec in latest}!=self.specs:
+                    return
+            category_recheck.retry(c,self.specs,reserved_reviews=reserved_reviews,reserved_cases=reserved_cases)
 
     def resolve_derived(self, proofs):
         """Record independently verified equivalent offers without fabricating owner labels."""
@@ -858,6 +951,7 @@ class Review:
         for answer in c.execute('''SELECT a.case_id,a.keys_json FROM duplicate_review_answers a
                 LEFT JOIN duplicate_review_derived d ON a.case_id=d.case_id
                 WHERE a.decision='variants' AND a.status IN ('applied','waiting') AND d.case_id IS NULL'''):
+            if answer['case_id'] in archived:continue
             keys=sorted(json.loads(answer['keys_json']))
             if len(keys)!=2 or feedback.get(tuple(keys))!='variants':continue
             left,right=keys;links[left][right]=answer['case_id'];links[right][left]=answer['case_id']
@@ -882,20 +976,51 @@ class Review:
                     if self.cases[case_id]!=list(pair):continue
                     self.save_derived(c,case_id,list(pair),proof,'verified-bundle','variants');answered.add(case_id)
 
+    def recheck_waiting_photos(self,c):
+        """Quarantine stale owner links before deriving or applying a partition."""
+        rows=c.execute('''SELECT a.* FROM duplicate_review_answers a LEFT JOIN duplicate_review_derived d
+            USING(case_id) WHERE d.case_id IS NULL AND (a.status='waiting' OR
+            (a.status='review' AND a.detail=?))''',(STALE_PHOTOS,)).fetchall()
+        keys={key for row in rows for key in json.loads(row['keys_json'])}
+        projection=photo_clarification.Projection(c,keys)
+        blocked=set()
+        for row in rows:
+            cid=row['case_id']
+            selected=json.loads(row['keys_json'])
+            spec=self.specs.get(cid)
+            if not spec or not selected:continue
+            if row['status']=='waiting':
+                step=photo_clarification.project(projection,spec)
+                previous=storage.meta(c,'review-photo-proof:'+cid)
+                if not previous and (not step or (not spec.get('html') and step['basis'])):continue
+                if (previous and previous==photo_clarification.comparison_proof(spec,step)
+                        and selected==self.cases[cid]):continue
+                c.execute("UPDATE duplicate_review_answers SET status='review',detail=? WHERE case_id=?",
+                          (STALE_PHOTOS,cid))
+                if row['decision'] in ('same','variants'):
+                    for left,right in combinations(selected,2):
+                        c.execute("""UPDATE duplicate_feedback SET decision='uncertain'
+                            WHERE left_key=? AND right_key=? AND decision=? AND note=?""",
+                            (left,right,row['decision'],row['note'][:2000]))
+            blocked.update(selected)
+        return {cid for cid,side in self.cases.items() if blocked.intersection(side)}
+
     def apply_waiting(self, c):
         # First persist every submitted answer. Then perform catalogue changes
         # transactionally, with a separate savepoint for each candidate.
+        held=self.recheck_waiting_photos(c)
         while True:
             progress = False
             priorities=queue.ReviewPriorities(c)
             archived=queue.archived_cases(c,self.specs.values(),priorities)
-            self.derive_transitive(c,archived)
-            self.derive_bundle_members(c,archived)
+            self.derive_transitive(c,archived|held)
+            self.derive_bundle_members(c,archived|held)
             pending = c.execute("""SELECT * FROM duplicate_review_answers
                 WHERE status='waiting' ORDER BY CASE decision WHEN 'same' THEN 0 ELSE 1 END, updated, case_id""").fetchall()
             pending.sort(key=lambda row:priorities.case(self.specs.get(row['case_id'],{})))
             answered = {r[0] for r in c.execute('''SELECT a.case_id FROM duplicate_review_answers a LEFT JOIN duplicate_review_derived d
                 ON a.case_id=d.case_id WHERE d.kind IS NULL OR d.kind!='transitive' OR a.status!='review' ''')} | (archived-queue.unpublished_identity_replacements(c,self.cases))
+            answered.difference_update(held)
             for row in pending:
                 if row['case_id'] not in self.cases or row['case_id'] in archived or row['case_id'] not in answered:
                     continue
@@ -915,7 +1040,7 @@ class Review:
                 if status=='review':
                     if c.execute("SELECT 1 FROM duplicate_review_derived WHERE case_id=? AND kind='transitive'",(row['case_id'],)).fetchone():
                         answered.discard(row['case_id'])
-                    added,removed=self.derive_transitive(c,archived)
+                    added,removed=self.derive_transitive(c,archived|held)
                     answered.difference_update(removed)
                     answered.update(added)
                     progress |= bool(added or removed)
@@ -1010,7 +1135,8 @@ class Review:
         membership={key:index for index,group in enumerate(partition) for key in group}
         for row in c.execute('''SELECT a.case_id,a.keys_json,a.decision FROM duplicate_review_answers a
             LEFT JOIN duplicate_review_derived d ON d.case_id=a.case_id
-            WHERE a.status IN ('waiting','review') AND d.case_id IS NULL AND a.decision IN ('same','variants')''').fetchall():
+            WHERE a.status IN ('waiting','review') AND d.case_id IS NULL AND a.decision IN ('same','variants')
+              AND a.detail!=?''',(STALE_PHOTOS,)).fetchall():
             keys=json.loads(row['keys_json'])
             if len(keys)<2 or not set(keys)<=complete.keys():continue
             variants=len({membership[key] for key in keys})
@@ -1020,11 +1146,12 @@ class Review:
                           ('applied','Объединено по подтверждённой разбивке всех комплектаций.',row['case_id']))
 
 
-def create_app(review, report, token, port):
+def create_app(review, report, token, port, *, advice=False):
     if not token:
         raise ValueError('Не задан ключ локального отчёта')
     @asynccontextmanager
     async def lifespan(app):
+        review.open_history()
         stop = Event()
         def retry_loop():
             from review_inference_cache import neighbor_inputs
@@ -1048,12 +1175,19 @@ def create_app(review, report, token, port):
                 review.wake.clear()
         thread = Thread(target=retry_loop, daemon=True)
         thread.start()
+        if advice:
+            import photo_advice
+            advisor = Thread(target=photo_advice.watch, args=(review, stop), daemon=True)
+            advisor.start()
         try:
             yield
         finally:
             stop.set()
             review.wake.set()
             thread.join(1)
+            if advice:
+                advisor.join(65)
+            review.close_history()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     origin = f'http://127.0.0.1:{port}'
@@ -1103,6 +1237,10 @@ def create_app(review, report, token, port):
         path = report.parent / 'media' / name
         if not albums.FILE.fullmatch(name) or not path.is_file() or path.is_symlink():
             raise HTTPException(404)
+        with review.read_only() as c:
+            c.execute('BEGIN')
+            if not review.media_allowed(c, name):
+                raise HTTPException(404)
         return FileResponse(path)
 
     @app.get('/api/state')
@@ -1136,6 +1274,13 @@ def create_app(review, report, token, port):
         except OSError as exc:
             raise HTTPException(503, 'Журнал ответов временно недоступен.') from exc
 
+    @app.post('/api/photos')
+    def photos(data: dict):
+        try:
+            return review.clarify_photos(data)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post('/api/decisions')
     def decisions(data: dict,ack:bool=False):
         try:
@@ -1159,5 +1304,5 @@ if __name__ == '__main__':
     if not token:raise ValueError('Не задан ключ локального отчёта')
     if not args.report.is_file() or any('html' not in spec for spec in manifest['cases']):
         review.replace_manifest(queue.refresh(args.database,args.report,manifest,token,args.port))
-    app = create_app(review, args.report, token, args.port)
+    app = create_app(review, args.report, token, args.port, advice=True)
     uvicorn.run(app, host='127.0.0.1', port=args.port, access_log=False)

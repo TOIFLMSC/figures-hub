@@ -60,6 +60,81 @@ def connected_groups(rows,base_groups,fingerprints,similar):
     return {ident:find(ident) for ident in parents}
 
 
+def _gallery_inputs(c,folder,identities,source_items,*,urls=None):
+    """Use the same attribution rules for model input and live batch protection."""
+    import albums
+    import nsfw_policy
+    import review_media
+    import sale_policy
+    import storage
+    excluded=albums.promotional_frames(folder)
+    source_items=defaultdict(list,{url:list(items) for url,items in source_items.items()
+                                   if urls is None or url in urls})
+    listings=defaultdict(list)
+    sql='''SELECT l.value,m.family,m.variant,a.files FROM listings l
+            JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot'''
+    args=()
+    if urls is not None:
+        sql+=" WHERE json_extract(l.value,'$.url') IN (SELECT value FROM json_each(?))"
+        args=(json.dumps(sorted(urls)),)
+    for row in c.execute(sql,args):
+        item=json.loads(row[0])
+        if item.get('source_replaced') or item.get('source_superseded') or item.get('source_disabled'):continue
+        listings[item['url']].append((item,(row[1],row[2]),json.loads(row[3] or '[]')));source_items[item['url']].append(item)
+
+    import photo_attribution
+    attributed=photo_attribution.scoped(c,(d for values in listings.values() for d,_,_ in values))
+
+    def files_for(row,items):
+        names=set();matched_families=set()
+        def add(values,blocked=()):
+            for value in values:
+                name=str(value or '').removeprefix('/api/media/')
+                if name not in blocked and name not in excluded and albums.FILE.fullmatch(name) and (folder/'media'/name).is_file():names.add(name)
+        for item in items:
+            source=item['url'];stored=listings[source]
+            matching=[(d,variant,local) for d,variant,local in stored if nsfw_policy.identity(d)==row['key'] and sale_policy.supported(d)]
+            matched_families.update(variant[0] for _,variant,_ in matching)
+            if any(d['lot'] in attributed for d,_,_ in stored):
+                for d,_,_ in matching:
+                    if d.get('source_fingerprint') and d['source_fingerprint']==item.get('source_fingerprint'):
+                        add(attributed.get(d['lot'],()))
+                continue
+            shared=(item.get('photo_scope')=='shared' or len(identities[source])>1 or len({variant for _,variant,_ in stored})>1
+                    or any(d.get('photo_scope')=='shared' for d,_,_ in stored) or bool(stored and not matching))
+            accessory_only=shared and nsfw_policy.shared_base_gallery(source_items[source])
+            blocked=set()
+            for listing,_,_ in matching:
+                cache=listing.get('gallery_cache') or {}
+                paired=storage.meta(c,'owner-gallery-order:'+listing['lot'],{}).get('shared',[])
+                blocked.update(cache[url].removeprefix('/api/media/') for url in paired if url in cache)
+            if not shared or accessory_only:
+                add([item.get('image'),*(item.get('gallery_urls') or []),*(item.get('gallery_cache') or {}).values()],blocked)
+                add(review_media.cached_files(c,item),blocked);add(review_media.original_files(c,item,folder),blocked)
+            elif row.get('state')=='pending' and not stored:
+                import source_gallery_proof
+                add(source_gallery_proof.gallery(c,row,item,identities),blocked)
+            for listing,_,local in matching:
+                cache=listing.get('gallery_cache') or {}
+                selected=storage.meta(c,'photo-assignment:'+listing['lot'],[])
+                if selected:
+                    current=storage.assignment_frames(listing,['/api/media/'+name for name in local],selected)
+                    add([cache.get(value,value) for value in selected if value in current],blocked)
+                elif accessory_only or not shared and listing.get('photo_scope')!='shared':
+                    add([*local,*cache.values()],blocked)
+        return sorted(names),sorted(matched_families)
+
+    return listings,files_for
+
+
+def current_gallery(c,row,folder,identities,source_items):
+    import sale_policy
+    items=[item for item in row.get('items',[row['item']]) if sale_policy.supported(item)]
+    urls={item['url'] for item in items}
+    _,files_for=_gallery_inputs(c,folder,identities,source_items,urls=urls)
+    return files_for(row,items)[0]
+
+
 def build_dataset(database,output,*,channel_weak=False,held_keys=(),audit_only=False):
     """Capture only current owner labels; retain pending cases separately for predictions."""
     import albums
@@ -68,12 +143,10 @@ def build_dataset(database,output,*,channel_weak=False,held_keys=(),audit_only=F
     import nsfw_policy
     import nsfw_shadow
     import nsfw_review_learning as learning
-    import review_media
     import sale_policy
     import storage
 
     folder=database.resolve().parent
-    excluded=albums.promotional_frames(folder)
     with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)) as c:
         c.row_factory=sqlite3.Row;c.execute('BEGIN')
         all_rows=storage.rows(c,nsfw_policy.REVIEW_KIND)
@@ -89,46 +162,7 @@ def build_dataset(database,output,*,channel_weak=False,held_keys=(),audit_only=F
                 if item.get('source_disabled'):continue
                 identities[item['url']].add(row['key'])
                 source_items[item['url']].append(item)
-        listings=defaultdict(list)
-        for row in c.execute('''SELECT l.value,m.family,m.variant,a.files FROM listings l
-                JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot'''):
-            item=json.loads(row[0])
-            if item.get('source_replaced') or item.get('source_superseded') or item.get('source_disabled'):continue
-            listings[item['url']].append((item,(row[1],row[2]),json.loads(row[3] or '[]')));source_items[item['url']].append(item)
-
-        def files_for(row,items):
-            names=set();matched_families=set()
-            def add(values,blocked=()):
-                for value in values:
-                    name=str(value or '').removeprefix('/api/media/')
-                    if name not in blocked and name not in excluded and albums.FILE.fullmatch(name) and (folder/'media'/name).is_file():names.add(name)
-            for item in items:
-                source=item['url'];stored=listings[source]
-                matching=[(d,variant,local) for d,variant,local in stored if nsfw_policy.identity(d)==row['key'] and sale_policy.supported(d)]
-                matched_families.update(variant[0] for _,variant,_ in matching)
-                shared=(item.get('photo_scope')=='shared' or len(identities[source])>1 or len({variant for _,variant,_ in stored})>1
-                        or any(d.get('photo_scope')=='shared' for d,_,_ in stored) or bool(stored and not matching))
-                accessory_only=shared and nsfw_policy.shared_base_gallery(source_items[source])
-                blocked=set()
-                for listing,_,_ in matching:
-                    cache=listing.get('gallery_cache') or {}
-                    paired=storage.meta(c,'owner-gallery-order:'+listing['lot'],{}).get('shared',[])
-                    blocked.update(cache[url].removeprefix('/api/media/') for url in paired if url in cache)
-                if not shared or accessory_only:
-                    add([item.get('image'),*(item.get('gallery_urls') or []),*(item.get('gallery_cache') or {}).values()],blocked)
-                    add(review_media.cached_files(c,item),blocked);add(review_media.original_files(c,item,folder),blocked)
-                elif row.get('state')=='pending' and not stored:
-                    import source_gallery_proof
-                    add(source_gallery_proof.gallery(c,row,item,identities),blocked)
-                for listing,_,local in matching:
-                    cache=listing.get('gallery_cache') or {}
-                    selected=storage.meta(c,'photo-assignment:'+listing['lot'],[])
-                    if selected:
-                        current=storage.assignment_frames(listing,['/api/media/'+name for name in local],selected)
-                        add([cache.get(value,value) for value in selected if value in current],blocked)
-                    elif accessory_only or not shared and listing.get('photo_scope')!='shared':
-                        add([*local,*cache.values()],blocked)
-            return sorted(names),sorted(matched_families)
+        listings,files_for=_gallery_inputs(c,folder,identities,source_items)
 
         if audit_only:
             resolved=[row for row in all_rows if row['state'] in LABELS]
@@ -217,6 +251,20 @@ def build_dataset(database,output,*,channel_weak=False,held_keys=(),audit_only=F
             feedback=storage.meta(c,'nsfw:feedback:'+row['key'],{})
             weak=row.get('weak',False)
             if state in LABELS and not weak and (feedback.get('decision')!=state or feedback.get('sale_unverified')):continue
+            if state in LABELS and not weak and feedback.get('scope'):
+                # A release answer cannot become a training label for its first offer.
+                if feedback['scope']!='variant':continue
+                import family_category
+                matched=[(d,variant) for item in items for d,variant,_ in listings[item['url']]
+                         if nsfw_policy.identity(d)==row['key'] and sale_policy.supported(d)]
+                scopes={scope for _,scope in matched}
+                if len(scopes)!=1:continue
+                family,variant=next(iter(scopes))
+                if not family_category._scoped_answer(feedback,variant,family_category.snapshot(c,family)):
+                    continue
+                statuses=family_category.project(c,family_ids={family})
+                if any(statuses.get(d['lot'])=='review' for d,_ in matched):
+                    continue
             origin='seller-channel' if row.get('channel_weak') else 'seller-18plus' if weak else 'owner' if state in LABELS else 'pending'
             coverage[origin if weak else state]+=1
             current=dict(row,items=items)
@@ -547,17 +595,18 @@ def score_rows(rows,models,open_head,embeddings,*,encoders=None,diagnostics=None
     predictions=[]
     for encoder in sorted({model['encoder'] for model in models}):
         vectors={} if encoder=='text' else embeddings(encoder)
+        complete=rows if encoder=='text' else _complete_galleries(rows,vectors)
         pooled={}
         for model in (m for m in models if m['encoder']==encoder):
             pooling=model.get('pooling','mean')
             from nsfw_gallery_learning import POOLING,predict_bags
             per_frame=pooling==POOLING
             if per_frame:
-                candidates=[row for row in rows if any(name in vectors for name in row['files'])]
+                candidates=complete
             else:
-                if pooling not in pooled:pooled[pooling]=card_embeddings(rows,vectors,pooling)
+                if pooling not in pooled:pooled[pooling]=card_embeddings(complete,vectors,pooling)
                 images=pooled[pooling]
-                candidates=rows if encoder=='text' else [row for row in rows if row['id'] in images]
+                candidates=complete
             if not candidates and encoders is None:continue
             vectorizer=None;mode='image'
             if 'vocabulary' in model:
@@ -577,7 +626,17 @@ def score_rows(rows,models,open_head,embeddings,*,encoders=None,diagnostics=None
                                             input=row.get('text_input',row['input']) if encoder=='text' else
                                             row.get('fusion_input',row['input']) if mode=='fusion' else row['input'],
                                             model=model['model'],score=float(probability),familiar=is_familiar(row,model['scope'])))
+                    if per_frame and row.get('label')=='pending':
+                        # Raw logits are diagnostic signals, not per-image probabilities.
+                        predictions[-1]['frame_logits']={
+                            name:float((vectors[name] @ head['coef'].T).item()+head['intercept'].item())
+                            for name in row['files']}
     return predictions
+
+
+def _complete_galleries(rows,vectors):
+    """Never attach a full-gallery revision to a score computed on a subset."""
+    return [row for row in rows if row['files'] and all(name in vectors for name in row['files'])]
 
 
 def train_text_baseline(dataset,workspace):

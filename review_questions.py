@@ -7,6 +7,7 @@ import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
 import manual_review
 import nightly_review as nightly
+import photo_clarification
 import related_review
 import storage
 from domain import dispatch_origin, preorder_bonus
@@ -21,6 +22,7 @@ class Questions:
     comparisons: set = field(default_factory=set)
     groups: dict = field(default_factory=dict)
     archived: set = field(default_factory=set)
+    photos: dict = field(default_factory=dict)
 
 
 def answers(c):
@@ -35,7 +37,7 @@ def answers(c):
 def _offer(item):
     """Only commercial and source evidence. Rendering and gallery order are immaterial."""
     fields = ('lot', 'url', 'shop_id', 'name', 'character', 'franchise', 'maker', 'variant',
-              'scale', 'height_cm', 'jan', 'price', 'deposit', 'currency', 'condition',
+              'scale', 'height_cm', 'jan', 'production', 'model_family', 'price', 'deposit', 'currency', 'condition',
               'status', 'expected_by', 'source_fingerprint', 'source_photo_count', 'photo_scope',
               'nsfw_status', 'nsfw', 'identity_ambiguous', 'source_superseded', 'source_disabled')
     return dict({k: item.get(k) for k in fields}, vendor=(item.get('vendor') or '').casefold(),
@@ -163,7 +165,7 @@ def _family(c, index, rows, answered):
             index.open_ids.add(cid)
 
 
-def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(), related=()):
+def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(), related=(), warnings=None):
     """One ID per journal entry. Groups organize questions but never imply an answer."""
     index = Questions()
     specs = {spec['id']: spec for spec in manifest['cases']}
@@ -191,6 +193,8 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
     records = nightly.registry(c).get('manual_queue', {})
     manual = manual_review.current(c, specs, held, reviews, answered=saved, priorities=priorities)
     ordinary = manual_review.ordinary(c, specs, held | saved.keys() | records.keys(), reviews, priorities)
+    projection = photo_clarification.Projection(c, {key for cid in index.comparisons
+                                                     for key in specs[cid]['keys']}, warnings=warnings)
     for cid, spec in specs.items():
         if cid in saved:
             continue
@@ -232,7 +236,11 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
                     'Есть ограничения на автоматическое объединение.', 'Обработчик',
                     'Проверить недостающие предложения, прежние ответы и ограничения.')
             continue
-        if not spec.get('html'):
+        source = card or spec
+        allow_suggestions = route != 'control' and not source.get('nightly_control') and not source.get('signed_pilot')
+        photos = (photo_clarification.project(projection, source, allow_suggestions=allow_suggestions)
+                  if rid is None else None)
+        if not spec.get('html') and (not photos or photos['basis']):
             _status(question, 'recovery', 'worker', 'Карточка ещё не подготовлена.', 'Обработчик',
                     'Получить источник и собрать карточку сравнения.')
             continue
@@ -242,15 +250,33 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
             evidence = [spec.get('cycle'), spec.get('evidence_revision'), spec.get('media_revision'),
                         [_offer(item) for item in row.get('items', [row['item']])]]
         manual_revision = manual_review.revision(records[cid]) if route == 'manual' else None
+        if rid is not None and photo_clarification.blocked_category(c, row, warnings=warnings):
+            question['step'] = 'waiting'
+            _status(question, 'recovery', 'worker', photo_clarification.PROTECTED,
+                    'Обработчик', 'Проверить ограничения показа исходной публикации.')
+            continue
+        if photos:
+            index.photos[cid] = photos
+            question['step'] = photos['step']
+            evidence = [evidence, photos['proof'], photos['step'], photos['basis']]
         question['revision'] = pilot.pilot_signature([cid, evidence, control, manual_revision])
         reason = 'Контрольная выборка.' if control else spec.get('reason') or 'Требуется сверка.'
         step = ('Уточнить категорию по фотографиям и описанию.' if rid is not None else
                 'Сравнить комплектации и указать связь между позициями.')
         _status(question, 'open', route, reason, 'Владелец', step)
+        if photos:
+            card = queue.photo_card(source, photos, question['revision'])
+            if photos['step'] == 'photos':
+                question.update(reason='Нужно уточнить принадлежность кадров.',
+                                next_step='Отметить фотографии персонажа в исходном альбоме.')
+            elif photos['step'] == 'waiting':
+                _status(question, 'recovery', route, photos['reason'], 'Обработчик',
+                        'Проверить ограничения показа и сведения о составе публикации.')
         if card:
             index.cards[cid] = card
-            index.open_ids.add(cid)
-            if route != 'control':
+            if question['state'] == 'open':
+                index.open_ids.add(cid)
+            if route not in ('control', 'group'):
                 index.manual_revisions[cid] = manual_revision or 'ordinary-'+question['revision']
     _family(c, index, family_rows, family_answers)
     return index

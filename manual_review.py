@@ -53,8 +53,12 @@ def category_candidate(c,folder,spec,row,scores):
         return None
     if _protected_source(c,actual):return None
     values=[v['score'] for v in scores.values()]
-    return dict(kind='nsfw',review_id=spec['review_id'],key=actual['key'],media=spec['media_revision'],
+    entry=dict(kind='nsfw',review_id=spec['review_id'],key=actual['key'],media=spec['media_revision'],
                 signatures=_category_proof(c,actual),input=row['input'],priority=max(values)-min(values) if values else 0)
+    frames=shadow.frame_evidence(folder,scores.values(),row['files'])
+    if frames and len(frames['signals'])==1:
+        entry['frame_review']=frames
+    return entry
 
 
 def _identity_proof(c,keys):
@@ -212,6 +216,13 @@ def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=N
             if not row or row['state']!='pending' or not queue.matches_category(c,row,spec):continue
             if _protected_source(c,row):continue
             if any(storage.meta(c,prefix+entry['key']) for prefix in ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):continue
+            if entry.get('frame_review') and recheck(c,folder,spec,entry):
+                frames=entry['frame_review']
+                name=frames['signals'][0]
+                if albums.FILE.fullmatch(name) and 'media/'+name in spec['html']:
+                    note=(f'<p class="warn">Сигнал модели на одном кадре. Ракурсов в галерее — {frames["views"]}. '
+                          f'<a href="media/{name}" target="_blank" rel="noreferrer">Открыть кадр</a></p>')
+                    spec=dict(spec,html=spec['html'].replace('<div class="cards">',note+'<div class="cards">',1))
         else:
             if spec.get('identity_revision')!=entry['revision'] or sorted(spec.get('keys',[]))!=entry['keys']:continue
             if any(neighbors[key]!={cid} for key in entry['keys']) or _identity_proof(c,entry['keys'])!=entry['proof']:continue

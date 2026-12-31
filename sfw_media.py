@@ -53,12 +53,14 @@ def _selected(c, item, files, selected, proof, shared, excluded):
 
 def names(c, items, *, folder=None, excluded=None):
     """Read complete source siblings, even if the current search shows only one lot."""
+    import photo_attribution
     items = {d['lot']: d for d in items}
     if not items:
         return {}
     folder = folder or Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
     if excluded is None:
         excluded = albums.promotional_frames(folder)
+    clarified = photo_attribution.scoped(c, items.values())
     sources = defaultdict(list)
     for row in c.execute("""SELECT l.value, a.files, p.value AS selection, b.value AS proof,
                                    m.family, m.variant
@@ -79,7 +81,10 @@ def names(c, items, *, folder=None, excluded=None):
             lot = item['lot']
             selected = json.loads(row['selection'] or '[]')
             files = json.loads(row['files'] or '[]')
-            chosen = _selected(c, item, files, selected, json.loads(row['proof'] or 'null'), shared, excluded)
+            if lot in clarified:
+                chosen = clarified[lot]
+            else:
+                chosen = _selected(c, item, files, selected, json.loads(row['proof'] or 'null'), shared, excluded)
             # A stale sibling cannot grant use of a frame it still claims.
             cache = item.get('gallery_cache') or {}
             if isinstance(selected, list):

@@ -18,6 +18,8 @@ import history_recovery as recovery
 import local_extract
 import nsfw_policy
 import review_media
+import repost_composition
+import reposts
 import storage as s
 from domain import Item, digest
 
@@ -81,6 +83,217 @@ class RecoveryTests(TestCase):
 
     def copy(self):
         return recovery.copy_snapshot(self.path, media_dir=self.media)
+
+    def revision_pair(self):
+        previous = dict(POST, photo_ids=list(range(101, 107)))
+        observed = dict(previous, edited='2026-01-02T12:30:00+00:00')
+        for n in range(3):
+            data = BytesIO()
+            Image.new('RGB', (32, 32), (n, 100, 200)).save(data, 'PNG')
+            name = sha256(data.getvalue()).hexdigest() + '.png'
+            (self.media / name).write_bytes(data.getvalue())
+            self.files.append(name)
+        with s.db(self.path) as c:
+            self.anchor.update(source_photo_count=6)
+            s.remember(c, feed_queue.latest_key(previous), discovery.fingerprint(previous))
+            s.store_item(c, self.anchor)
+            albums.attach(c, self.anchor['lot'], self.files)
+            s.remember(c, review_media.key(self.anchor), dict(feed_version=discovery.fingerprint(previous),
+                                                              files=self.files))
+            c.execute('UPDATE editions SET favorite=0')
+            c.execute("INSERT INTO forum_inbox(id,album,url,state,error) "
+                      "VALUES(1,'1',?,'Нужна проверка','Редакция изменилась')", (previous['url'],))
+        return previous, observed
+
+    def test_verified_revision_restores_choice_without_jobs_or_favorite(self):
+        previous, observed = self.revision_pair()
+        self.assertEqual(self.plan(observed).reason, 'unknown_or_changed_revision')
+        with self.copy() as copy:
+            plan = copy.prepare_repost(previous, observed)
+            self.assertEqual(plan.status, 'ready', plan.reason)
+            result = copy.apply(plan)
+            self.assertEqual(result['added'], 1)
+            with s.db(copy.path, read_only=True) as c:
+                self.assertTrue(feed_queue.is_latest(c, observed))
+                self.assertFalse(feed_queue.is_latest(c, previous))
+                choices = reposts.choice_labels(c, 1, previous['url'])
+                self.assertEqual(len(choices), 2)
+                for price, deposit in ((21600, 8100), (32900, 13200)):
+                    self.assertTrue(any(str(price) in label and str(deposit) in label for label in choices.values()))
+                self.assertEqual([json.loads(r[0]) for r in c.execute('SELECT files FROM albums')],
+                                 [self.files, self.files])
+                self.assertFalse(s.rows(c, 'jobs'))
+                self.assertFalse(c.execute('SELECT 1 FROM notices').fetchone())
+                self.assertFalse(c.execute('SELECT 1 FROM editions WHERE favorite').fetchone())
+                self.assertFalse(c.execute('SELECT 1 FROM forum_inbox WHERE edition<>""').fetchone())
+            self.assertEqual(copy.apply(plan)['added'], 0)
+            copy.rollback(result['change_id'])
+            self.assertEqual(copy.prepare_repost(previous, observed), plan)
+
+    def test_repost_revision_requires_exact_observations_and_fresh_edit(self):
+        previous, observed = self.revision_pair()
+        with self.copy() as copy:
+            for changed in (dict(observed, text=previous['text'] + ' '),
+                            dict(observed, photo_ids=previous['photo_ids'][::-1]),
+                            dict(observed, photo_ids=previous['photo_ids'][:-1]),
+                            dict(observed, edited='2025-12-31T10:00:00+00:00'),
+                            dict(observed, edited='new'), dict(observed, date='2026-01-02'),
+                            dict(observed, source='https://t.me/another')):
+                with self.subTest(changed=changed):
+                    self.assertEqual(copy.prepare_repost(previous, changed).status, 'skipped')
+            self.assertEqual(copy.prepare_repost(dict(previous, edited='2026-01-01'), observed).status, 'skipped')
+            with s.db(copy.path) as c:
+                s.remember(c, feed_queue.latest_key(previous), 'later')
+            self.assertEqual(copy.prepare_repost(previous, observed).status, 'skipped')
+
+    def test_repost_with_both_variants_invalidates_old_choice_without_rewriting_offers(self):
+        previous, observed = self.revision_pair()
+        with s.db(self.path) as c:
+            offers = local_extract.versioned_preorder(previous, self.anchor)
+            report = feed_composition.stage(c, previous, offers, [])
+            saved, = feed_composition.save_companions(c, previous, report, [self.anchor])
+            albums.attach(c, saved['lot'], self.files)
+            feed_composition.finish(c, previous, report)
+            row = c.execute('SELECT * FROM forum_inbox').fetchone()
+            repost_composition.remember(c, row, previous, offers, self.files,
+                                        repost_composition.coverage(previous, offers), 'choice',
+                                        repost_composition.CHOICE)
+            old = reposts.choice_labels(c, 1, previous['url'])
+            self.assertEqual(len(old), 2)
+        with self.copy() as copy:
+            plan = copy.prepare_repost(previous, observed)
+            self.assertEqual(plan.status, 'ready', plan.reason)
+            result = copy.apply(plan)
+            self.assertEqual(result['added'], 0)
+            with s.db(copy.path) as c:
+                self.assertFalse(reposts.bind_choice(c, 1, next(iter(old))))
+                new = reposts.choice_labels(c, 1, previous['url'])
+                self.assertEqual(set(old.values()), set(new.values()))
+                self.assertFalse(set(old) & set(new))
+                self.assertIsNone(repost_composition.retry_candidate(c))
+                self.assertFalse(c.execute('SELECT 1 FROM editions WHERE favorite').fetchone())
+                self.assertFalse(s.rows(c, 'jobs'))
+            self.assertEqual(copy.rollback(result['change_id'])['removed'], 0)
+            self.assertEqual(copy.prepare_repost(previous, observed), plan)
+
+    def test_repost_revision_rejects_active_work_and_undoes_partial_write(self):
+        previous, observed = self.revision_pair()
+        with self.copy() as copy:
+            with s.db(copy.path) as c:
+                s.save(c, 'jobs', dict(kind='feed', mode='feed', state='В очереди', posts=[previous]))
+            self.assertEqual(copy.prepare_repost(previous, observed).reason, 'active_feed')
+        with self.copy() as copy:
+            plan = copy.prepare_repost(previous, observed)
+            with patch.object(repost_composition, 'choices', return_value={}):
+                with self.assertRaisesRegex(recovery.RecoveryConflict, 'choice_not_available'):
+                    copy.apply(plan)
+            self.assertEqual(copy.prepare_repost(previous, observed), plan)
+            with s.db(copy.path) as c:
+                c.execute('UPDATE forum_inbox SET dismissed=1')
+            with self.assertRaisesRegex(recovery.RecoveryConflict, 'changed_snapshot'):
+                copy.apply(plan)
+            self.assertEqual(copy.prepare_repost(previous, observed).reason, 'no_pending_repost')
+
+    def test_repost_revision_rejects_conflicting_original_album(self):
+        previous, observed = self.revision_pair()
+        with self.copy() as copy:
+            with s.db(copy.path) as c:
+                s.remember(c, 'review-original-album:' + digest(previous['url']),
+                           dict(version=discovery.fingerprint(previous), fingerprint=digest(previous['text']),
+                                files=sorted(self.files[:-1])))
+            self.assertEqual(copy.prepare_repost(previous, observed).reason, 'conflicting_album')
+
+    def reobserved(self):
+        _, observed = self.revision_pair()
+        observed.update(date='2026-01-01T09:00:00+00:00', edited='2026-01-03T12:30:00+00:00')
+        latest = digest('opaque feed pointer')
+        with s.db(self.path) as c:
+            s.remember(c, feed_queue.latest_key(observed), latest)
+            c.execute('DELETE FROM metadata WHERE key=?', (review_media.key(self.anchor),))
+            c.execute("UPDATE listings SET checked='2026-01-01T12:00:00+00:00'")
+        originals = [(self.media / name).read_bytes() for name in self.files]
+        return dict(first=observed, second=dict(observed), originals=originals, expected_latest=latest,
+                    snapshot_at='2026-01-02T12:00:00+00:00',
+                    observed_at=['2026-01-03T13:00:00+00:00', '2026-01-03T14:00:00+00:00'])
+
+    def test_reobservation_requires_separate_confirmation_and_originals_at_apply(self):
+        inputs = self.reobserved()
+        with self.copy() as copy:
+            plan = copy.prepare_reobserved_repost(**inputs)
+            self.assertEqual(plan.status, 'ready', plan.reason)
+            self.assertEqual(copy.prepare_reobserved_repost(**inputs), plan)
+            with self.assertRaisesRegex(recovery.RecoveryConflict, 'confirmation_required'):
+                copy.apply(plan)
+            with self.assertRaisesRegex(recovery.RecoveryConflict, 'confirmation_required'):
+                copy.apply_reobserved_repost(plan, inputs['originals'], confirm_latest='different')
+            with self.assertRaisesRegex(recovery.RecoveryConflict, 'changed_album'):
+                copy.apply_reobserved_repost(plan, inputs['originals'][::-1], confirm_latest=inputs['expected_latest'])
+            result = copy.apply_reobserved_repost(plan, inputs['originals'], confirm_latest=inputs['expected_latest'])
+            self.assertEqual(result['added'], 1)
+            repeat = copy.apply_reobserved_repost(plan, inputs['originals'], confirm_latest=inputs['expected_latest'])
+            self.assertEqual(repeat, {'status': 'unchanged', 'added': 0})
+            with s.db(copy.path, read_only=True) as c:
+                post = inputs['first']
+                self.assertTrue(feed_queue.is_latest(c, post))
+                self.assertEqual(len(reposts.choice_labels(c, 1, post['url'])), 2)
+                self.assertEqual(review_media.cached_files(c, self.anchor), self.files)
+                self.assertFalse(s.rows(c, 'jobs'))
+                self.assertFalse(c.execute('SELECT 1 FROM notices').fetchone())
+                self.assertFalse(c.execute('SELECT 1 FROM editions WHERE favorite').fetchone())
+            copy.rollback(result['change_id'])
+            self.assertEqual(copy.prepare_reobserved_repost(**inputs), plan)
+
+    def test_reobservation_rejects_conflicting_times_observations_and_bytes(self):
+        inputs = self.reobserved()
+        first = inputs['first']
+        originals = inputs['originals']
+        with self.copy() as copy:
+            for changed in (dict(expected_latest=digest('newer pointer')),
+                            dict(snapshot_at=first['edited']), dict(snapshot_at=None),
+                            dict(snapshot_at='2026-01-02T12:00:00'),
+                            dict(observed_at=inputs['observed_at'][::-1]),
+                            dict(observed_at=[inputs['observed_at'][0]] * 2),
+                            dict(observed_at=['2026-01-02T13:00:00+00:00', inputs['observed_at'][1]]),
+                            dict(second=dict(first, edited='2026-01-02T12:30:00+00:00')),
+                            dict(second=dict(first, text=first['text'] + ' ')),
+                            dict(second=dict(first, photo_ids=first['photo_ids'][::-1])),
+                            dict(originals=originals[:-1]), dict(originals=originals[::-1]),
+                            dict(originals=[*originals[:-1], b'other']),
+                            dict(originals=[sha256(blob).hexdigest() for blob in originals])):
+                with self.subTest(fields=list(changed)):
+                    self.assertEqual(copy.prepare_reobserved_repost(**dict(inputs, **changed)).status, 'skipped')
+            plan = copy.prepare_reobserved_repost(**inputs)
+            with s.db(copy.path) as c:
+                s.remember(c, feed_queue.latest_key(first), digest('newer pointer'))
+            with self.assertRaisesRegex(recovery.RecoveryConflict, 'changed_snapshot'):
+                copy.apply_reobserved_repost(plan, originals, confirm_latest=inputs['expected_latest'])
+
+    def test_reobservation_rejects_prior_composition_and_later_listing(self):
+        inputs = self.reobserved()
+        with self.copy() as copy:
+            with s.db(copy.path) as c:
+                s.remember(c, feed_composition._key(inputs['first']), dict(url=inputs['first']['url']))
+            self.assertEqual(copy.prepare_reobserved_repost(**inputs).reason, 'existing_revision')
+        with self.copy() as copy:
+            with s.db(copy.path) as c:
+                c.execute('UPDATE listings SET checked=?', (inputs['first']['edited'],))
+            self.assertEqual(copy.prepare_reobserved_repost(**inputs).reason, 'unverified_time')
+        with self.copy() as copy:
+            with s.db(copy.path) as c:
+                s.remember(c, 'nsfw:veto:' + nsfw_policy.identity(self.anchor), 'Запрет')
+            self.assertEqual(copy.prepare_reobserved_repost(**inputs).reason, 'ambiguous_listing')
+
+    def test_reobservation_cannot_rebind_changed_text_or_tampered_plan(self):
+        inputs = self.reobserved()
+        changed = dict(inputs['first'], text=POST['text'] + ' ')
+        with self.copy() as copy:
+            self.assertEqual(copy.prepare_reobserved_repost(**dict(inputs, first=changed, second=changed)).reason,
+                             'ambiguous_listing')
+            plan = copy.prepare_reobserved_repost(**inputs)
+            with self.assertRaisesRegex(recovery.RecoveryConflict, 'changed_plan'):
+                copy.apply_reobserved_repost(replace(plan, repost_id=99), inputs['originals'],
+                                             confirm_latest=inputs['expected_latest'])
+            self.assertEqual(copy.prepare_reobserved_repost(**inputs), plan)
 
     def test_dry_run_and_prepare_preserve_source(self):
         before = self.path.read_bytes()

@@ -54,6 +54,30 @@ def prepare_pair(c, number, *, review=False):
 
 
 class RepostCompositionTests(TestCase):
+    def test_unlabelled_price_cannot_confirm_one_of_two_products(self):
+        post = dict(url=SOURCE + '/1', date='2026-01-01', text="""Предзаказ открыт
+Производитель: Studio
+Источник: Story
+Масштаб: 1/6
+Персонаж: Hero
+Артикул: 54321
+Высота: 46,5 см
+
+Персонаж: Other
+Артикул: 54322
+Высота: 42 см
+
+Полная стоимость: 21 600 ₽
+Депозит: 8 100 ₽""")
+        hero = dict(url=post['url'], status='preorder', currency='RUB', scale='1/6',
+                    character='Hero', maker='Studio', model_family='Hero', variant='',
+                    price=21600, deposit=8100, height_cm=46.5, evidence='Артикул 54321')
+        report = repost_composition.coverage(post, [hero])
+        self.assertEqual(report['mixed_reason'], 'multiple_products')
+        self.assertEqual(len(report['products']), 2)
+        self.assertFalse(report['complete'])
+        self.assertFalse(report['verified_variants'])
+
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory())) / 'library.sqlite'
         s.setup(self.path)

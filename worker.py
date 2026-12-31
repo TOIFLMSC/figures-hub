@@ -132,11 +132,27 @@ def prepare_composition(c,post,items,targets,shops,*,reviews,files=()):
     report=feed_composition.stage(c,post,offers,targets)
     if not report or feed_composition.protect_existing(c,post,report):
         return report,[]
+    review_offers=offers
+    if report.get('products'):
+        # Only the independently matched products can proceed to review or interest scoring.
+        offers=[item for item in offers if Item.model_validate(item).model_dump() in report['offers']]
+        if report['price_scope']=='unknown' and not report['category_restriction']:
+            # Keep a pending category question without turning an unlabelled price into a sale.
+            products=local_extract.publication_products(post['text'])
+            review_offers=[item for item in feed_composition.admissible(c,review_offers)
+                           if item.get('nsfw_status')=='review' and
+                           sum(local_extract._product_match(p,item,post) for p in products)==1]
+            for item in review_offers:
+                item.update(photo_scope='shared',image='',gallery_urls=[],gallery_cache={},gallery_source='')
+        else:
+            review_offers=offers
+        if files and offers and report.get('mixed_reason'):
+            feed_composition.remember_source_album(c,offers[0],files,revision=report['revision'])
     if reviews:
-        for item in offers:
+        for item in review_offers:
             if item.get('_recovered') and item.get('nsfw_status')=='review' and not item.get('nsfw_reason'):
                 continue
-            single=len(items)==len(offers)==1 and item.get('nsfw_status')=='review' and post.get('targets')
+            single=len(items)==len(review_offers)==1 and item.get('nsfw_status')=='review' and post.get('targets')
             previous=nsfw_policy.existing_offer(c,item) if single else None
             number=nsfw_policy.remember_review(c,item,post)
             if number and single:
@@ -283,23 +299,24 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
                     gaps.append(post['url']+' · Состав не подтверждён полностью. Предыдущие предложения сохранены.')
                 found=set();invalid=0;matched_by_interest={}
                 adult_matches=[]
+                mixed=bool(report and report.get('mixed_reason'))
                 for q in targets:
                     # Broad semantic fallback requires the model to identify this interest.
                     matched,bad=s.transfer(c,'interests',q,offers,semantic='feed',
-                                           live=live and not incomplete,update_tracked=rebuilding and not incomplete)
+                                           live=live and not incomplete and not mixed,update_tracked=rebuilding and not incomplete)
                     matched_by_interest[q['id']]={d['lot'] for d in matched}
                     if q.get('nsfw_confirmed_only') and q['kind']=='NSFW':
                         adult_matches.extend(matched)
                     for d in matched:
                         found.add(d['lot'])
-                        if attached.get(d['url']):
+                        if attached.get(d['url']) and not mixed:
                             albums.attach(c,d['lot'],attached[d['url']])
                             gallery_urls.add(d['url'])
                     if bad:
                         gaps.append(f'Некорректных строк: {bad}.')
                         invalid+=bad
                 for d in feed_composition.save_companions(c,post,report,adult_matches):
-                    if attached.get(d['url']):
+                    if attached.get(d['url']) and not mixed:
                         albums.attach(c,d['lot'],attached[d['url']])
                         gallery_urls.add(d['url'])
                 report=feed_composition.finish(c,post,report)
@@ -721,9 +738,12 @@ def run_job(path,demo=False,feed=None):
                         url=post['url']
                         if url in bulk_urls or not feed_queue.is_latest(c,post) or sale_policy.preview_post(post):continue
                         report,offers=prepare_composition(c,post,by_post[url],[latest],current_shops,
-                            reviews=kind=='interests' and latest.get('nsfw_confirmed_only'))
+                            reviews=kind=='interests' and latest.get('nsfw_confirmed_only'),
+                            files=attachments.get(url,()))
                         if not report:continue
                         reports[url]=(post,report)
+                        if report.get('mixed_reason'):
+                            attachments.pop(url,None)
                         if feed_composition.incomplete(report):
                             gaps.append(url+' · Состав не подтверждён полностью. Предыдущие предложения сохранены.')
                         for item in offers:
