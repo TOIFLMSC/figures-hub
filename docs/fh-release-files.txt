@@ -23,6 +23,7 @@ exchange.py
 families.py
 family_category.py
 family_live_review.py
+feed_composition.py
 feed_queue.py
 fh_web/__init__.py
 fh_web/cli.py
@@ -47,6 +48,7 @@ forum_inbox.py
 forum_transport.py
 identity_merge.py
 interest_art.py
+legacy_batch_media.py
 library_state.py
 local_extract.py
 manual_review.py
@@ -75,6 +77,7 @@ review_priority.py
 sale_policy.py
 sample.py
 schedule.py
+sfw_media.py
 shared_gallery_resolution.py
 source_alignment.py
 source_gallery_proof.py

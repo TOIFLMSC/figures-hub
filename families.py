@@ -201,7 +201,25 @@ def _variant(c,family,edition,d,code):
         (family,code,edition)):
         other=json.loads(row[1])
         if not other.get('source_disabled'):candidates.setdefault(row[0],[]).append(other)
-    valid=[k for k,offers in candidates.items() if all(_compatible(d,dict(v,jan=edition_checks.barcode(v))) for v in offers)]
+    def compatible(offers):
+        if not any(edition_checks.category_differs(d, other) for other in offers):
+            return all(_compatible(d,dict(v,jan=edition_checks.barcode(v))) for v in offers)
+        # An explicit option and a proven family descriptor are both required.
+        # Keep each edition and its commercial records under their original keys.
+        if not d.get('variant') or not all(edition_checks.same_variant(d, other) for other in offers):
+            return False
+        import identity_merge
+        if identity_merge.protected_category(c, [d, *offers], (family,)):
+            return False
+        for other in offers:
+            if c.execute('SELECT 1 FROM duplicate_feedback WHERE left_key=? AND right_key=? AND decision!=?',
+                         (*sorted((edition, other['key'])), 'same')).fetchone():
+                return False
+            if c.execute('SELECT manual FROM family_members WHERE edition=?', (other['key'],)).fetchone()[0]:
+                return False
+        return True
+
+    valid=[k for k,offers in candidates.items() if compatible(offers)]
     if len(valid)==1:
         return valid[0]
     return digest('variant',family,edition)
@@ -217,6 +235,68 @@ def _active_alias(c,signature):
                          (resolve(c,alias[0]),)).fetchone()
         if not active:return None
     return alias
+
+
+def _sku_conflict(a, b, first_code, second_code):
+    """Different product codes require independently evidenced paid positions."""
+    import nsfw_policy
+    from shared_gallery_resolution import conflicting_product_codes
+    first_article = nsfw_policy.article_number(a)
+    second_article = nsfw_policy.article_number(b)
+    different_articles = first_article and second_article and first_article != second_article
+    if not different_articles and not conflicting_product_codes((a, b)):
+        return False
+    if not first_code or not second_code or first_code == second_code:
+        return True
+    first, second = catalog_parts(a), catalog_parts(b)
+    if first and second and first[0] == second[0]:
+        return False
+    return not (a.get('shop_id') and a['shop_id'] == b.get('shop_id')
+                and a.get('source_fingerprint') and a['source_fingerprint'] == b.get('source_fingerprint')
+                and a['url'] == b['url'] and a.get('variant') and b.get('variant')
+                and a.get('model_family') and a['model_family'] == b.get('model_family'))
+
+
+def has_sku_conflict(offers):
+    """Recheck historical groups without modifying saved membership or evidence."""
+    from itertools import combinations
+    import nsfw_policy
+    from shared_gallery_resolution import conflicting_product_codes
+    if len(offers) < 2:
+        return False
+    items = [item for item, _ in offers]
+    articles = {article for item in items if (article := nsfw_policy.article_number(item))}
+    if len(articles) < 2 and not conflicting_product_codes(items):
+        return False
+    for (a, first_variant), (b, second_variant) in combinations(offers, 2):
+        # A shared stored variant cannot qualify for the sibling exception.
+        codes = (option(a), option(b)) if first_variant != second_variant else ('', '')
+        if _sku_conflict(a, b, *codes):
+            return True
+    return False
+
+
+def _family_conflict(c, family, d):
+    """A descriptor alias must not transfer a category across a protected boundary."""
+    edition = d['key']
+    code = option(d)
+    if separation_reason(c, (family, edition)):
+        return True
+    for row in c.execute("""SELECT m.option,l.value,m.edition FROM family_members m
+            JOIN listings l ON l.edition=m.edition WHERE m.family=? AND m.edition!=?""",
+                         (family, edition)):
+        other = json.loads(row['value'])
+        if other.get('source_disabled'):
+            continue
+        if c.execute("SELECT 1 FROM duplicate_feedback WHERE left_key=? AND right_key=? AND decision IN ('distinct','uncertain')",
+                     sorted((edition, row['edition']))).fetchone():
+            return True
+        if _sku_conflict(d, other, code, row['option']):
+            return True
+        if (edition_checks.category_differs(d, other) and code == row['option']
+                and not edition_checks.same_variant(d, other)):
+            return True
+    return False
 
 
 def assign(c,d):
@@ -256,6 +336,10 @@ def assign(c,d):
         if len(candidates)==1:
             alias=(next(iter(candidates)),)
     family=resolve(c,alias[0]) if alias else (current['family'] if current else edition)
+    if family != edition and (not current or current['family'] != family) and _family_conflict(c, family, d):
+        if current:
+            return dict(current)
+        family = edition
     # A bare title can join a proven family, but two bare titles never establish one.
     if current and family!=current['family']:
         old=current['family']
@@ -515,9 +599,13 @@ def move(c,edition,target=None,*,whole_family=False,single_edition=False):
     return target
 
 
-def annotate_search(c,items):
+def annotate_search(c,items,*,categories=None):
     """Search history uses the same identities, without inserting library members."""
+    if categories is None:
+        import family_category
+        categories=family_category.search_statuses(c,items)
     for d in items:
+        d['family_nsfw_status']=categories.get(d['lot'],'review')
         existing=c.execute('SELECT 1 FROM family_members WHERE edition=?',(d['key'],)).fetchone()
         if existing:
             m=membership(c,d['key'])

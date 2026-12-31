@@ -72,7 +72,8 @@ def conflicts(a,b):
     if aa and bb and aa!=bb:result.append('JAN различается')
     if version_hint(a)!=version_hint(b) or appearance_hint(a)!=appearance_hint(b):result.append('Комплектация различается или не указана')
     if families._qualifier(a)!=families._qualifier(b):result.append('Отличается уточнение комплектации')
-    if bool(a.get('nsfw'))!=bool(b.get('nsfw')):result.append('Различается отметка продавца 18+')
+    if bool(a.get('nsfw')) != bool(b.get('nsfw')) and not edition_checks.same_variant(a,b):
+        result.append('Недостаточно независимых данных о комплектации')
     return result
 
 
@@ -154,9 +155,17 @@ def pair_evidence(a,b):
     if not (common or same_url or jan or exact_name):return None
     trusted=overlap(a.trusted,b.trusted)
     warnings=sorted({r for x,y in pairs for r in conflicts(x,y)})
+    mixed = any(edition_checks.category_differs(x,y) for x,y in pairs)
+    if mixed and not all(edition_checks.same_variant(x,y) for x,y in pairs):
+        warning = 'Недостаточно независимых данных о комплектации'
+        if warning not in warnings:
+            warnings.append(warning)
     if a.manual or b.manual:warnings.append('Есть ручная группировка')
     if not all(same_character(x,y) and x.get('franchise') and y.get('franchise') for x,y in pairs):warnings.append('Неполные сведения о персонаже или тайтле')
     strong=not warnings and bool(jan or len(trusted)>=2)
+    if not strong and mixed:
+        # An anchor or a learned similarity alone cannot lift this restriction.
+        warnings.append('Нужен общий JAN или два подтверждённых ракурса')
     return dict(left=a.key,right=b.key,photos=len(common),trusted=len(trusted),same_url=same_url,jan=sorted(jan),exact_name=exact_name,warnings=warnings,strong=strong)
 
 
@@ -306,6 +315,23 @@ def snapshot_unchanged(c,groups,affected):
     return fresh==expected
 
 
+def protected_category(c, offers, families_ids):
+    """Recheck protections inside the write transaction, including legacy answers."""
+    import nsfw_policy
+    from storage import meta
+    if any(meta(c, prefix + family) for family in families_ids
+           for prefix in ('family-category-owner:', 'owner-family-presentation:')):
+        return True
+    for d in offers:
+        key = nsfw_policy.identity(d)
+        if (nsfw_policy.explicit_age_conflict(d) or meta(c, 'owner-variant-label:' + d['key'])
+                or meta(c, 'shared-gallery-owner:' + digest(d['url']))
+                or any(meta(c, prefix + key) for prefix in
+                       ('nsfw:feedback:', 'nsfw:veto:', 'nsfw:conflict:', 'nsfw:model-feedback:'))):
+            return True
+    return False
+
+
 def auto_sweep(path,focus=None,*,report_deferred=False):
     from mlhub_link import gate, Deferred
     try:
@@ -367,6 +393,10 @@ def _admitted_sweep(path,focus=None):
             # New products on a shared URL can invalidate trusted photo evidence;
             # new or changed offers from the same producer can create another peer.
             if not snapshot_unchanged(c,groups,a+b):continue
+            offers = [d for group in a+b for d in group.offers]
+            if any(edition_checks.category_differs(offers[0], d) for d in offers[1:]):
+                if protected_category(c, offers, (left, right)):continue
+                if not all(edition_checks.same_variant(x, y) for x, y in combinations(offers, 2)):continue
             try:target=merge(c,keys)
             except ValueError:continue
             if any(not strong[frozenset((x.key,y.key))]['strong'] for x in a for y in b):

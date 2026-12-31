@@ -92,7 +92,8 @@ class PriorityTests(TestCase):
         self.assertTrue(review)
         queued=self.client.get('/api/nsfw/reviews',params={'review':review}).json()['items']
         self.assertEqual((queued[0]['id'],queued[0]['priority']),(review,0))
-        self.client.post('/api/nsfw/review',json=dict(id=review,decision='adult')).raise_for_status()
+        self.client.post('/api/nsfw/review',json=dict(id=review,decision='adult',
+                         version=queued[0]['version'])).raise_for_status()
         state=self.client.get('/api/state').json()
         self.assertFalse(any(r['id']==12 for r in state['pendingFavorites']))
         self.assertTrue(any(g['favorite'] for g in state['library']))

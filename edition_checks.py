@@ -96,24 +96,77 @@ def incompatible(a,b):
         return True
     if a.get('height_cm') and b.get('height_cm') and abs(a['height_cm']-b['height_cm'])>0.5:
         return True
-    return False
+    from shared_gallery_resolution import conflicting_product_codes
+    if not conflicting_product_codes((a,b)):
+        return False
+    # Replaying the exact same lot cannot resolve a conflict inside the
+    # publication, but must not split this lot into a second product either.
+    return not (a.get('lot') and a.get('url') and all(a.get(k)==b.get(k) for k in (
+        'lot','key','url','vendor','shop_id','source_fingerprint','evidence','tags',
+        'name','variant','character','franchise','price','deposit','currency','status')))
 
 
-def identity(a,b):
-    if incompatible(a,b):
-        return ''
-    if a.get('jan') and a['jan']==b.get('jan'):
-        return 'JAN'
-    if not all(a.get(k) and b.get(k) for k in ('maker','height_cm','scale','character','franchise')):
-        return ''
-    if a.get('nsfw')!=b.get('nsfw') or not all(parts(a[k]) & parts(b[k]) for k in ('character','franchise')):
-        return ''
+def category_differs(a, b):
+    return (bool(a.get('nsfw')), a.get('nsfw_status') or '') != (
+        bool(b.get('nsfw')), b.get('nsfw_status') or '')
+
+
+def same_variant(a, b):
+    """Independent commercial proof for linking differently classified offers."""
+    import families
+    import nsfw_policy
+    from shared_gallery_resolution import conflicting_product_codes
+
+    if not a.get('url') or not b.get('url') or a['url'] == b['url']:
+        return False
+    if a.get('source_fingerprint') and a['source_fingerprint'] == b.get('source_fingerprint'):
+        return False
+    if any(d.get('identity_ambiguous') or d.get('source_superseded') or d.get('source_replaced')
+           or d.get('source_disabled') or d.get('source_bulk_unattributed')
+           or d.get('nsfw_status') == 'review' or nsfw_policy.explicit_age_conflict(d)
+           or d.get('photo_scope') == 'shared' for d in (a, b)):
+        return False
+    if incompatible(a, b) or conflicting_product_codes((a, b)):
+        return False
+    if not all(a.get(k) and b.get(k) for k in ('maker', 'character', 'franchise', 'scale', 'height_cm')):
+        return False
+    if (a['height_cm'] != b['height_cm'] or not same_post_characters(a['character'], b['character'])
+            or norm(a['franchise']) != norm(b['franchise'])
+            or families.producer_identity(a) != families.producer_identity(b)):
+        return False
+    if any((a.get(k) or '').strip().casefold() != (b.get(k) or '').strip().casefold()
+           for k in ('variant', 'model_family')):
+        return False
+    article_a, article_b = nsfw_policy.article_number(a), nsfw_policy.article_number(b)
+    if article_a and article_b and article_a != article_b:
+        return False
+    if not _same_description(a, b):
+        return False
+    # Bare titles still need the normal independent JAN or trusted photo proof.
+    return True
+
+
+def _same_description(a, b):
     def version(d):
         name=' '+norm(d['name'])+' '
         for token in sorted(parts(d['character'])|parts(d['franchise'])|{norm(d['maker'])},key=len,reverse=True):
             name=name.replace(' '+token+' ',' ')
         return re.sub(r'\b(?:ver|version|версия)\b','',name).strip()
-    if version(a)==version(b) and ('+' in a['name'])==('+' in b['name']):
+    return version(a)==version(b) and ('+' in a['name'])==('+' in b['name'])
+
+
+def identity(a,b):
+    if incompatible(a,b):
+        return ''
+    if category_differs(a,b) and not same_variant(a,b):
+        return ''
+    if a.get('jan') and a['jan']==b.get('jan'):
+        return 'JAN'
+    if not all(a.get(k) and b.get(k) for k in ('maker','height_cm','scale','character','franchise')):
+        return ''
+    if not all(parts(a[k]) & parts(b[k]) for k in ('character','franchise')):
+        return ''
+    if _same_description(a,b):
         return 'Производитель, персонаж, версия, масштаб и высота'
     return ''
 
@@ -465,12 +518,19 @@ def resolve(c,d,extra=()):
         if incompatible(d,other):
             conflicts.add(other['key'])
             continue
+        # Cross-category matches belong in the family layer. Reusing another
+        # edition here could also reuse its lot on the next import.
+        if category_differs(d,other):
+            continue
         reason=identity(d,other)
         if reason:
             candidates[other['key']]=reason
     valid={k:r for k,r in candidates.items() if k not in conflicts}
     if key in conflicts:
-        key=digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'),sku) if sku else digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'))
+        from local_extract import article_codes
+        codes=sorted(code.casefold() for code in article_codes(d))
+        discriminator=sku or ('|'.join(codes) if codes else '')
+        key=digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'),discriminator) if discriminator else digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'))
     exact={k for k,v in valid.items() if v=='JAN'}
     keys=exact or set(valid)
     if len(keys)==1 and (not ambiguous or exact) and not any(other['key']==key for other in rows):

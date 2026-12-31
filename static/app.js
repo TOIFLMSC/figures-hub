@@ -2,6 +2,7 @@
 const demo = !window.figuresHub && new URLSearchParams(location.search).get('demo')==='1'
 const pages={library:'Библиотека',interests:'Мои интересы',favorites:'Избранное',collection:'Моя коллекция',search:'Поиск',shops:'Магазины',jobs:'Журнал'}
 const kinds=['Тема','Персонаж','Тайтл','Игра','Стиль','Категория','Производитель','NSFW']
+const isNsfwInterest=q=>q?.kind==='NSFW'||q?.query?.trim().toLowerCase()==='nsfw'
 const sorts={relevance:'По совпадению',price:'Сначала дешевле',stock:'Сначала в наличии',days:'Сначала быстрее',height:'По высоте'}
 const availability={stock:'В наличии',preorder:'Предзаказ',order:'Под заказ',preview:'Анонс',ended:'Предзаказ завершён',sold:'Нет в наличии',check:'Требует проверки'}
 const collectionStatuses={want:'К покупке',ordered:'Заказана',owned:'В коллекции'}
@@ -148,7 +149,8 @@ async function showNsfwReviews(review){
     qa('[data-nsfw-id]',b=>b.onclick=async()=>{
       b.disabled=true
       try{
-        await api('nsfw/review',{id:Number(b.dataset.nsfwId),decision:b.dataset.nsfwChoice})
+        const id=Number(b.dataset.nsfwId)
+        await api('nsfw/review',{id,decision:b.dataset.nsfwChoice,version:data.items.find(v=>v.id===id).version})
         await reload();await showNsfwReviews()
       }catch(e){tell(e.message);b.disabled=false}
     })
@@ -163,7 +165,7 @@ function interestsPage(){
     '<h3><button data-view="'+q.id+'">'+esc(q.query)+' →</button></h3><p class="sub">'+esc(q.franchise||q.aliases.join(' · '))+'</p>'+
     '<small>В библиотеке '+state.library.filter(g=>g.matches.includes(q.id)).length+' · '+stamp(q.checked)+'</small>'+
     (state.config.forum?.bindings?.[q.id]?'<p class="meta">Тема Telegram · '+(state.config.forum.bindings[q.id].url?'<a class="link" href="'+esc(state.config.forum.bindings[q.id].url)+'" target="_blank" rel="noopener noreferrer">'+esc(state.config.forum.bindings[q.id].title)+' ↗</a>':esc(state.config.forum.bindings[q.id].title))+'</p>':'')+issues(q.gaps)+'</div>'+
-    '<div class="tools">'+(q.kind==='NSFW'&&!demo?'<button class="btn" data-act="nsfwReview">Сверка · '+(state.config.nsfwReviewCount||0)+'</button>':'')+(q.paused||(!demo&&!state.config.codex)?'':'<button class="btn" data-act="refresh">Обновить</button>'+
+    '<div class="tools">'+(isNsfwInterest(q)&&!demo?'<button class="btn" data-act="nsfwReview">Сверка · '+(state.config.nsfwReviewCount||0)+'</button>':'')+(q.paused||(!demo&&!state.config.codex)?'':'<button class="btn" data-act="refresh">Обновить</button>'+
     (Object.keys(q.offsets||{}).length?'<button class="btn" data-act="more">Искать глубже</button>':''))+
     '<button class="btn" data-act="edit">Изменить</button><button class="link" data-act="pause">'+(q.paused?'Продолжить':'Пауза')+'</button>'+
     '<button class="link red" data-act="remove">Удалить</button></div></article>').join('')+'</section>'
@@ -215,6 +217,13 @@ function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g],allPhot
   const editionKey=d.shared_variant_ids&&d.variant_id!==g.variant_id?g.key:d.key||g.key
   const existing=state.library.find(v=>v.key===editionKey)||state.library.find(v=>v.key===g.key)
   const source=state.library.find(v=>v.key===d.key)||existing
+  const category=g.family_nsfw_status||d.family_nsfw_status||'review'
+  const categoryLabel='Категория NSFW · '+({adult:'Подтверждена',excluded:'Исключена'}[category]||'Нужна сверка')
+  const categoryVersion=state.categoryVersions?.[d.lot]
+  const categoryControl=existing&&!demo&&categoryVersion&&state.interests.some(isNsfwInterest)?
+    '<details class="coverage"><summary>'+categoryLabel+'</summary><p class="meta">Решение относится ко всем комплектациям выпуска. Подтверждайте NSFW только для взрослых персонажей.</p>'+button('Взрослый · NSFW','markNsfw','btn')+' '+button('Исключить','excludeNsfw','btn')+'</details>':
+    category!=='review'||variants.some(v=>v.offers.some(offer=>offer.family_nsfw_status||offer.nsfw_status))?
+      '<p class="meta">'+categoryLabel+'</p>':''
   const personal=collectionItem(g)
   const familyFavorite=variants.some(v=>v.favorite)||g.favorite
   const collectionControls=existing?'<div class="collection-controls"><button id="detailFavorite" class="btn" aria-pressed="'+Boolean(familyFavorite)+'">'+(familyFavorite?'В избранном ✓':'В избранное')+'</button>'+
@@ -238,7 +247,7 @@ function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g],allPhot
       (existing&&g.photoOffers?.some(v=>v.lot===source.lot&&v.photo_scope==='assigned')?
         '<button class="link" data-assignment="'+esc(source.lot)+'">Открыть привязку фотографий</button>':'')+
       quoteInfo(source,false)+'</details>').join('')+
-    collectionControls+(existing&&!demo&&state.interests.some(q=>q.kind==='NSFW')?'<details class="coverage"><summary>Категория NSFW · '+esc((d.family_nsfw_status||d.nsfw_status)==='adult'?'Подтверждена':(d.family_nsfw_status||d.nsfw_status)==='excluded'?'Исключена':'Нужна сверка')+'</summary><p class="meta">Решение сохраняется для этой модели. Подтверждайте NSFW только для взрослых персонажей.</p>'+button('Взрослый · NSFW','markNsfw','btn')+' '+button('Исключить','excludeNsfw','btn')+'</details>':'')+(family&&existing?'<button id="copyFigureLink" class="btn full">Скопировать ссылку на карточку</button>':'')+
+    collectionControls+categoryControl+(family&&existing?'<button id="copyFigureLink" class="btn full">Скопировать ссылку на карточку</button>':'')+
     (existing&&variants.length>1?button(existing.favorite?'Убрать выбранную комплектацию из избранного':'В избранное выбранную комплектацию','favoriteOption','btn full'):'')+
     coverageDetails(existing)+(page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
   photoAlbum($('.photo-column'),d,photoGroup,'detail',selected)
@@ -255,8 +264,9 @@ function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g],allPhot
     showEdition(next,next.offers[0],'',variants)
     document.querySelector('input[name="configuration"][value="'+index+'"]').focus({preventScroll:true})
   })
-  if($('#markNsfw'))$('#markNsfw').onclick=()=>action('nsfw/listing',{lot:d.lot,decision:'adult'})
-  if($('#excludeNsfw'))$('#excludeNsfw').onclick=()=>action('nsfw/listing',{lot:d.lot,decision:'excluded'})
+  const decideCategory=decision=>action('nsfw/listing',{lot:d.lot,scope:'family',decision,version:categoryVersion})
+  if($('#markNsfw'))$('#markNsfw').onclick=()=>decideCategory('adult')
+  if($('#excludeNsfw'))$('#excludeNsfw').onclick=()=>decideCategory('excluded')
   if($('#favoriteOption'))$('#favoriteOption').onclick=()=>action('edition',{key:editionKey})
   if($('#detailFavorite'))$('#detailFavorite').onclick=()=>action(family?'family/favorite':'edition',{key:editionKey})
   if($('#detailCollection'))$('#detailCollection').onclick=()=>action('collection',{key:family||g.key,status:'add'})
@@ -387,7 +397,14 @@ function gallery(background=false,mediaChanged=false){
   if(!order)order=q?.sort||'relevance'
   const title=page==='archive'?'Архив':pages[page]
   const actionBtn=once?button('+ Новый поиск','new','btn primary'):library?button('+ Добавить интерес','new','btn primary'):''
-  const sources=once?q?results(q):[]:state.library.filter(g=>page==='collection'?Boolean(collectionItem(g)):page==='archive'?g.archived:page==='favorites'?g.favorite:!g.archived && (!interest||g.matches.includes(interest)))
+  let sources=once?q?results(q):[]:state.library.filter(g=>page==='collection'?Boolean(collectionItem(g)):page==='archive'?g.archived:page==='favorites'?g.favorite:!g.archived && (!interest||g.matches.includes(interest)))
+  const categoryInterest=library&&interest&&(q?.sfw_only||isNsfwInterest(q))
+  if(categoryInterest){
+    const category=q.sfw_only?'excluded':'adult'
+    sources=sources.map(g=>({...g,offers:g.offers.filter(d=>d.matches?.includes(interest)&&d.family_nsfw_status===category)}))
+      .filter(g=>g.offers.length)
+    if(q.sfw_only)sources=ordinaryGallery(sources,state.sfwMedia)
+  }
   const previous=new Map()
   if(background)for(const node of app.querySelectorAll('.grid .card')){
     const info=cardData.get(node)
@@ -435,7 +452,7 @@ function gallery(background=false,mediaChanged=false){
     const editions=sources.filter(g=>page!=='collection'||!collectionFilter||collectionItem(g)?.status===collectionFilter).map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===availabilityKey(d))&&
       matchesPhrase(d,query)).sort(compare)}))
       .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
-    const fullFamily=familyIndex(once?sources:state.library,compare)
+    const fullFamily=familyIndex(once||categoryInterest?sources:state.library,compare)
     const matches=modelOptions(editions).map(g=>{
       const choices=g.options||[g]
       const selectedEdition=page==='collection'?collectionItem(g)?.edition:null
@@ -457,7 +474,8 @@ function gallery(background=false,mediaChanged=false){
         const full=fullFamily(best.family_id)
         const variants=full?.options||(full?[full]:best.options)
         const selected=variants?.find(v=>(v.variant_id||v.key)===(best.variant_id||best.key))
-        const g={...best,favorite:full?.favorite??best.favorite,detailGroup:selected||best,options:variants?.length>1?variants:undefined}
+        const g={...best,family_nsfw_status:full?.family_nsfw_status??best.family_nsfw_status,
+          favorite:full?.favorite??best.favorite,detailGroup:selected||best,options:variants?.length>1?variants:undefined}
         const key=g.family_id||g.key, old=previous.get(key)
         const signature=JSON.stringify([g,collectionItem(g)])
         if(old&&!mediaChanged&&old.signature===signature){
@@ -469,6 +487,7 @@ function gallery(background=false,mediaChanged=false){
         node.className='card'+(!once?' has-collection-action':'')
         const gridPhotos={...g,includeShared:true,includeFamilyCover:true,familyPhotoOffers:(g.options||[]).filter(v=>(v.variant_id||v.key)!==(g.variant_id||g.key)).flatMap(v=>v.photoOffers||v.offers)}
         node.innerHTML='<button class="item">'+art(d,gridPhotos)+badge(d)+'<span class="name">'+esc(g.family_name||d.name)+'</span><small>'+esc(facts(d))+'</small>'+
+          (g.family_nsfw_status==='adult'?'<small>NSFW</small>':'')+
           (g.options?'<small class="configuration-count">Комплектаций · '+g.options.length+'</small>':'')+
           (d.status==='archive'&&!d.price?'':'<span class="price">'+cost(d)+'<small>'+detailCost(d)+'</small></span>')+
           '<small>'+esc([d.vendor?offerSellerLabel(d):'',g.offers.length>1?'Источников · '+g.offers.length:'',d.condition==='used'?'Б/у':d.condition==='open'?'Распакована':'',d.defects?'См. состояние':''].filter(Boolean).join(' · '))+'</small></button>'+
@@ -523,7 +542,7 @@ function screenChanged(next){
   if(page==='interests')return changed('interests','library')||config('codex','forum','nsfwReviewCount')
   if(config('codex','permissions')||!Number($('#count')?.textContent)&&pendingCount(state)!==pendingCount(next))return true
   if(page==='search')return changed('searches')
-  return changed('library','collection')||page==='favorites'&&changed('pendingFavorites')||page==='library'&&changed('interests')
+  return changed('library','collection','categoryVersions','sfwMedia')||page==='favorites'&&changed('pendingFavorites')||page==='library'&&changed('interests')
 }
 async function reload(background=false){
   // Slow state responses must not be superseded by the polling timer.

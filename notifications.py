@@ -10,6 +10,7 @@ import storage as s
 import families
 import telegram_bridge as tg
 import albums
+import sfw_media
 import vk_bridge
 import catalog_bridge
 import schedule
@@ -90,7 +91,7 @@ def legacy(c,family):
          AND d.notice IS NULL LIMIT 1""",(family,)).fetchone() is not None
 
 
-def _current(c,n):
+def _current(c,n,*,statuses=None):
     try:
         q=s.get(c,'interests',n['interest'])
     except LookupError:
@@ -102,8 +103,21 @@ def _current(c,n):
     if not row:
         return None,None,'Устарело'
     d=edition_checks.annotate(json.loads(row[0]))
-    if not accepts(q,d) or s.notice_signature(d)!=s.notice_signature(json.loads(n['value'])):
+    import collection_sources
+    if d.get('source_superseded') or not collection_sources.allows(collection_sources.policy(c),d):
         return None,None,'Устарело'
+    import family_category
+    if q.get('sfw_only') or family_category.is_nsfw(q):
+        if statuses is None:
+            statuses=family_category.project(c,family_ids={families.membership(c,d['key'])['family']},active_only=True)
+        if not family_category.accepts_projected(q,d,statuses) or not s.within(q,d):
+            return None,None,'Устарело'
+    elif not accepts(q,d):
+        return None,None,'Устарело'
+    if s.notice_signature(d)!=s.notice_signature(json.loads(n['value'])):
+        return None,None,'Устарело'
+    if q.get('sfw_only'):
+        d['sfw_media']=sfw_media.names(c,[d])[d['lot']]
     return d,q,None
 
 
@@ -302,6 +316,18 @@ def _verify_source(d,source):
 
 
 def _media(path,d,source):
+    if 'sfw_media' in d:
+        _verify_source(d,source)
+        with s.db(path,read_only=True) as c:
+            names=sfw_media.names(c,[d])[d['lot']]
+        if not names or names!=d['sfw_media']:
+            raise tg.TelegramError('Ожидаем проверенные фото позиции.',retry_after=300)
+        photos=[]
+        for name in names:
+            raw=albums.cached(path.parent,name)
+            if not raw:raise tg.TelegramError('Фото позиции недоступно.',retry_after=300)
+            photos.append(albums.telegram_photo(raw))
+        return photos
     if d['url'].startswith('https://t.me/'):
         if not tg.reader_enabled():
             raise tg.TelegramError('Сессия Telegram недоступна.')
@@ -464,7 +490,7 @@ def deliver(path,*,only_family=None,verify_reply=False):
             return
         previous=sent_rows(c,dest,family)
         unique={}
-        covered=[]
+        duplicates=[]
         for entry in selected:
             n,d,m,q,source=entry
             key=(m['variant'],seller(d))
@@ -478,12 +504,19 @@ def deliver(path,*,only_family=None,verify_reply=False):
                 continue
             if key in unique:
                 # Newest current offer supersedes repeated posts by one seller.
-                covered.append(unique[key][0]['id'])
+                duplicates.append(unique[key])
             unique[key]=entry
         items=list(unique.values())
         if not items:
             return
         ids=[n['id'] for n,*_ in items]
+        covered=[n['id'] for n,*_ in duplicates]
+        restricted=any(q.get('sfw_only') for _,_,_,q,_ in items+duplicates)
+        if restricted:
+            import family_category
+            statuses=family_category.project(c,family_ids={family},active_only=True)
+            if any(statuses.get(d['lot'])!='excluded' for _,d,*_ in items+duplicates):
+                return
         # During live ingestion wait briefly so sibling options from one batch arrive.
         if monitoring and not verify_reply and not any(datetime.now(MOSCOW).timestamp()-datetime.fromisoformat(n['created']).timestamp()>=rule['coalesce_seconds'] for n,*_ in items):
             return
@@ -493,10 +526,16 @@ def deliver(path,*,only_family=None,verify_reply=False):
     seen=set()
     photo_variants={entry[2]['variant'] for entry in items if not root or not any(variant==entry[2]['variant'] for variant,_ in previous)}
     photo_urls={d['url'] for _,d,m,_,_ in items if m['variant'] in photo_variants}
+    if restricted:
+        with s.db(path,read_only=True) as c:
+            assigned=sfw_media.names(c,[d for _,d,*_ in items])
+        for _,d,*_ in items:
+            d['sfw_media']=assigned[d['lot']]
     for _,d,m,_,source in sorted(items,key=lambda entry:-entry[1].get('source_photo_count',0)):
-        if d['url'] in seen:
+        identity=d['lot'] if restricted else d['url']
+        if identity in seen:
             continue
-        seen.add(d['url'])
+        seen.add(identity)
         try:
             if d['url'] in photo_urls:
                 photos.extend(_media(path,d,source))
@@ -509,20 +548,30 @@ def deliver(path,*,only_family=None,verify_reply=False):
     photos=albums.unique_photos(photos)
     if failed:
         with s.db(path) as c:
-            for n,d,*_ in items:
-                status=failed.get(d['url'])
+            # A restricted group retries together. Otherwise a covered copy can
+            # become the only ready notice and reopen the complete source album.
+            retry_group=restricted and 'Ожидает' in failed.values()
+            retry_at=time.time()
+            group_attempts=max((s.meta(c,'media-wait:'+str(i),{}).get('attempts',0)
+                                for i in ids+covered),default=0)+1 if retry_group else 0
+            for n,d,*_ in items+duplicates:
+                status=failed.get(d['url']) or ('Ожидает' if retry_group else None)
                 if not status:
                     continue
                 if status=='Ожидает':
                     key='media-wait:'+str(n['id'])
-                    attempts=s.meta(c,key,{}).get('attempts',0)+1
-                    s.remember(c,key,dict(attempts=attempts,destination=dest,until=time.time()+min(3600,300*attempts)))
+                    attempts=group_attempts or s.meta(c,key,{}).get('attempts',0)+1
+                    s.remember(c,key,dict(attempts=attempts,destination=dest,until=retry_at+min(3600,300*attempts)))
                 _set(c,[n['id']],status)
+        if retry_group:return
         items=[entry for entry in items if entry[1]['url'] not in failed]
         if not items:
             return
         ids=[n['id'] for n,*_ in items]
-        covered=[]
+        active_keys={(m['variant'],seller(d)) for _,d,m,_,_ in items}
+        duplicates=[entry for entry in duplicates if entry[1]['url'] not in failed
+                    and (entry[2]['variant'],seller(entry[1])) in active_keys]
+        covered=[n['id'] for n,*_ in duplicates]
     text=_message(family,items,root,previous,len(photos))
     photos=photos[:10]
     # Do not hold a transaction while downloading or sending. Revalidate after I/O.
@@ -534,11 +583,27 @@ def deliver(path,*,only_family=None,verify_reply=False):
             if destination!=tg._bot() or os.getenv('FIGURES_HUB_ALERTS')!='1' or monitoring and not (schedule.read(c)['active'] and schedule.read(c)['monitor']):
                 _set(c,ids,'Отменено')
                 return
-            for n,d,m,q,source in items:
-                fresh,latest,error=_current(c,n)
-                if error or latest['revision']!=q['revision'] or families.membership(c,fresh['key'])['family']!=family or not _route(c,fresh):
+            if restricted:
+                statuses=family_category.project(c,family_ids={family},active_only=True)
+            else:
+                statuses=None
+            for n,d,m,q,source in items+duplicates:
+                current_notice=c.execute('SELECT * FROM notices WHERE id=?',(n['id'],)).fetchone()
+                expected='Ожидает' if n['id'] in covered else 'Подготовка альбома'
+                if not current_notice or current_notice['status']!=expected or current_notice['signature']!=n['signature']:
+                    _set(c,[i for i in ids if i!=n['id']],'Ожидает')
+                    return
+                fresh,latest,error=_current(c,current_notice,statuses=statuses)
+                member=families.membership(c,fresh['key']) if fresh else None
+                if (error or latest['revision']!=q['revision'] or member['family']!=family
+                        or member['variant']!=m['variant'] or _route(c,fresh)!=source):
                     _set(c,ids,'Ожидает')
                     _set(c,[n['id']],error or 'Отменено')
+                    return
+                if (bool(latest.get('sfw_only'))!=bool(q.get('sfw_only')) or
+                        restricted and (statuses.get(fresh['lot'])!='excluded' or
+                                        n['id'] not in covered and sfw_media.names(c,[fresh])[fresh['lot']]!=d['sfw_media'])):
+                    _set(c,ids,'Ожидает')
                     return
             current=current_root(c,dest,family)
             if bool(current)!=bool(root) or current and current['message_id']!=root['message_id']:
@@ -599,8 +664,9 @@ def deliver(path,*,only_family=None,verify_reply=False):
                         c.execute('INSERT INTO family_sent VALUES(?,?,?,?,?,?)',old_row)
                 c.executemany('DELETE FROM family_delivery WHERE notice=?',[(id,) for id in ids])
             if status=='Ожидает':
+                retry_at=time.time()+retry_delay
                 for id in ids+covered:
-                    s.remember(c,'media-wait:'+str(id),dict(destination=dest,attempts=1,until=time.time()+retry_delay))
+                    s.remember(c,'media-wait:'+str(id),dict(destination=dest,attempts=1,until=retry_at))
             if status in ('Отправлено','Исход неизвестен'):
                 s.remember(c,'notifications:last-delivery',time.time())
                 _set(c,covered,'Учтено')
@@ -608,8 +674,10 @@ def deliver(path,*,only_family=None,verify_reply=False):
                     c.execute('INSERT OR REPLACE INTO family_sent VALUES(?,?,?,?,?,?)',(dest,family,m['variant'],seller(d),s.dump(d),n['id']))
                     c.execute('INSERT OR REPLACE INTO family_delivery VALUES(?,?,?,?,?)',
                               (n['id'],family,'Обновление' if root else 'Исходный пост',root_id,message_id))
-                    duplicates=c.execute("SELECT id,value FROM notices WHERE status='Ожидает' AND lot=?",(d['lot'],)).fetchall()
-                    _set(c,[r['id'] for r in duplicates if s.notice_signature(json.loads(r['value']))==s.notice_signature(d)],'Учтено в другом интересе')
+                    pending_copies=c.execute("""SELECT n.id,n.value FROM notices n JOIN records r ON r.id=n.interest
+                            WHERE n.status='Ожидает' AND n.lot=? AND NOT coalesce(json_extract(r.value,'$.sfw_only'),0)""",
+                            (d['lot'],)).fetchall()
+                    _set(c,[r['id'] for r in pending_copies if s.notice_signature(json.loads(r['value']))==s.notice_signature(d)],'Учтено в другом интересе')
     return dict(family=family,status=status,root_id=root_id,message_id=message_id,offers=len(items))
 
 

@@ -1,6 +1,6 @@
 """Conservative parsing of structured seller cards. Ambiguous posts remain for review."""
 import re
-from domain import canonical_scale,norm
+from domain import canonical_scale, digest, dispatch_origin, norm
 import sale_policy
 
 
@@ -16,7 +16,7 @@ def _money(value):
     amount=float(re.sub(r'\s','',found[1]).replace(',','.'))
     units=found[2].casefold()
     currency='RUB' if units in ('₽','rub') or units.startswith('руб') else 'CNY' if units=='cny' or units.startswith('юан') else 'JPY' if units=='jpy' or units.startswith(('иен','йен')) else None
-    return (amount,currency) if amount>0 and currency else (None,None)
+    return (amount,currency) if 0<amount<=10**10 and currency else (None,None)
 
 
 def published_quote(post,item,offers):
@@ -43,52 +43,456 @@ def published_quote(post,item,offers):
     return matches[0] if len(matches)==1 else None
 
 
-def versioned_preorder(post,original):
-    """Recover missing paid editions when every seller price has an explicit heading."""
-    url=post.get('url','')
-    if (not re.fullmatch(r'https://t\.me/yumegram/\d+',url,re.I) or original.get('url')!=url
-            or original.get('status')!='preorder' or original.get('currency')!='RUB'
-            or not original.get('model_family') or not original.get('scale') or not original.get('variant')
-            or original.get('preorder_bonus') or original.get('identity_ambiguous')):return []
-    text=post.get('text','')
-    if sale_policy.preview_post(post) or sale_policy.bulk_publication(post,[original]):return []
-    article=_field(text,'артикул')
-    if not re.fullmatch(r'\d{4,}',article) or _field(text,'масштаб').replace(':','/')!=original['scale']:return []
-    if not re.search(r'(?im)^депозит входит в полную стоимость\b',text):return []
-    if not all(_field(text,key) for key in ('персонаж','производитель','источник')):return []
-    if norm(_field(text,'производитель'))!=norm(original.get('maker','')):return []
-    character=norm(original.get('character',''))
-    if not character or character not in norm(_field(text,'персонаж')):return []
-    blocks=[]
-    for block in re.split(r'\n\s*\n',text.replace('\r','')):
-        lines=[line.strip() for line in block.splitlines() if line.strip()]
-        if not any(re.match(r'(?i)^полная стоимость\s*:',line) for line in lines):continue
-        if len(lines) not in (3,4):return []
-        title=lines[0]
-        if not re.fullmatch(r'(?i)(?:обычная версия(?: \+ DLC)?|стандартная версия|версия (?:[ABC]|18\+|EX|DX|Deluxe|в (?:купальнике|костюме горничной))|делюкс(?:-версия| версия)|Deluxe(?: Version)?|EX Version)',title):return []
-        if len(lines)==4 and not re.match(r'(?i)^комплектация\s*:',lines[1]):return []
-        if not re.match(r'(?i)^депозит\s*:',lines[-2]) or not re.match(r'(?i)^полная стоимость\s*:',lines[-1]):return []
-        deposit,units=_money(_field(block,'депозит'))
-        price,currency=_money(_field(block,'полная стоимость'))
-        if units!='RUB' or currency!='RUB' or not 0<deposit<=price:return []
-        blocks.append((title,price,deposit,_field(block,'комплектация')))
-    if not 2<=len(blocks)<=4 or len({norm(v[0]) for v in blocks})!=len(blocks):return []
-    if len(blocks)!=len(re.findall(r'(?im)^\s*полная стоимость\s*:',text)):return []
-    if len(blocks)!=len(re.findall(r'(?im)^\s*депозит\s*:',text)):return []
-    matches=[v for v in blocks if (v[1],v[2])==(original.get('price'),original.get('deposit'))]
-    if len(matches)!=1:return []
-    result=[dict(original,photo_scope='shared')]
-    for title,price,deposit,contents in blocks:
-        if title==matches[0][0]:continue
-        name=original['model_family']+' — '+title
-        if len(name)>260:return []
-        item=dict(original,name=name,variant=title,price=price,deposit=deposit,photo_scope='shared',
-                  evidence=f'Артикул {article}. {title}. '+('Комплектация: '+contents+'. ' if contents else '')+
-                           f'Полная стоимость {price:g} руб., депозит {deposit:g} руб. включён. Доставка отдельно.',
-                  nsfw=False,nsfw_status='review',nsfw_reason='',tags=[],total=None,total_range=None,
-                  raw_costs=None,fee=None,shipping=None,rate=None)
+_TERM = re.compile(
+    r'^(полная стоимость|полная цена|фулл цена|цена|депозит|аванс|комплектация)'
+    r'(?:\s*[:—–-]\s*|\s+(?=\d)|$)(.*)$', re.I)
+_META = re.compile(r'^(?:артикул|производитель|студия|масштаб|персонаж|источник|тайтл|'
+                   r'высота|размер|релиз|примерная дата релиза)\s*:', re.I)
+_NOTE = re.compile(r'^(?:цена указана на день публикации[.!]?$|'
+                   r'доставка в РФ и по РФ оплачивается отдельно[.!]?$|'
+                   r'(?:депозит входит в полную стоимость|доставка оплачивается отдельно|'
+                   r'предзаказ открыт|предзаказ|в наличии|под заказ)\b)', re.I)
+_VARIANT = re.compile(
+    r'(?:обычная версия(?:\s*\+\s*DLC)?|стандартная версия|базовая версия|'
+    r'эксклюзивная версия|'
+    r'версия (?:[сc] DLC|[ABC]|18\+|EX|DX|Deluxe|в (?:купальнике|костюме горничной))|'
+    r'делюкс[- ]версия|Deluxe(?: Version)?|EX Version|[ABC](?:\s*\+\s*[ABC])?|'
+    r'(?:версия |набор )?A\s*\+\s*B|(?:стандартная|обычная|базовая) комплектация|'
+    r'бонусная версия с (?:иллюстрированной )?(?:открыткой|карточкой|значком|монетой|буклетом))',
+    re.I)
+_ROUTE = re.compile(r'\b(?:доставк\w*|отправк\w*|из китая|из тайваня|из японии)\b', re.I)
+_DISPATCH = re.compile(r'доставка из (?:китая|тайваня)(?: \(возможно попадание под цензуру\))?', re.I)
+_SUGOI = re.compile(r'https://t\.me/sugoitoys(?:uncensored)?/[1-9][0-9]*')
+_BUST_EDITION = 'эксклюзивная версия (+ сменный бюст без одежды)'
+_ACCESSORY = re.compile(r'^(?:аксессуар\w*|набор аксессуаров|дополнени\w*|'
+                        r'(?:сменная |дополнительная )?(?:голова|подставка|деталь)|'
+                        r'(?:сменное |дополнительное )?тело|DLC отдельно)\b', re.I)
+_UNPARSED = re.compile(r'^(?:полная стоимость|полная цена|фулл цена|цена|депозит|аванс|'
+                       r'версия|вариант|комплектация)\b', re.I)
+_IDENTITY_CONFLICT = re.compile(r'\b(?:персонаж\w*|друг\w* фигурк\w*|отдельно|'
+                               r'артикул\w*|масштаб\w*|независим\w*)\b|1\s*[/\:]\s*\d+', re.I)
+
+
+def _kind(title):
+    if _ROUTE.search(title):
+        return 'route'
+    if _ACCESSORY.search(title):
+        return 'accessory'
+    if re.match(r'^(?:скидк\w*|по акции|акци\w*)\b', title, re.I):
+        return 'discount'
+    if re.match(r'^(?:бонус за предзаказ|подарок|preorder bonus)\b', title, re.I):
+        return 'bonus'
+    base = re.sub(r'\s*\([^()]+\)$', '', title)
+    return 'variant' if _VARIANT.fullmatch(base) else 'unknown'
+
+
+def _block(title, fields):
+    kind = _kind(title)
+    prices = fields.get('price', [])
+    deposits = fields.get('deposit', [])
+    contents = fields.get('contents', [])
+    price, currency = _money(prices[0]) if len(prices) == 1 else (None, None)
+    deposit, units = _money(deposits[0]) if len(deposits) == 1 else (None, None)
+    route_note = fields.get('route', [''])[0]
+    block = dict(title=title, kind=kind, price=price, deposit=deposit, currency=currency,
+                 route=dispatch_origin(dict(variant=route_note or title)), route_note=route_note,
+                 contents='; '.join(contents), status='missing', reason='Предложение не найдено.')
+    if kind in ('bonus', 'discount') and not prices and not deposits:
+        block.update(status='ignored', reason='Условие продавца без отдельного предложения.')
+    elif not price or len(contents) > 1 or (deposits and (not deposit or units != currency or deposit > price)):
+        block.update(status='incomplete', reason='Неоднозначная цена, состав или депозит.')
+    elif kind in ('unknown', 'bonus', 'discount'):
+        block.update(status='ambiguous', reason='Тип предложения требует проверки.')
+    return block
+
+
+def _sugoi_bust_pair(blocks):
+    return (len(blocks) == 2 and all(b['kind'] == 'variant' and b['price'] for b in blocks)
+            and blocks[0]['route'] == 'Китай' and blocks[1]['route'] == 'Тайвань'
+            and _variant_key(blocks[0]['title']) == 'standard'
+            and _variant_key(blocks[1]['title']) == _BUST_EDITION)
+
+
+def _seller_blocks(text, url=''):
+    """Keep each paid heading, including equal quotes. Only exact repeats are redundant."""
+    blocks = []
+    title = ''
+    fields = {}
+    seen = set()
+
+    def finish():
+        nonlocal title, fields
+        if fields or _kind(title) in ('variant', 'discount', 'bonus', 'accessory', 'route'):
+            block = _block(title, fields)
+            key = (title, tuple((k, tuple(v)) for k, v in fields.items()))
+            if key in seen and block['status'] == 'missing':
+                block.update(kind='repeat', status='ignored', reason='Повтор того же блока продавца.')
+            seen.add(key)
+            blocks.append(block)
+        title, fields = '', {}
+
+    for raw in text.splitlines():
+        line = re.sub(r'^[^\w(]+', '', raw.strip()).rstrip(':').strip()
+        if not line:
+            if fields.get('price'):
+                finish()
+            continue
+        if _META.match(line) or _NOTE.match(line):
+            if (not fields and title.casefold() == 'доставка из китая'
+                    and re.match(r'(?i)^(?:высота|размер|масштаб)\s*:', line)
+                    and _SUGOI.fullmatch(url) and _sugoi_bust_pair(blocks)):
+                block = _block(title, fields)
+                block.update(kind='repeat', status='ignored', reason='Повтор страны после двух цен перед характеристиками.')
+                blocks.append(block)
+                title = ''
+            finish()
+            continue
+        found = _TERM.fullmatch(line)
+        if found:
+            label, value = found.groups()
+            key = {'депозит': 'deposit', 'аванс': 'deposit', 'комплектация': 'contents'}.get(
+                label.casefold(), 'price')
+            fields.setdefault(key, []).append(value.strip())
+            continue
+        if not fields and _DISPATCH.fullmatch(title) and _kind(line) == 'variant':
+            fields['route'] = [title]
+            title = line
+            continue
+        if fields or _kind(title) != 'unknown':
+            finish()
+        title = line
+        if _kind(title) in ('discount', 'bonus') and ':' in line:
+            finish()
+        elif sale_policy.PRICE.search(line):
+            # A price embedded in a heading may change the terms of the offer.
+            # Keep the fragment visible, but never substitute it for a full quote.
+            fields['unparsed'] = [line]
+            finish()
+        elif _kind(title) == 'unknown' and _UNPARSED.match(line):
+            fields['unparsed'] = [line]
+    finish()
+    return blocks
+
+
+def _variant_key(title):
+    """Match explicit aliases only. A heading's explanatory text is retained in the block."""
+    label = title.casefold().strip().replace('ё', 'е')
+    label = re.sub(r'\bc(?=\s+dlc\b)', 'с', label)
+    label = re.sub(r'\s+[—–-]\s+(.+)$', r' (\1)', label)
+    label = re.sub(r'(?<=dlc)\s*\(18\+\)$', ' 18+', label)
+    if label == 'версия 18+ со съемной одеждой':
+        label = 'версия 18+ (съемная одежда)'
+    if re.fullmatch(r'(?:обычная|стандартная|базовая) (?:версия|комплектация)|стандарт|standard', label):
+        return 'standard'
+    if re.fullmatch(r'(?:обычная версия\s*\+\s*|версия с |с )?dlc(?:\s+18\+)?', label):
+        return 'dlc'
+    return re.sub(r'^версия\s+', '', label)
+
+
+def _same_character(left, right):
+    """A shared spelling can anchor a translation, but not a second named character."""
+    names = [{norm(part) for part in re.split(r'[/()]', value) if norm(part)}
+             for value in (left, right)]
+    common = names[0] & names[1]
+    if not common or any(len(parts) > 2 for parts in names):
+        return False
+    if names[0] == names[1]:
+        return True
+    anchor = next(iter(common))
+    if re.fullmatch(r'[a-z0-9 ]+', anchor):
+        alternate = r'[а-я0-9 ]+'
+    elif re.fullmatch(r'[а-я0-9 ]+', anchor):
+        alternate = r'[a-z0-9 ]+'
+    else:
+        return False
+    return all(re.fullmatch(alternate, name) for name in names[0] ^ names[1])
+
+
+def article_codes(item):
+    evidence = ' '.join([item.get('evidence') or '', *(item.get('tags') or [])])
+    codes = {code.rstrip('.') for code in re.findall(
+        r'(?i)\b(?:артикул(?:\s+продавца)?|арт|sku)(?:\b\.?|(?=\d))\s*[:№#-]?\s*([\w./-]+)', evidence)}
+    if item.get('article'):
+        codes.add(str(item['article']))
+    return codes
+
+
+def _short_franchise(post, item, value):
+    """Only a seller header and an independently recorded SKU can establish a short title."""
+    text = post['text']
+    short, separator, subtitle = item['franchise'].partition(':')
+    if not separator or not subtitle.strip() or norm(short) != norm(value):
+        return False
+    article = _field(text, 'артикул')
+    if not article or article_codes(item) != {article}:
+        return False
+    header = text.strip().splitlines()[0]
+    name = _field(text, 'персонаж').split('/')[0].strip()
+    maker = _field(text, 'производитель')
+    if not name.isascii() or not maker or not _same_character(name, item.get('character') or ''):
+        return False
+    return (norm(header) == norm(f'Статуя {name} - {value} от {maker}')
+            and norm(item.get('model_family') or '') in {norm(name), norm(name+' '+item.get('scale',''))})
+
+
+def _sugoi_alias(text, item):
+    """A model alias in parentheses must be the exact name from the seller's header."""
+    header = text.strip().splitlines()[0]
+    maker = _field(text, 'производитель')
+    name = item.get('model_family') or ''
+    scale = canonical_scale(item.get('scale') or '')
+    if not maker or not name or not re.fullmatch(r'1/\d+', scale):
+        return False
+    exact_header = re.fullmatch(r'Предзаказ открыт\s+' + re.escape(maker) + r'\s+'
+                                + re.escape(scale).replace('/', r'[:/]') + r'\s+' + re.escape(name),
+                                header, re.I)
+    if not exact_header:
+        return False
+    character = _field(text, 'персонаж')
+    names = re.fullmatch(r'([^/()]+)\s*/\s*([^/()]+)\s*\(([^()]+)\)', character)
+    if not names or norm(name) != norm(names[3].split('/')[0]):
+        return False
+    original, translated = norm(names[1]), norm(names[2])
+    if not re.fullmatch(r'[а-я ]+', original) or not re.fullmatch(r'[a-z ]+', translated):
+        return False
+    supplied = item.get('character') or ''
+    return (norm(supplied) == original or norm(supplied) == norm(f'{original} / {translated}')
+            or norm(supplied) == norm(f'{original} / {translated} ({name})'))
+
+
+def _matches(block, item, post):
+    if item.get('url') != post.get('url') or item.get('identity_ambiguous'):
+        return False
+    if item.get('source_fingerprint') and item['source_fingerprint'] != digest(post['text']):
+        return False
+    if any(item.get(k) != block[k] for k in ('price', 'currency', 'deposit')):
+        return False
+    text = post['text']
+    for field, label in (('maker', 'производитель|студия'), ('character', 'персонаж'),
+                         ('franchise', 'источник|тайтл'), ('scale', 'масштаб')):
+        value = _field(text, label)
+        if not value or not item.get(field):
+            continue
+        if field == 'character':
+            if not _same_character(item[field], value) and not (
+                    _SUGOI.fullmatch(post['url']) and _sugoi_alias(text, item)):
+                return False
+        elif field == 'scale':
+            if canonical_scale(value) != canonical_scale(item[field]):
+                return False
+        elif field == 'franchise' and norm(value) != norm(item[field]):
+            if _SUGOI.fullmatch(post['url']):
+                if norm(item[field]) not in {norm(part) for part in value.split(' / ')}:
+                    return False
+            elif not _short_franchise(post, item, value):
+                return False
+        elif norm(value) != norm(item[field]):
+            return False
+    article = _field(text, 'артикул')
+    if article and article_codes(item) - {article}:
+        return False
+    title = block['title']
+    variant = item.get('variant') or ''
+    if block['kind'] == 'route':
+        route = dispatch_origin(dict(variant=title))
+        return bool(route and route == dispatch_origin(item))
+    if not variant:
+        return False
+    if block['route']:
+        route_text = ' '.join([item.get(key) or '' for key in ('variant', 'name', 'evidence')]
+                              + (item.get('tags') or []))
+        if block['route'] != dispatch_origin(dict(evidence=route_text)):
+            return False
+    if (_SUGOI.fullmatch(post['url']) and block['route'] == 'Тайвань'
+            and _variant_key(title) == 'эксклюзивная версия (+ сменная грудь)'
+            and _variant_key(variant) == 'эксклюзивная версия со сменной деталью тела'):
+        return True
+    if _SUGOI.fullmatch(post['url']) and block['route'] == 'Тайвань' and _variant_key(title) == _BUST_EDITION:
+        return (_variant_key(variant) == _BUST_EDITION or
+                (_sugoi_alias(text, item) and _variant_key(variant) in (
+                    'эксклюзивная версия со сменным бюстом', 'exclusive со сменной деталью')))
+    if _variant_key(title) == _variant_key(variant):
+        return True
+    base = re.sub(r'\s*\([^()]+\)$', '', title)
+    return _variant_key(base) == _variant_key(variant)
+
+
+def _sugoi_pair(post, items, variants):
+    """Two separately priced compositions with one unambiguous origin per quote."""
+    text = post['text']
+    if len(variants) != 2 or not sale_policy.OPEN.search(text):
+        return False
+    standard, exclusive = sorted(variants, key=lambda b: b['route'])
+    if (standard['route'] != 'Китай' or exclusive['route'] != 'Тайвань'
+            or _variant_key(standard['title']) not in ('standard', 'обычная версия (в одежде)')
+            or not re.fullmatch(r'эксклюзивная версия \(\+\s*сменн(?:ая грудь|ый бюст без одежды)\)',
+                                _variant_key(exclusive['title']))
+            or not standard['deposit'] or exclusive['price'] == standard['price']):
+        return False
+    maker = _field(text, 'производитель')
+    scale = canonical_scale(_field(text, 'масштаб'))
+    if scale and not re.fullmatch(r'1/\d+', scale):
+        return False
+    header = text.strip().splitlines()[0]
+    names = _field(text, 'персонаж').split(' / ')
+    for item in items:
+        if (not item.get('source_fingerprint') or not item.get('franchise') or not item.get('character')
+                or norm(item.get('vendor') or '').replace(' ', '') not in ('sugoitoys', 'sugoitoysuncensored')
+                or item.get('source_url') not in (None, '', post['url'].rsplit('/', 1)[0])
+                or not dispatch_origin(item)):
+            return False
+        if _sugoi_bust_pair(variants) and _sugoi_alias(text, item):
+            continue
+        if not scale or not any(norm(header) == norm(f'Предзаказ открыт {maker} {scale} {name}')
+                   and norm(item.get('model_family') or '') in {norm(name), norm(name+' '+scale)}
+                   for name in names):
+            return False
+    return True
+
+
+def _shared_height(text):
+    """A unitless measurement is usable only in an explicit, complete H/W/D triple."""
+    fields = re.findall(r'(?im)^[ \t]*(?:высота|размер)[ \t]*:[ \t]*([^\r\n]+)', text)
+    heights = set()
+    number = r'\d+(?:[.,]\d+)?'
+    for field in fields:
+        value = field.strip()
+        found = re.fullmatch(r'('+number+r')\s*см', value, re.I)
+        if not found:
+            found = re.fullmatch(r'В/Ш/Г:\s*('+number+r')(?:\s*см)?'
+                                 r'(?:\s*/\s*'+number+r'(?:\s*см)?){2}', value, re.I)
+        if not found:
+            return None
+        heights.add(float(found[1].replace(',', '.')))
+    return heights.pop() if len(heights) == 1 else None
+
+
+def _verified_model(post, items, blocks):
+    """Commercial proof is narrower than a count of matched prices."""
+    text = post.get('text') or ''
+    url = post.get('url') or ''
+    sugoi = _SUGOI.fullmatch(url)
+    if not sugoi and not re.fullmatch(r'https://t\.me/yumegram/\d+', url, re.I):
+        return False
+    if (sale_policy.preview_post(post) or sale_policy.bulk_publication(post, items)
+            or sale_policy.ENDED.search(text) or sale_policy.FUTURE.search(text)):
+        return False
+    if not re.search(r'(?im)^\s*депозит входит в полную стоимость\b', text):
+        return False
+    if not sugoi and not re.fullmatch(r'\d{4,}', _field(text, 'артикул')):
+        return False
+    required = ('персонаж', 'производитель', 'источник')
+    if not sugoi or _field(text, 'масштаб'):
+        required += ('масштаб',)
+    if not sugoi:
+        required += ('артикул',)
+    for key in required:
+        if len(re.findall(r'(?im)^\s*'+key+r'\s*:', text)) != 1 or not _field(text, key):
+            return False
+    if any(re.search(r'(?i)[+&,;]|\s+и\s+', value)
+           for value in [_field(text, 'персонаж')] + [item.get('character') or '' for item in items]):
+        return False
+    if any(b['kind'] not in ('variant', 'repeat') for b in blocks):
+        return False
+    variants = [b for b in blocks if b['kind'] == 'variant']
+    if len(variants) < 2 or any(b['currency'] != 'RUB' for b in variants):
+        return False
+    if sugoi:
+        if not _sugoi_pair(post, items, variants):
+            return False
+    elif any(not b['deposit'] or b['route'] for b in variants):
+        return False
+    if any(_IDENTITY_CONFLICT.search(b['title']) or
+           (_IDENTITY_CONFLICT.search(b['contents']) and not re.fullmatch(
+               r'статуя с персонажем\s*\+\s*сменное тело 18\+', b['contents'], re.I))
+           for b in variants):
+        return False
+    headings = [re.sub(r'\s*\([^()]+\)$', '', b['title']) for b in variants]
+    if len({_variant_key(title) for title in headings}) != len(variants):
+        return False
+    for item in items:
+        if (not all(item.get(k) for k in ('model_family', 'maker', 'character', 'scale', 'variant'))
+                or item.get('preorder_bonus') or item.get('identity_ambiguous')
+                or item.get('status') != 'preorder' or not sale_policy.supported(item, post)):
+            return False
+        if item.get('height_cm') and item['height_cm'] != _shared_height(text):
+            return False
+    for key in ('model_family', 'maker', 'character', 'franchise', 'scale', 'shop_id', 'vendor', 'height_cm'):
+        if len({item.get(key) for item in items}) > 1:
+            return False
+    # Item defaults to an empty JAN, while a new edition has no JAN field.
+    return len({item.get('jan') or '' for item in items}) <= 1
+
+
+def offer_coverage(post, items):
+    """Explain seller blocks without changing the source or the extracted items."""
+    blocks = _seller_blocks(post.get('text') or '', post.get('url') or '')
+    offers = [item for item in items if item.get('url') == post.get('url')]
+    used = set()
+    for block in blocks:
+        if block['status'] != 'missing':
+            continue
+        matches = [i for i, item in enumerate(offers) if _matches(block, item, post)]
+        if len(matches) == 1 and matches[0] not in used:
+            used.add(matches[0])
+            block.update(status='matched', reason='Совпали версия, цена, депозит и валюта.')
+        elif matches:
+            block.update(status='ambiguous', reason='Нет однозначного соответствия предложению.')
+    paid = [b for b in blocks if b['status'] != 'ignored']
+    unlabelled = (len(paid) == 1 and paid[0]['kind'] == 'unknown' and
+                  not paid[0]['title'] and paid[0]['price'] is not None)
+    complete = None if not paid or unlabelled else (len(used) == len(offers) and
+                                                    all(b['status'] == 'matched' for b in paid))
+    reason = ('Нет явных блоков продажи.' if complete is None else
+              'Все предложения сопоставлены.' if complete else
+              'Есть несопоставленные предложения или неполные данные.')
+    return dict(complete=complete, blocks=blocks, reason=reason,
+                verified_variants=bool(complete and _verified_model(post, offers, blocks)))
+
+
+def _recover_versions(post, offers):
+    report = offer_coverage(post, offers)
+    blocks = report['blocks']
+    if (report['complete'] is not False or not _verified_model(post, offers, blocks)
+            or any(b['status'] not in ('matched', 'missing', 'ignored') for b in blocks)
+            or len(offers) != sum(b['status'] == 'matched' for b in blocks)):
+        return []
+    article = _field(post['text'], 'артикул')
+    original = offers[0]
+    result = [dict(item, photo_scope='shared') for item in offers]
+    for block in blocks:
+        if block['status'] != 'missing':
+            continue
+        title, price, deposit, contents = (block[k] for k in ('title', 'price', 'deposit', 'contents'))
+        name = original['model_family'] + ' — ' + title
+        if len(name) > 260 or len(title) > 150:
+            return []
+        item = {k: original[k] for k in ('model_family', 'character', 'franchise', 'maker', 'scale', 'height_cm',
+                'url', 'vendor', 'shop_id', 'source_url', 'source_fingerprint', 'source_observed',
+                'source_photo_count', 'gallery_urls', 'gallery_source', 'gallery_cache', 'image',
+                'date', 'status', 'currency', 'production', 'condition', 'expected_by', 'deadline')
+                if k in original}
+        evidence = [f'Артикул {article}'] if article else []
+        evidence.extend([title, f'Полная стоимость {price:g} руб'])
+        if contents:
+            evidence.append('Комплектация: '+contents)
+        if deposit:
+            evidence.append(f'Депозит {deposit:g} руб. включён')
+        if block['route_note']:
+            evidence.append(block['route_note'])
+            if 'цензур' in block['route_note'].casefold():
+                evidence.append('Возможна цензура')
+        item.update(name=name, variant=title, price=price, deposit=deposit, photo_scope='shared',
+                    evidence='. '.join(evidence),
+                    nsfw=False, nsfw_status='review', nsfw_reason='', tags=[], total=None, total_range=None,
+                    raw_costs=None, fee=None, shipping=None, rate=None)
         result.append(item)
-    return result
+    return result if offer_coverage(post, result)['verified_variants'] else []
+
+
+def versioned_preorder(post, original):
+    """Recover missing paid editions when every seller price has an explicit heading."""
+    return _recover_versions(post, [original])
 
 
 def recover_quotes(posts,items):
@@ -97,11 +501,11 @@ def recover_quotes(posts,items):
     for url,offers in by_url.items():
         post=posts.get(url)
         if not post:continue
-        if len(offers)==1:
-            versions=versioned_preorder(post,offers[0])
-            if versions:
-                offers[0].update(versions[0])
-                items.extend(versions[1:])
+        versions = _recover_versions(post, offers)
+        if versions:
+            for offer, version in zip(offers, versions):
+                offer.update(version)
+            items.extend(versions[len(offers):])
         for item in offers:
             amount=published_quote(post,item,offers)
             if amount is not None:

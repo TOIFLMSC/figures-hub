@@ -433,6 +433,21 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         await save("interests", body, 403)
         self.assertIn(category, (await self.request("state", {})).json()["interests"])
 
+    async def test_topic_alias_requires_category_grant_even_when_editing_an_old_interest(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write", "jobs"))
+        for body in ({"query": " NSFW "}, {"kind": "Тема", "query": "#nsfw"}):
+            self.assertEqual((await self.request("interests", body)).status_code, 403)
+        with storage.db(self.f.path) as db:
+            identifier = storage.save(db, 'interests', dict(kind='Тема', query='nsfw', paused=True))
+        for action, body in (("interests", {"id": identifier, "kind": "Тема", "query": "Regular"}),
+                             ("interest/remove", {"id": identifier}), ("interest/pause", {"id": identifier})):
+            challenge = (await self.request(action, body)).json()["challenge"]
+            reply = await self.request(action, body, challenge=challenge, pin=gate.PIN)
+            self.assertEqual(reply.status_code, 403)
+        with storage.db(self.f.path, read_only=True) as db:
+            self.assertTrue(storage.get(db, 'interests', identifier)['paused'])
+
     async def test_sleep_during_write(self):
         self.f.app.hub.close()
         self.f.app.hub = Hub(self.f.path, ("write",))

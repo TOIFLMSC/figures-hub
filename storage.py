@@ -420,6 +420,8 @@ def archive_missing_source(c,source,observed,lower,upper):
 
 def remember_interest(c,q,d,rank,live=False,*,local=False,fresh_only=False,catalog=False):
     if not sale_policy.supported(d):return
+    import collection_sources
+    if d.get('source_superseded') or not collection_sources.allows(collection_sources.policy(c),d):return
     # Reassigning an existing listing must not advance its last external check.
     existed=c.execute('SELECT 1 FROM matches WHERE interest=? AND lot=?',(q['id'],d['lot'])).fetchone() if fresh_only else None
     if not local:
@@ -487,16 +489,24 @@ def revalidate_character_links(c):
 
 
 def refresh_links(c,q):
+    import collection_sources
+    rule=collection_sources.policy(c)
+    existing={r['lot']:r['rank'] for r in c.execute('SELECT lot,rank FROM matches WHERE interest=?',(q['id'],))}
     c.execute("DELETE FROM matches WHERE interest=?",(q['id'],))
     for row in c.execute("SELECT value FROM listings").fetchall():
         d=json.loads(row[0])
         if d.get('source_superseded') or not sale_policy.supported(d):continue
         rank=score(q,d)
         if rank and accepts(q,d) and within(q,d):
+            if not collection_sources.allows(rule,d):
+                if d['lot'] in existing:
+                    c.execute('INSERT INTO matches VALUES(?,?,?)',(q['id'],d['lot'],existing[d['lot']]))
+                continue
             remember_interest(c,q,d,rank,local=True)
 
 
 def refresh_listing_links(c,d):
+    import family_category
     """Only re-evaluate the lot whose costs changed. Preserve prior semantic links."""
     if not sale_policy.supported(d):
         c.execute('DELETE FROM matches WHERE lot=?',(d['lot'],))
@@ -506,7 +516,7 @@ def refresh_listing_links(c,d):
     for q in rows(c,'interests'):
         if q.get('paused'):
             continue
-        rank=score(q,d) if q['kind'] in ('Персонаж','NSFW') else existing.get(q['id']) or score(q,d)
+        rank=score(q,d) if q['kind']=='Персонаж' or family_category.is_nsfw(q) else existing.get(q['id']) or score(q,d)
         if rank and accepts(q,d) and within(q,d):
             remember_interest(c,q,d,rank,local=True)
         elif q['id'] in existing:
@@ -832,6 +842,7 @@ def character_replay(c,query,d):
 
 
 def transfer(c,kind,query,items,*,semantic=False,live=False,update_tracked=False,fresh_only=False):
+    import family_category
     """Unrelated items are discarded before any write. Searches store only snapshots."""
     hits={}
     rejected=0
@@ -851,7 +862,7 @@ def transfer(c,kind,query,items,*,semantic=False,live=False,update_tracked=False
         if sale_policy.replaced_heading(c,item) and sale_policy.generic_heading(item):continue
         if sale_policy.bulk_excluded_item(c,item):continue
         if nsfw_policy.duplicate_promotion(c,item):continue
-        if kind=='interests' and query.get('kind')=='NSFW' and nsfw_policy.source_default(item):
+        if kind=='interests' and family_category.is_nsfw(query) and nsfw_policy.source_default(item):
             item=nsfw_policy.apply_source_prior(c,item)
             if item.get('nsfw_status') in ('review','excluded'):nsfw_policy.remember_review(c,item)
         item=source_quote(c,nsfw_policy.apply_feedback(c,item))
@@ -947,18 +958,23 @@ def _library_history(c,lots):
     return result
 
 
-def library(c,*,family_ids=None):
+def library(c,*,family_ids=None,category_links=None):
     from domain import seller_display
     from offer_groups import annotate_repeats
     import family_category
+    import collection_sources
+    rule=collection_sources.policy(c)
     folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
     excluded=albums.promotional_frames(folder)
+    interests={q['id']:q for q in rows(c,'interests')}
+    if category_links is None:
+        family_status={}
+        projected=family_category.matches(c,interests.values(),statuses=family_status,family_ids=family_ids,promotional=excluded)
+    else:
+        family_status,projected=category_links
     links={}
     for m in c.execute('SELECT * FROM matches'):
         links.setdefault(m['lot'],{})[m['interest']]=m['rank']
-    family_status={}
-    for lot,matches in family_category.matches(c,rows(c,'interests'),statuses=family_status,family_ids=family_ids,promotional=excluded).items():
-        links.setdefault(lot,{}).update(matches)
     grouped={}
     by_lot={}
     assignments={}
@@ -973,7 +989,10 @@ def library(c,*,family_ids=None):
     for r in c.execute(query+" ORDER BY e.rowid DESC",args):
         d=dict(json.loads(r['value']),checked=r['checked'])
         if not sale_policy.supported(d):continue
-        if d['lot'] in family_status:d['family_nsfw_status']=family_status[d['lot']]
+        status=family_status.get(d['lot'],'review')
+        d.pop('family_nsfw_status',None)
+        if status!='review' or d.get('nsfw') or d.get('nsfw_status') or d.get('nsfw_reason'):
+            d['family_nsfw_status']=status
         group=grouped.setdefault(r['key'],dict(key=r['key'],favorite=bool(r['favorite']),
           manual=bool(r['manual']),note=r['note'],all=[],matches=set(),offers=[],rank=0))
         by_lot[d['lot']]=d
@@ -989,7 +1008,21 @@ def library(c,*,family_ids=None):
         d['photos']=['/api/media/'+name for name in json.loads(r['files'] or '[]')]
         d['photo_caption']=r['caption'] or ''
         _clean_gallery(d,excluded)
-        matched=links.get(d['lot'],{})
+        matched={}
+        for qid,rank in links.get(d['lot'],{}).items():
+            q=interests.get(qid)
+            if q and family_category.is_nsfw(q):continue
+            if q and q.get('sfw_only') and not family_category.accepts_projected(q,d,family_status):continue
+            matched[qid]=rank
+        matched.update(projected.get(d['lot'],{}))
+        if status=='adult' and not collection_sources.allows(rule,d):
+            # A previous direct match can survive a collection change without
+            # creating links for later interests or new alerts.
+            for qid,rank in links.get(d['lot'],{}).items():
+                q=interests.get(qid)
+                if (q and family_category.is_nsfw(q) and not q.get('paused')
+                        and family_category.accepts_projected(q,d,family_status) and within(q,d)):
+                    matched[qid]=rank
         d['matches']=list(matched)
         group['matches'].update(matched)
         group['all'].append(d)
