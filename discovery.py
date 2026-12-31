@@ -118,11 +118,9 @@ def mark_unavailable(c,q,urls):
         return
     for d in list(_watched(c,q)):
         if d['url'] in urls and d['status']!='archive':
-            d.update(status='archive',evidence='Публикация больше недоступна при повторной проверке. '+d['evidence'])
+            d=s.archive_unavailable(c,d)
             if accepts(q,d):
-                s.remember_interest(c,q,d,0,False)
-            else:
-                s.store_item(c,d)
+                s.remember_interest(c,q,d,0,False,local=True)
 
 
 def batches(posts):

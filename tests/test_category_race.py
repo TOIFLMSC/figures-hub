@@ -66,12 +66,20 @@ class PairedControls(TestCase):
             spec=dict(id='case',kind='nsfw',keys=[],review_id=rid,review_key=row['key'],cycle=cycle,evidence_revision=evidence,media_revision=media)
             p=dict(case_id='case',kind='nsfw',review_id=rid,key=row['key'],decision='adult',cycle=cycle,evidence=evidence,media=media,
                    input=inp,source_signatures=[nsfw_policy.model_signature(c,row['item'])])
-            plan=dict(models=['base'],created=now(),policy=batch_review.CALIBRATED_POLICY,groups=[dict(sample=['case'],proposals=[p])])
+            spec.update(html='<div class="cards"></div>',media_ready=True)
+            p.update(confidence=.98)
+            plan=dict(models=['base'],created=now(),policy=batch_review.CALIBRATED_POLICY,groups=[dict(id='trial',sample=['case'],proposals=[p])])
             storage.remember(c,'review-batch-plan:test',dict(authorized=True,plan=plan,signature=duplicate_review_pilot.pilot_signature(plan)))
             storage.remember(c,nightly_review.REGISTRY,dict(plans=['test']))
             entry=dict(at='2025-01-01T00:00:00+03:00',row=dict(p,id=rid,text_input=nsfw_shadow.text_revision(row)))
             trial=dict(entries={'f':entry},created=0)
-        Review(db,dict(cases=[spec])).submit({'case':dict(decision='excluded',note='owner')})
+        review=Review(db,dict(cases=[spec]))
+        with storage.db(db,read_only=True) as c:
+            question=review.questions(c,dict(cases=[spec])).questions['case']
+        self.assertEqual(question['route'],'control')
+        with self.assertRaises(ValueError):
+            review.submit({'case':dict(decision='excluded',note='owner')})
+        review.submit({'case':dict(decision='excluded',note='owner',question_revision=question['revision'])})
         with storage.db(db) as c:
             selected=race.controls(c,trial,[['base']])
             self.assertEqual(race.controls(c,trial,[['different']]),{})

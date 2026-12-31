@@ -150,7 +150,7 @@ def _reprice(c,allowed):
         if (s.signature(old)!=s.signature(d) or old['evidence']!=d['evidence']
                 or old.get('shop_id')!=d.get('shop_id') or old.get('total_range')!=d.get('total_range')):
             revised={**old,**d,'lot':old['lot'],'key':old['key']}
-            s.store_item(c,revised)
+            s.store_repriced(c,old,revised)
             s.refresh_listing_links(c,revised)
             changed+=1
     return changed

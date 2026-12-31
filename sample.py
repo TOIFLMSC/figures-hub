@@ -27,7 +27,8 @@ def fixtures():
     # No explicit imagery. These records exercise classification and per-offer alerts.
     for i in range(2):
         yield dict(name="Ночной сад · Издание для взрослых",character="Оригинальный персонаж",
-                   tags=["NSFW"],nsfw=True,franchise="Ночной сад",maker="Пример",scale="1/6",height_cm=30,
+                   tags=["NSFW"],nsfw=True,nsfw_status="adult",nsfw_reason="Подтверждено в учебном примере",
+                   franchise="Ночной сад",maker="Пример",scale="1/6",height_cm=30,
                    price=11500+800*i,shipping=600,fee=0,status="stock",condition="new",date=since(0),
                    vendor="Учебный продавец "+str(i+1),url=f"https://example.org/category/{i}")
 

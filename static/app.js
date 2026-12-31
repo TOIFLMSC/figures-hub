@@ -2,6 +2,7 @@
 const demo = !window.figuresHub && new URLSearchParams(location.search).get('demo')==='1'
 const pages={library:'Библиотека',interests:'Мои интересы',favorites:'Избранное',collection:'Моя коллекция',search:'Поиск',shops:'Магазины',jobs:'Журнал'}
 const kinds=['Тема','Персонаж','Тайтл','Игра','Стиль','Категория','Производитель','NSFW']
+const isNsfwInterest=q=>q?.kind==='NSFW'||q?.query?.trim().toLowerCase()==='nsfw'
 const sorts={relevance:'По совпадению',price:'Сначала дешевле',stock:'Сначала в наличии',days:'Сначала быстрее',height:'По высоте'}
 const availability={stock:'В наличии',preorder:'Предзаказ',order:'Под заказ',preview:'Анонс',ended:'Предзаказ завершён',sold:'Нет в наличии',check:'Требует проверки'}
 const collectionStatuses={want:'К покупке',ordered:'Заказана',owned:'В коллекции'}
@@ -148,24 +149,26 @@ async function showNsfwReviews(review){
     qa('[data-nsfw-id]',b=>b.onclick=async()=>{
       b.disabled=true
       try{
-        await api('nsfw/review',{id:Number(b.dataset.nsfwId),decision:b.dataset.nsfwChoice})
+        const id=Number(b.dataset.nsfwId)
+        await api('nsfw/review',{id,decision:b.dataset.nsfwChoice,version:data.items.find(v=>v.id===id).version})
         await reload();await showNsfwReviews()
       }catch(e){tell(e.message);b.disabled=false}
     })
   }catch(e){tell(e.message)}
 }
 function interestsPage(){
+  const awaiting=new Set((state.pendingFavorites||[]).filter(r=>r.interest?.status==='local').map(r=>r.interest.id))
   app.innerHTML='<section class="box"><div class="line"><h1>Мои интересы</h1>'+button('+ Добавить интерес','add','btn primary')+'</div>'+
     '<p class="sub">Выберите, что попадёт в библиотеку. Для каждой темы можно задать свою глубину поиска и уведомления.</p>'+
     (!demo&&!state.config.codex?'<p class="meta">Внешний сбор выключен. Пока доступны совпадения по сохранённым карточкам. <a class="link" href="#jobs">Журнал</a></p>':'')+
     (state.interests.length?'':'<p class="inset">Начните с персонажа, игры или категории. Для поиска без подписки откройте <a href="#search" class="link">разовый поиск</a>.</p>')+
-    state.interests.map(q=>'<article class="row interest-row">'+interestArt(q)+'<div class="grow"><small>'+esc(q.kind)+' · '+(q.paused?'На паузе':q.months===null?'Вся история':q.months?q.months+' мес.':'Только новые')+(q.notify?' · Уведомления':'')+'</small>'+
+    state.interests.map(q=>'<article class="row interest-row">'+interestArt(q)+'<div class="grow"><small>'+esc(q.kind)+' · '+(awaiting.has(q.id)?'Только в библиотеке':q.paused?'На паузе':q.months===null?'Вся история':q.months?q.months+' мес.':'Только новые')+(q.notify?' · Уведомления':'')+'</small>'+
     '<h3><button data-view="'+q.id+'">'+esc(q.query)+' →</button></h3><p class="sub">'+esc(q.franchise||q.aliases.join(' · '))+'</p>'+
     '<small>В библиотеке '+state.library.filter(g=>g.matches.includes(q.id)).length+' · '+stamp(q.checked)+'</small>'+
     (state.config.forum?.bindings?.[q.id]?'<p class="meta">Тема Telegram · '+(state.config.forum.bindings[q.id].url?'<a class="link" href="'+esc(state.config.forum.bindings[q.id].url)+'" target="_blank" rel="noopener noreferrer">'+esc(state.config.forum.bindings[q.id].title)+' ↗</a>':esc(state.config.forum.bindings[q.id].title))+'</p>':'')+issues(q.gaps)+'</div>'+
-    '<div class="tools">'+(q.kind==='NSFW'&&!demo?'<button class="btn" data-act="nsfwReview">Сверка · '+(state.config.nsfwReviewCount||0)+'</button>':'')+(q.paused||(!demo&&!state.config.codex)?'':'<button class="btn" data-act="refresh">Обновить</button>'+
+    '<div class="tools">'+(isNsfwInterest(q)&&!demo?'<button class="btn" data-act="nsfwReview">Сверка · '+(state.config.nsfwReviewCount||0)+'</button>':'')+(q.paused||(!demo&&!state.config.codex)?'':'<button class="btn" data-act="refresh">Обновить</button>'+
     (Object.keys(q.offsets||{}).length?'<button class="btn" data-act="more">Искать глубже</button>':''))+
-    '<button class="btn" data-act="edit">Изменить</button><button class="link" data-act="pause">'+(q.paused?'Продолжить':'Пауза')+'</button>'+
+    '<button class="btn" data-act="edit">Изменить</button>'+(awaiting.has(q.id)?'<a class="link" href="#favorites">К выбору версии</a>':'<button class="link" data-act="pause">'+(q.paused?'Продолжить':'Пауза')+'</button>')+
     '<button class="link red" data-act="remove">Удалить</button></div></article>').join('')+'</section>'
   $('#add').onclick=()=>editor()
   qa('article', (row,i)=>{
@@ -174,6 +177,10 @@ function interestsPage(){
     row.querySelectorAll('[data-act]').forEach(b=>b.onclick=()=>{
       const op=b.dataset.act
       if(op==='edit')return editor(q)
+      if(op==='refresh'||op==='more'){
+        const blocked=state.jobs.find(j=>j.target===q.id&&j.initial_search?.manual_retry)
+        if(blocked&&(!window.figuresHub||state.config.permissions.includes('jobs')))return offerInitialRetry(blocked)
+      }
       if(op==='nsfwReview')return showNsfwReviews()
       if(op==='remove'){
         popup('<h2 id="title">Удалить интерес?</h2><p class="inset">Сбор по теме «'+esc(q.query)+'» остановится. В библиотеке останутся избранное, добавленные вручную издания и совпадения с другими интересами. Остальное уйдёт в архив.</p>'+button('Удалить интерес','confirm','btn primary full'))
@@ -215,6 +222,13 @@ function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g],allPhot
   const editionKey=d.shared_variant_ids&&d.variant_id!==g.variant_id?g.key:d.key||g.key
   const existing=state.library.find(v=>v.key===editionKey)||state.library.find(v=>v.key===g.key)
   const source=state.library.find(v=>v.key===d.key)||existing
+  const category=g.family_nsfw_status||d.family_nsfw_status||'review'
+  const categoryLabel='Категория NSFW · '+({adult:'Подтверждена',excluded:'Исключена'}[category]||'Нужна сверка')
+  const categoryVersion=state.categoryVersions?.[d.lot]
+  const categoryControl=existing&&!demo&&categoryVersion&&state.interests.some(isNsfwInterest)?
+    '<details class="coverage"><summary>'+categoryLabel+'</summary><p class="meta">Решение относится ко всем комплектациям выпуска. Подтверждайте NSFW только для взрослых персонажей.</p>'+button('Взрослый · NSFW','markNsfw','btn')+' '+button('Исключить','excludeNsfw','btn')+'</details>':
+    category!=='review'||variants.some(v=>v.offers.some(offer=>offer.family_nsfw_status||offer.nsfw_status))?
+      '<p class="meta">'+categoryLabel+'</p>':''
   const personal=collectionItem(g)
   const familyFavorite=variants.some(v=>v.favorite)||g.favorite
   const collectionControls=existing?'<div class="collection-controls"><button id="detailFavorite" class="btn" aria-pressed="'+Boolean(familyFavorite)+'">'+(familyFavorite?'В избранном ✓':'В избранное')+'</button>'+
@@ -238,7 +252,7 @@ function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g],allPhot
       (existing&&g.photoOffers?.some(v=>v.lot===source.lot&&v.photo_scope==='assigned')?
         '<button class="link" data-assignment="'+esc(source.lot)+'">Открыть привязку фотографий</button>':'')+
       quoteInfo(source,false)+'</details>').join('')+
-    collectionControls+(existing&&!demo&&state.interests.some(q=>q.kind==='NSFW')?'<details class="coverage"><summary>Категория NSFW · '+esc((d.family_nsfw_status||d.nsfw_status)==='adult'?'Подтверждена':(d.family_nsfw_status||d.nsfw_status)==='excluded'?'Исключена':'Нужна сверка')+'</summary><p class="meta">Решение сохраняется для этой модели. Подтверждайте NSFW только для взрослых персонажей.</p>'+button('Взрослый · NSFW','markNsfw','btn')+' '+button('Исключить','excludeNsfw','btn')+'</details>':'')+(family&&existing?'<button id="copyFigureLink" class="btn full">Скопировать ссылку на карточку</button>':'')+
+    collectionControls+categoryControl+(family&&existing?'<button id="copyFigureLink" class="btn full">Скопировать ссылку на карточку</button>':'')+
     (existing&&variants.length>1?button(existing.favorite?'Убрать выбранную комплектацию из избранного':'В избранное выбранную комплектацию','favoriteOption','btn full'):'')+
     coverageDetails(existing)+(page==='search'&&(!existing||existing.archived)?button('Добавить в библиотеку','save','btn full'):'')+'</section></div>',true)
   photoAlbum($('.photo-column'),d,photoGroup,'detail',selected)
@@ -255,8 +269,9 @@ function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g],allPhot
     showEdition(next,next.offers[0],'',variants)
     document.querySelector('input[name="configuration"][value="'+index+'"]').focus({preventScroll:true})
   })
-  if($('#markNsfw'))$('#markNsfw').onclick=()=>action('nsfw/listing',{lot:d.lot,decision:'adult'})
-  if($('#excludeNsfw'))$('#excludeNsfw').onclick=()=>action('nsfw/listing',{lot:d.lot,decision:'excluded'})
+  const decideCategory=decision=>action('nsfw/listing',{lot:d.lot,scope:'family',decision,version:categoryVersion})
+  if($('#markNsfw'))$('#markNsfw').onclick=()=>decideCategory('adult')
+  if($('#excludeNsfw'))$('#excludeNsfw').onclick=()=>decideCategory('excluded')
   if($('#favoriteOption'))$('#favoriteOption').onclick=()=>action('edition',{key:editionKey})
   if($('#detailFavorite'))$('#detailFavorite').onclick=()=>action(family?'family/favorite':'edition',{key:editionKey})
   if($('#detailCollection'))$('#detailCollection').onclick=()=>action('collection',{key:family||g.key,status:'add'})
@@ -322,7 +337,20 @@ function repostCard(row){
   const node=document.createElement('article')
   node.className='card repost'
   const review=row.state==='Нужна проверка'
-  const status=review?'Нужна сверка':'На обработке'
+  const composition=row.composition||{}
+  const status=({choice:'Выбор версии',recovering:'Проверяем состав',incomplete:'Неполный состав',
+    category:'Сверка категории',unavailable:'Нужны данные'})[composition.status]||(review?'Нужна сверка':'На обработке')
+  const choices=review&&(!composition.status||composition.status==='choice')?row.choices||[]:[]
+  const reason=composition.reason||(review?row.error||'Проверьте исходную публикацию.':'Репост сохранён. Уточняем данные фигурки.')
+  const blocks=(composition.blocks||[]).filter(b=>b.status!=='ignored')
+  const interestStatus=({local:'Пока ищем только в библиотеке. После выбора включим поиск и уведомления.',
+    active:'Интерес уже активен.',removed:'Интерес удалён.',paused:'Интерес остаётся на паузе.',
+    changed:'Сохранены ваши настройки интереса.'})[row.interest?.status]
+  const details=blocks.map(block=>{
+    const label=[block.title||'Вариант',block.price!=null?money(block.price,block.currency):'Цена уточняется',
+      block.deposit!=null?'депозит '+money(block.deposit,block.currency):''].filter(Boolean).join(' · ')
+    return '<small>'+esc(label)+'</small>'
+  }).join('')
   const link=/^https:\/\/t\.me\/(?:[a-z0-9_]+|c\/\d+)\/\d+$/i.test(row.url)?row.url:''
   const label=link&&!link.includes('/c/')?'@'+link.split('/')[3]+' · № '+link.split('/').pop():'Репост № '+row.id
   const can=permission=>!window.figuresHub||state.config.permissions.includes(permission)
@@ -330,10 +358,11 @@ function repostCard(row){
   const image=photos.length?'<img alt="" loading="lazy" '+photoAttribute(photos[0])+'>':'<span class="imprint">Telegram</span>'
   node.innerHTML='<span class="art">'+image+'</span><span class="badge '+(review?'s1':'s2')+'">'+status+'</span>'+
     '<span class="name">'+esc(label)+'</span>'+
-    '<small>'+esc(review?row.error||'Проверьте исходную публикацию.':'Репост сохранён. Уточняем данные фигурки.')+'</small>'+
+    '<small>'+esc(reason)+'</small>'+details+
+    (interestStatus?'<small>'+esc(row.interest.query)+' · '+interestStatus+'</small>':'')+
     (link?'<a class="link" href="'+esc(link)+'" target="_blank" rel="noopener noreferrer">Открыть пост ↗</a>':'')+
     (can('write')?'<button class="heart" aria-pressed="true" aria-label="Избранное · '+esc(label)+'">'+icon('heart')+'</button>':'')+
-    (review&&row.choices.length&&can('jobs')?'<button class="btn full choose-repost">Выбрать фигурку</button>':'')+
+    (choices.length&&can('jobs')?'<button class="btn full choose-repost">Выбрать версию</button>':'')+
     (row.categoryReview&&can('write')?'<button class="btn full review-repost">Сверить категорию</button>':'')
   const category=node.querySelector('.review-repost')
   if(category)category.onclick=()=>showNsfwReviews(row.categoryReview)
@@ -341,9 +370,20 @@ function repostCard(row){
   if(heart)heart.onclick=()=>action('repost/dismiss',{id:row.id})
   const choose=node.querySelector('.choose-repost')
   if(choose)choose.onclick=()=>{
-    popup('<h2 id="title">Выбрать фигурку</h2><p class="sub">Выберите предложение из пересланного поста. Сохраним фигурку в избранном и добавим распознанного персонажа в интересы.</p>'+
-      '<div class="stack">'+row.choices.map((v,i)=>'<button class="btn" data-choice="'+i+'">'+esc(v.label)+'</button>').join('')+'</div>')
-    qa('[data-choice]',b=>b.onclick=()=>action('repost/choose',{id:row.id,key:row.choices[+b.dataset.choice].key}))
+    popup('<h2 id="title">Какую версию сохранить?</h2><p class="sub">Выбранная версия попадёт в избранное. '+(interestStatus||'')+'</p>'+
+      '<div class="stack">'+choices.map((v,i)=>'<button class="btn" data-choice="'+i+'">'+esc(v.label)+'</button>').join('')+
+      '<button class="btn" id="laterRepost">Решу позже</button></div>')
+    $('#laterRepost').onclick=()=>panel.close()
+    qa('[data-choice]',b=>b.onclick=async()=>{
+      qa('[data-choice]',button=>button.disabled=true)
+      try{
+        await change('repost/choose',{id:row.id,key:choices[+b.dataset.choice].key})
+      }catch(error){
+        if(panel.contains(b))panel.close()
+        try{await reload()}catch{tell('Не удалось обновить избранное. Проверьте соединение.');return}
+        tell(error.message)
+      }
+    })
   }
   return node
 }
@@ -387,7 +427,14 @@ function gallery(background=false,mediaChanged=false){
   if(!order)order=q?.sort||'relevance'
   const title=page==='archive'?'Архив':pages[page]
   const actionBtn=once?button('+ Новый поиск','new','btn primary'):library?button('+ Добавить интерес','new','btn primary'):''
-  const sources=once?q?results(q):[]:state.library.filter(g=>page==='collection'?Boolean(collectionItem(g)):page==='archive'?g.archived:page==='favorites'?g.favorite:!g.archived && (!interest||g.matches.includes(interest)))
+  let sources=once?q?results(q):[]:state.library.filter(g=>page==='collection'?Boolean(collectionItem(g)):page==='archive'?g.archived:page==='favorites'?g.favorite:!g.archived && (!interest||g.matches.includes(interest)))
+  const categoryInterest=library&&interest&&(q?.sfw_only||isNsfwInterest(q))
+  if(categoryInterest){
+    const category=q.sfw_only?'excluded':'adult'
+    sources=sources.map(g=>({...g,offers:g.offers.filter(d=>d.matches?.includes(interest)&&d.family_nsfw_status===category)}))
+      .filter(g=>g.offers.length)
+    if(q.sfw_only)sources=ordinaryGallery(sources,state.sfwMedia)
+  }
   const previous=new Map()
   if(background)for(const node of app.querySelectorAll('.grid .card')){
     const info=cardData.get(node)
@@ -435,7 +482,7 @@ function gallery(background=false,mediaChanged=false){
     const editions=sources.filter(g=>page!=='collection'||!collectionFilter||collectionItem(g)?.status===collectionFilter).map(g=>({...g,photoOffers:g.offers,offers:g.offers.filter(d=>(!library||!interest||d.matches?.includes(interest))&&(!statusFilter||statusFilter===availabilityKey(d))&&
       matchesPhrase(d,query)).sort(compare)}))
       .filter(g=>g.offers.length).sort((a,b)=>(a.offers[0].status==='archive')-(b.offers[0].status==='archive')||byOrder(a,b)||hasPhoto(b)-hasPhoto(a)||compare(a.offers[0],b.offers[0]))
-    const fullFamily=familyIndex(once?sources:state.library,compare)
+    const fullFamily=familyIndex(once||categoryInterest?sources:state.library,compare)
     const matches=modelOptions(editions).map(g=>{
       const choices=g.options||[g]
       const selectedEdition=page==='collection'?collectionItem(g)?.edition:null
@@ -457,7 +504,8 @@ function gallery(background=false,mediaChanged=false){
         const full=fullFamily(best.family_id)
         const variants=full?.options||(full?[full]:best.options)
         const selected=variants?.find(v=>(v.variant_id||v.key)===(best.variant_id||best.key))
-        const g={...best,favorite:full?.favorite??best.favorite,detailGroup:selected||best,options:variants?.length>1?variants:undefined}
+        const g={...best,family_nsfw_status:full?.family_nsfw_status??best.family_nsfw_status,
+          favorite:full?.favorite??best.favorite,detailGroup:selected||best,options:variants?.length>1?variants:undefined}
         const key=g.family_id||g.key, old=previous.get(key)
         const signature=JSON.stringify([g,collectionItem(g)])
         if(old&&!mediaChanged&&old.signature===signature){
@@ -469,6 +517,7 @@ function gallery(background=false,mediaChanged=false){
         node.className='card'+(!once?' has-collection-action':'')
         const gridPhotos={...g,includeShared:true,includeFamilyCover:true,familyPhotoOffers:(g.options||[]).filter(v=>(v.variant_id||v.key)!==(g.variant_id||g.key)).flatMap(v=>v.photoOffers||v.offers)}
         node.innerHTML='<button class="item">'+art(d,gridPhotos)+badge(d)+'<span class="name">'+esc(g.family_name||d.name)+'</span><small>'+esc(facts(d))+'</small>'+
+          (g.family_nsfw_status==='adult'?'<small>NSFW</small>':'')+
           (g.options?'<small class="configuration-count">Комплектаций · '+g.options.length+'</small>':'')+
           (d.status==='archive'&&!d.price?'':'<span class="price">'+cost(d)+'<small>'+detailCost(d)+'</small></span>')+
           '<small>'+esc([d.vendor?offerSellerLabel(d):'',g.offers.length>1?'Источников · '+g.offers.length:'',d.condition==='used'?'Б/у':d.condition==='open'?'Распакована':'',d.defects?'См. состояние':''].filter(Boolean).join(' · '))+'</small></button>'+
@@ -523,7 +572,7 @@ function screenChanged(next){
   if(page==='interests')return changed('interests','library')||config('codex','forum','nsfwReviewCount')
   if(config('codex','permissions')||!Number($('#count')?.textContent)&&pendingCount(state)!==pendingCount(next))return true
   if(page==='search')return changed('searches')
-  return changed('library','collection')||page==='favorites'&&changed('pendingFavorites')||page==='library'&&changed('interests')
+  return changed('library','collection','categoryVersions','sfwMedia')||page==='favorites'&&changed('pendingFavorites')||page==='library'&&changed('interests')
 }
 async function reload(background=false){
   // Slow state responses must not be superseded by the polling timer.

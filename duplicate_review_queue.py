@@ -630,6 +630,7 @@ def assemble(report,manifest,token,port,archived,*,pilot=False,audit=False,api_n
     if family_service:
         js='const reviewFamily='+json.dumps(family_service,ensure_ascii=False).replace('<','\\u003c')+';\n'+js
     elif pilot:header=header.replace('Сверка совпадений и интересов','Контрольная сверка алгоритма',1)
+    js='const reviewQuestionsEnabled='+json.dumps(not audit and not api_namespace and not family_service)+';\n'+js
     if audit:
         header=header.replace('Контрольная сверка алгоритма','Повторная сверка классификации',1)
         header=header.replace('</p></header>','</p><p class="hint"><a href="nsfw-classified-audit.html">Контрольная выборка</a> · <a href="nsfw-classified-audit-disagreements.html">Расхождения категорий</a> · <a href="nsfw-classified-audit-full.html">Полная сверка проблемных пакетов ↗</a></p></header>',1)

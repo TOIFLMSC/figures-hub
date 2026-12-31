@@ -15,6 +15,7 @@ import albums
 import duplicate_review_learning
 import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
+import edition_checks
 from duplicate_review_live import Review
 import identity_merge
 import nsfw_policy
@@ -153,10 +154,17 @@ def load_plan(folder):
 
 def identity_revision(groups,keys):
     values=[]
+    offers_all=[d for key in keys for d in groups[key].offers]
+    mixed=any(edition_checks.category_differs(offers_all[0], d) for d in offers_all[1:])
     for key in keys:
         group=groups[key];offers=[]
         for d in group.offers:
-            offers.append({field:d.get(field) for field in ('lot','url','name','character','franchise','maker','variant','scale','height_cm','price','currency','evidence','source_fingerprint','photo_scope')})
+            offer={field:d.get(field) for field in ('lot','url','name','character','franchise','maker','variant','scale','height_cm','price','currency','evidence','source_fingerprint','photo_scope')}
+            if mixed:
+                offer.update({field:d.get(field) for field in ('nsfw','nsfw_status','nsfw_reason','jan',
+                              'model_family','shop_id','source_photo_count','gallery_urls','gallery_cache')})
+                offer['media_state']=group.media_state.get(d['lot'])
+            offers.append(offer)
         values.append(dict(key=key,family=group.family,variant=group.variant,manual=group.manual,offers=sorted(offers,key=lambda d:d['lot']),photos=sorted(group.photos),trusted=sorted(group.trusted)))
     return pilot.pilot_signature(values)
 
@@ -260,6 +268,11 @@ def night_identity_eligible(c,manifest,groups,item,plan,answered=None,archived=N
     a,b=(groups[k] for k in keys)
     if a.family==b.family or identity_revision(groups,keys)!=item.get('revision'):return False
     if any(pilot.protected_model(c,g) for g in (a,b)):return False
+    offers = a.offers + b.offers
+    if any(edition_checks.category_differs(offers[0], d) for d in offers[1:]):
+        # The model-only path cannot authorize newly eligible mixed pairs.
+        # Route them through the independently verified component proof.
+        return False
     skus=[{sku for offer in g.offers if (sku:=pilot.catalog_offer(offer))} for g in (a,b)]
     if any(len(values)>1 for values in skus):return False
     if item['decision']=='same' and all(skus) and skus[0]!=skus[1]:return False

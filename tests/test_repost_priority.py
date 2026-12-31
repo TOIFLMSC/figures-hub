@@ -25,10 +25,8 @@ def fixture(folder):
     with patch.object(forum_inbox.transport,'inbox_page',return_value=(page,12)):
         assert forum_inbox.poll(path)
     with s.db(path) as c:
-        for variant in ('Standard','Deluxe'):
-            d=Item(name='Forest Hero '+variant,character='Hero',franchise='Forest',variant=variant,
-                   vendor='Shop',price=1700,url=page[0]['url']).normalized()
-            s.store_item(c,d)
+        from test_repost_composition import prepare_pair
+        prepare_pair(c,11)
     return path
 
 
@@ -44,15 +42,18 @@ class PriorityTests(TestCase):
         pending,shared=state()['pendingFavorites']
         self.assertEqual((pending['id'],shared['id'],len(shared['choices'])),(12,11,2))
         self.assertEqual(self.client.post('/api/repost/choose',json=dict(id=11,key='wrong')).status_code,409)
-        key=shared['choices'][1]['key']
-        self.assertEqual(self.client.post('/api/repost/choose',json=dict(id=11,key=key)).status_code,200)
+        choice=next(d for d in shared['choices'] if 'DLC' in d['label'])
+        self.assertEqual(self.client.post('/api/repost/choose',json=dict(id=11,key=choice['key'])).status_code,200)
         self.assertEqual(self.client.post('/api/repost/dismiss',json=dict(id=11)).status_code,409)
         self.assertEqual(self.client.post('/api/repost/dismiss',json=dict(id=12)).status_code,200)
         current=state()
         self.assertEqual(current['pendingFavorites'],[])
         self.assertEqual([q['kind'] for q in current['interests']],['Персонаж'])
-        self.assertEqual([g['key'] for g in current['library'] if g['favorite']],[key])
-        with s.db(self.path) as c:self.assertEqual(review_priority.ranks(c)[key],0)
+        with s.db(self.path) as c:
+            key=c.execute("SELECT edition FROM forum_inbox WHERE id=11").fetchone()[0]
+            self.assertEqual(c.execute('SELECT favorite FROM editions WHERE key=?',(key,)).fetchone()[0],1)
+            self.assertEqual(review_priority.ranks(c)[key],0)
+        self.assertEqual(len([g for g in current['library'] if g['favorite']]),1)
         self.client.post('/api/edition',json=dict(key=key)).raise_for_status()
         with s.db(self.path) as c:self.assertNotEqual(review_priority.ranks(c).get(key),0)
 
@@ -83,16 +84,18 @@ class PriorityTests(TestCase):
 
     def test_pending_category_action_opens_correct_review_without_interest(self):
         with s.db(self.path) as c:
+            url='https://t.me/example_shop/12'
+            post=dict(url=url,source='https://t.me/example_shop',text='Предзаказ открыт\nПолная стоимость: 1700 ₽')
             d=Item(name='Forest statue',vendor='Shop',character='Hero',franchise='Forest',
-                   price=1700,nsfw_status='review',url='https://t.me/example_shop/12').model_dump()
-            nsfw_policy.remember_review(c,d)
-            c.execute("UPDATE forum_inbox SET state='Нужна проверка' WHERE id=12")
+                   price=1700,nsfw_status='review',url=url,source_fingerprint=s.digest(post['text'])).model_dump()
+            forum_inbox.commit(c,dict(id=12),[d],[],post)
         preview=self.client.get('/api/state').json()['pendingFavorites'][0]
         review=preview['categoryReview']
         self.assertTrue(review)
         queued=self.client.get('/api/nsfw/reviews',params={'review':review}).json()['items']
         self.assertEqual((queued[0]['id'],queued[0]['priority']),(review,0))
-        self.client.post('/api/nsfw/review',json=dict(id=review,decision='adult')).raise_for_status()
+        self.client.post('/api/nsfw/review',json=dict(id=review,decision='adult',
+                         version=queued[0]['version'])).raise_for_status()
         state=self.client.get('/api/state').json()
         self.assertFalse(any(r['id']==12 for r in state['pendingFavorites']))
         self.assertTrue(any(g['favorite'] for g in state['library']))

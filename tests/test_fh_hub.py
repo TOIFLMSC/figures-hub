@@ -110,9 +110,24 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                                 FH_WEB_PERMISSIONS=permissions), self.assertRaises(SystemExit):
                     cli.main()
             run.assert_not_called()
+            # The mocked listener returns immediately. Finish this CLI's real
+            # warmup before the temporary database and its WAL are removed.
+            warmups = []
+
+            def track_warmup(*args, **kwargs):
+                thread = threading.Thread(*args, **kwargs)
+                warmups.append(thread)
+                return thread
+
             with patch.dict(os.environ, FH_WEB_PRIVATE=str(self.f.folder), TIRAZH_DATA=str(self.f.folder),
-                            FH_WEB_PERMISSIONS=profile):
-                cli.main()
+                            FH_WEB_PERMISSIONS=profile), patch("library_state.Thread", side_effect=track_warmup):
+                try:
+                    cli.main()
+                finally:
+                    for thread in warmups:
+                        thread.join(timeout=10)
+                        self.assertFalse(thread.is_alive())
+            self.assertEqual(len(warmups), 1)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0].hub.permissions, set(profile.split()))
             self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")
@@ -351,27 +366,24 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request("state",{})).json()["pendingFavorites"],[])
 
     async def test_repost_choice_requires_confirmation_and_replaces_preview(self):
-        from domain import Item
-        url="https://t.me/example_shop/55"
+        from test_repost_composition import prepare_pair
         with storage.db(self.f.path) as db:
-            db.execute("""INSERT INTO forum_inbox(id,album,url,state)
-                          VALUES(55,'55',?,'Ожидает')""",(url,))
-            for variant in ("Standard","Deluxe"):
-                item=Item(name="Forest Hero "+variant,character="Hero",franchise="Forest",
-                          vendor="Shop",variant=variant,price=1700,url=url).normalized()
-                storage.store_item(db,item)
+            standard,dlc=prepare_pair(db,55)
         self.f.app.hub.close()
         self.f.app.hub=Hub(self.f.path,("write","jobs"))
         state=(await self.request("state",{})).json()
         choices=state["pendingFavorites"][0]["choices"]
         self.assertEqual(len(choices),2)
-        body={"id":55,"key":choices[0]["key"]}
+        body={"id":55,"key":next(d['key'] for d in choices if 'DLC' in d['label'])}
         challenge=(await self.request("repost/choose",body)).json()["challenge"]
         result=await self.request("repost/choose",body,challenge=challenge,pin=gate.PIN)
         self.assertEqual(result.status_code,200)
         state=(await self.request("state",{})).json()
         self.assertEqual(state["pendingFavorites"],[])
-        self.assertTrue(any(group["key"]==body["key"] and group["favorite"] for group in state["library"]))
+        with storage.db(self.f.path) as db:
+            self.assertEqual(db.execute("SELECT edition FROM forum_inbox WHERE id=55").fetchone()[0],dlc['key'])
+            self.assertFalse(db.execute("SELECT favorite FROM editions WHERE key=?",(standard['key'],)).fetchone()[0])
+        self.assertTrue(any(group["key"] in (standard['key'],dlc['key']) and group["favorite"] for group in state["library"]))
         self.assertTrue(any(job.get("repost") for job in state["jobs"]))
 
     async def test_card_actions(self):
@@ -432,6 +444,21 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         body = {"id": category["id"], "kind": "Тема", "query": "Проверка"}
         await save("interests", body, 403)
         self.assertIn(category, (await self.request("state", {})).json()["interests"])
+
+    async def test_topic_alias_requires_category_grant_even_when_editing_an_old_interest(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path, ("write", "jobs"))
+        for body in ({"query": " NSFW "}, {"kind": "Тема", "query": "#nsfw"}):
+            self.assertEqual((await self.request("interests", body)).status_code, 403)
+        with storage.db(self.f.path) as db:
+            identifier = storage.save(db, 'interests', dict(kind='Тема', query='nsfw', paused=True))
+        for action, body in (("interests", {"id": identifier, "kind": "Тема", "query": "Regular"}),
+                             ("interest/remove", {"id": identifier}), ("interest/pause", {"id": identifier})):
+            challenge = (await self.request(action, body)).json()["challenge"]
+            reply = await self.request(action, body, challenge=challenge, pin=gate.PIN)
+            self.assertEqual(reply.status_code, 403)
+        with storage.db(self.f.path, read_only=True) as db:
+            self.assertTrue(storage.get(db, 'interests', identifier)['paused'])
 
     async def test_sleep_during_write(self):
         self.f.app.hub.close()

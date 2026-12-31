@@ -13,8 +13,9 @@ import family_category
 import forum_transport as transport
 import notifications as legacy
 import storage as s
+import sfw_media
 import telegram_bridge as tg
-from domain import norm, match_score, score, accepts, now
+from domain import norm, match_score, score, now
 
 FAVORITES='favorites'
 REBUILD='forum:rebuild'
@@ -148,11 +149,11 @@ def title_matches(q,value):
 def routes(c):
     interests=[q for q in s.rows(c,'interests') if not q.get('paused') and q.get('notify')]
     interests.sort(key=lambda q:q['id'])
-    titles=[q for q in interests if q['kind'] in ('Тайтл','Игра')]
+    titles=[q for q in interests if q['kind'] in ('Тайтл','Игра') and not family_category.is_nsfw(q)]
     owners={}
     desired={FAVORITES:'⭐ Избранное'}
     for q in interests:
-        category='title' if q['kind'] in ('Тайтл','Игра') else 'character' if q['kind']=='Персонаж' else 'general'
+        category='general' if family_category.is_nsfw(q) else 'title' if q['kind'] in ('Тайтл','Игра') else 'character' if q['kind']=='Персонаж' else 'general'
         target=q
         if category=='character' and q.get('franchise'):
             target=next((t for t in titles if title_matches(t,q['franchise'])),q)
@@ -173,16 +174,30 @@ def routes(c):
     return interests,owners,desired
 
 
-def inventory(c):
+def inventory(c,*,category_links=None):
+    topics,desired,_=_inventory(c,category_links=category_links)
+    return topics,desired
+
+
+def _inventory(c,*,category_links=None):
     """Read matches once per family. A title route wins over a character or category."""
     interests,owners,topics=routes(c)
+    import collection_sources
+    rule=collection_sources.policy(c)
     qs={q['id']:q for q in interests}
-    adult_routes={owners[q['id']] for q in interests if q['kind']=='NSFW' and q.get('nsfw_confirmed_only')}
+    ordinary_routes={route:qs[int(route.split(':')[1])] for route in owners.values()
+                     if qs[int(route.split(':')[1])].get('sfw_only')}
+    adult_routes={owners[q['id']] for q in interests if family_category.is_nsfw(q)}
     listing_matches=defaultdict(list)
     for match in c.execute('SELECT interest,lot,rank FROM matches'):
         if match['interest'] in qs:
             listing_matches[match['lot']].append((qs[match['interest']],match['rank']))
-    family_matches=family_category.matches(c,interests)
+    if category_links is None:
+        statuses={}
+        family_matches={}
+        family_category.matches(c,interests,statuses=statuses,delivery=family_matches)
+    else:
+        statuses,family_matches=category_links
     # An edited Telegram post may point at a different product. Keep a new,
     # unverified star local, while preserving any pre-existing family favorite.
     provisional=set()
@@ -196,7 +211,8 @@ def inventory(c):
          JOIN figure_families f ON f.id=m.family'''):
         import sale_policy
         d=json.loads(row['value'])
-        if not sale_policy.supported(d):continue
+        if d.get('source_superseded') or not sale_policy.supported(d):continue
+        d['family_nsfw_status']=statuses.get(d['lot'],'review')
         d=edition_checks.annotate(d)
         catalog=families.catalog_parts(d)
         extra,rest=families.catalog_collaboration(d)
@@ -204,20 +220,25 @@ def inventory(c):
         if catalog:d['variant']=catalog[2]
         member=dict(family=row['family'],variant=row['variant'],name=row['family_name'])
         choices=[]
-        for q,rank in listing_matches[d['lot']]:
+        allowed=collection_sources.allows(rule,d)
+        for q,rank in listing_matches[d['lot']] if allowed else ():
+            if family_category.is_nsfw(q):continue
+            if q.get('sfw_only') and not family_category.accepts_projected(q,d,statuses):continue
             # Character false positives from an old index must not escape a title boundary.
-            if q['kind'] in ('Персонаж','NSFW') and not score(q,d):
+            if q['kind']=='Персонаж' and not score(q,d):
                 continue
             route=owners[q['id']]
+            if route in ordinary_routes and not family_category.accepts_projected(ordinary_routes[route],d,statuses):continue
             if route.startswith('title:') and q['kind']=='Персонаж' and not title_matches(qs.get(int(route.split(':')[1]),q),d.get('franchise','')):
                 continue
             priority=0 if route.startswith('title:') else 1 if route.startswith('character:') else 2
             choices.append((priority,-rank,q['id'],route))
-        direct_choices=choices.copy()
         for interest,rank in family_matches.get(d['lot'],{}).items():
+            if interest not in qs:continue
             choice=(2,-rank,interest,owners[interest])
             if choice not in choices:choices.append(choice)
-        rows[member['family']].append(dict(d=d,m=member,choices=choices,direct_choices=direct_choices,favorite=bool(row['favorite']),checked=row['checked']))
+        rows[member['family']].append(dict(d=d,m=member,choices=choices,favorite=bool(row['favorite']),
+                                           checked=row['checked'],allowed=allowed))
     desired={}
     for family,offers in rows.items():
         choices=[v for entry in offers for v in entry['choices'] if v[3] not in adult_routes]
@@ -226,22 +247,22 @@ def inventory(c):
             # The ordinary title/character route remains independent of NSFW.
             selected=[dict(entry,choices=[v for v in entry['choices'] if v[3] not in adult_routes])
                       for entry in offers if any(v[3] not in adult_routes for v in entry['choices'])]
+            if route in ordinary_routes:
+                selected=[entry for entry in selected
+                          if family_category.accepts_projected(ordinary_routes[route],entry['d'],statuses)]
+                if not selected:raise ValueError('Пустой список после проверки конечной темы')
+            if route in ordinary_routes or any(qs[v[2]].get('sfw_only') for v in choices):
+                for entry in selected:entry['sfw_only']=True
             desired[(route,family)]=selected
         for route in adult_routes:
-            anchors=[v for entry in offers for v in entry['direct_choices'] if v[3]==route]
             selected=[]
-            # A direct qualifying variant permits the existing expansion. An owner
-            # gallery projection already enumerates the exact compatible offers.
             for entry in offers:
                 choices=[v for v in entry['choices'] if v[3]==route]
-                if not choices:
-                    choices=[v for v in {tuple(anchor) for anchor in anchors}
-                             if accepts(qs[v[2]],entry['d']) and s.within(qs[v[2]],entry['d'])]
                 if choices:selected.append(dict(entry,choices=sorted(choices)))
             if selected:desired[(route,family)]=selected
         if any(e['favorite'] and e['d']['key'] not in provisional for e in offers):
             desired[(FAVORITES,family)]=offers
-    return topics,desired
+    return topics,desired,adult_routes
 
 
 def _available(entry):
@@ -330,6 +351,12 @@ def reconcile_held(path):
         return dict(recovered=count,retry_after=retry)
 
 
+def _live_notice(c,qid,d):
+    signature=s.notice_signature(d)
+    return any(s.notice_signature(json.loads(row[0]))==signature for row in c.execute(
+        "SELECT value FROM notices WHERE interest=? AND lot=? AND status='Ожидает'",(qid,d['lot'])))
+
+
 def _allowed_event(c,entry,old=None):
     d=entry['d']
     event={'new'} if not old else {'change'}
@@ -341,15 +368,19 @@ def _allowed_event(c,entry,old=None):
             event.add('drop')
     for _,_,qid,_ in entry['choices']:
         q=s.get(c,'interests',qid)
+        if family_category.is_nsfw(q):
+            if _live_notice(c,qid,d):
+                return True
+            continue
         if not q.get('alerts') or event.intersection(q['alerts']):
             return True
-        if c.execute("SELECT 1 FROM notices WHERE interest=? AND lot=? AND status='Ожидает'",(qid,d['lot'])).fetchone():
+        if _live_notice(c,qid,d):
             return True
     return False
 
 
 def _plan(c):
-    topics,desired=inventory(c)
+    topics,desired,adult_routes=_inventory(c)
     controlled=rebuild_mode(c)
     if controlled and controlled.get('phase')!='filling':return None
     allowed=lambda route:not controlled or controlled.get('route')==route
@@ -387,7 +418,9 @@ def _plan(c):
     posts=_post_index(c)
     destinations=defaultdict(list)
     for key,offers in desired.items():
-        if key[0]!=FAVORITES and _eligible(offers):
+        # The NSFW route is an independent subscription, never the successor
+        # of a retiring topic. It requires its own authorized event.
+        if key[0]!=FAVORITES and key[0] not in adult_routes and _eligible(offers):
             destinations[key[1]].append(key)
     for route,topic in saved.items():
         if controlled:continue
@@ -407,13 +440,10 @@ def _plan(c):
     rule=legacy.settings(c)
     delivered=defaultdict(int)
     existing=set()
-    published_families=defaultdict(set)
     for key,row in posts.items():
         if row['root'] and row['state']!='deleted':
             delivered[key[0]]+=1
             existing.add(key)
-            if key[0]!=FAVORITES:
-                published_families[key[1]].add(key[0])
     initial_routes={tuple(key) for key in s.meta(c,'forum:initial',[])}
     bootstrap_done=s.meta(c,'forum:bootstrap-done',False)
     # Updates remain responsive during the long initial import; new cards are
@@ -437,12 +467,14 @@ def _plan(c):
             continue
         if post and post['retry']>time.time():
             continue
-        offers=desired[(route,family)]
+        offers=[entry for entry in desired[(route,family)] if entry['allowed']]
         previous=json.loads(post['snapshot']) if post and post['state']=='sent' else {}
         root=post['root'] if previous else None
         if not root:
             initial=(route,family) in initial_routes or not bootstrap_done
-            relocated=any((old_route,family) not in desired for old_route in published_families[family]-{route})
+            # A category change can remove a family from a still active topic.
+            # Only a pending transfer from a retiring topic bypasses the event gate.
+            relocated=(route,family) in relocations
             changed={key:e for key,e in _snapshot(offers).items() if route==FAVORITES or _available(e) and (controlled or initial or relocated or _allowed_event(c,e))}
             if not changed or route!=FAVORITES and not rule['new'] and not relocated and not controlled:
                 continue
@@ -466,8 +498,10 @@ def _plan(c):
     return None
 
 
-def cached_media_names(c,d,folder,excluded):
+def cached_media_names(c,d,folder,excluded,*,sfw_only=False):
     """Use identical local product-image selection for preflight and delivery."""
+    if sfw_only:
+        return sfw_media.names(c,[d],folder=folder,excluded=excluded)[d['lot']]
     d=s.owner_gallery_order(c,d)
     row=c.execute('SELECT files FROM albums WHERE lot=?',(d['lot'],)).fetchone()
     names=list(json.loads(row['files'])) if row else []
@@ -485,12 +519,15 @@ def cached_media_names(c,d,folder,excluded):
     return [name for name in dict.fromkeys(names) if not albums.is_promotional(name,excluded)]
 
 
-def _cached_media(path,entries):
+def _cached_media(path,entries,*,approved=None):
     """Preserve every original in the web gallery while selecting distinct transport copies."""
     found=[];excluded=albums.promotional_frames(path.parent)
     with s.db(path) as c:
         for entry in entries:
-            found.append((entry,cached_media_names(c,entry['d'],path.parent,excluded),bool(s.meta(c,'photo-assignment:'+entry['d']['lot'],[]))))
+            restricted=entry.get('sfw_only',False)
+            names=(approved[entry['d']['lot']] if restricted and approved is not None
+                   else cached_media_names(c,entry['d'],path.parent,excluded,sfw_only=restricted))
+            found.append((entry,names,restricted or bool(s.meta(c,'photo-assignment:'+entry['d']['lot'],[]))))
     batches=[]
     for entry,names,assigned in found:
         d=entry['d']; pictures=[]
@@ -523,6 +560,7 @@ def _cached_media(path,entries):
 
 
 def _root_cover(c,path,family,entries):
+    if any(entry.get('sfw_only') for entry in entries):return None
     display=s.meta(c,'owner-family-presentation:'+family,{})
     cover=families.presentation_cover(c,family,display)
     if not cover:return None
@@ -546,7 +584,11 @@ def _send(path,cfg,job,quiet):
     else:
         variants={key.split('|',1)[0] for key in previous}
         media=[e for e in entries if e['m']['variant'] not in variants]
-    photos=_cached_media(path,media) if media else []
+    restricted=any(e.get('sfw_only') for e in entries)
+    if restricted:
+        with s.db(path,read_only=True) as c:
+            assigned=sfw_media.names(c,[e['d'] for e in media])
+    photos=_cached_media(path,media,approved=assigned if restricted else None) if media else []
     cover=None
     if not root and photos:
         import identity_merge
@@ -574,11 +616,13 @@ def _send(path,cfg,job,quiet):
             return
         fresh=_snapshot(desired[(route,family)])
         if route.startswith('general:') and any(s.get(c,'interests',qid).get('nsfw_confirmed_only') for e in entries for _,_,qid,_ in e['choices']):
-            live_notice=any(c.execute("SELECT 1 FROM notices WHERE interest=? AND lot=? AND status='Ожидает'",(qid,e['d']['lot'])).fetchone()
-                            for e in entries for _,_,qid,_ in e['choices'])
+            live_notice=any(_live_notice(c,qid,fresh[k]['d']) for k in changed if k in fresh
+                            for _,_,qid,_ in fresh[k]['choices'])
             quiet=quiet or not live_notice
         if any(k not in fresh or legacy.offer_signature(fresh[k]['d'])!=legacy.offer_signature(e['d']) for k,e in changed.items()):
             return
+        if restricted!=any(fresh[k].get('sfw_only') for k in changed):return
+        if restricted and sfw_media.names(c,[e['d'] for e in media])!=assigned:return
         if cover and _root_cover(c,path,family,[fresh[k] for k in changed])!=cover:
             return
         current=c.execute('SELECT ids,root,state FROM forum_posts WHERE route=? AND family=?',(route,actual_family)).fetchone()
@@ -736,8 +780,8 @@ def link(chat,message,topic=None):
     return ''
 
 
-def report_routes(c):
-    topics,desired=inventory(c)
+def report_routes(c,*,category_links=None):
+    topics,desired=inventory(c,category_links=category_links)
     return topics,{k for k,v in desired.items() if k[0]==FAVORITES or _eligible(v)}
 
 

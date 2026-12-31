@@ -19,6 +19,12 @@ function samePhotoFingerprint(a,b){
 }
 
 // Put the selected seller first. Keep a source for each image even across sellers.
+function ordinaryGallery(groups,media){
+  return groups.map(g=>({...g,family_cover:undefined,family_cover_kind:undefined,photoOffers:undefined,
+    offers:g.offers.map(d=>({...d,photos:media?.[d.lot]||[],gallery_urls:[],gallery_cache:{},image:'',
+      art:undefined,cover:undefined,shared_photos:undefined,family_cover:undefined,album_version:undefined,
+      photo_scope:'assigned',gallery_source:undefined}))}))
+}
 function albumFrames(d,g){
   const confirmed=[],siblings=[],shared=[]
   function add(item,other=false){
@@ -268,6 +274,11 @@ function modelOptions(groups){
   const result=[]
   for(const variants of families.values()){
     const values=[...variants.values()]
+    // The server projects the release category. Never infer it from the selected
+    // seller, a raw flag or an unconfirmed search alias.
+    const categories=new Set(values.flatMap(v=>v.offers.map(d=>d.family_nsfw_status||'review')))
+    const category=categories.size===1?categories.values().next().value:'review'
+    for(const variant of values)variant.family_nsfw_status=category
     for(const source of values){
       for(const offer of source.offers){
         for(const id of offer.shared_variant_ids||[]){

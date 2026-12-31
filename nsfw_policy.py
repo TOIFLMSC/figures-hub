@@ -4,6 +4,7 @@ import storage as s
 import sale_policy
 import json
 import re
+from pathlib import Path
 from urllib.parse import urlsplit
 
 REVIEW_KIND='nsfw_reviews'
@@ -17,11 +18,14 @@ OWNER_EXCLUSION_REASON='Не соответствует категории'
 
 def explicit_age_conflict(item):
     """Detect concrete contradictory evidence while allowing an unspecified age."""
-    reason=str(item.get('nsfw_reason') or '').casefold()
-    reason=re.sub(r'(?<!\w)сведений о несовершеннолетнем персонаже или изображении нет(?=\s*[.!?]|\s*$)','',reason)
-    reason=re.sub(r'(?<!\w)в публикации нет указаний на несовершеннолетнее изображение(?=\s*[.!?]|\s*$)','',reason)
-    return (any(word in reason for word in ('несовершеннолет','малолет','underage','детский персонаж','ребёнок','ребенок'))
-            or bool(re.search(r'\b(?:[0-9]|1[0-7])\s*(?:лет|год(?:а)?)\b',reason)))
+    for field in ('nsfw_reason', 'evidence'):
+        reason = str(item.get(field) or '').casefold()
+        reason = re.sub(r'(?<!\w)сведений о несовершеннолетнем персонаже или изображении нет(?=\s*[.!?]|\s*$)', '', reason)
+        reason = re.sub(r'(?<!\w)в публикации нет указаний на несовершеннолетнее изображение(?=\s*[.!?]|\s*$)', '', reason)
+        if (any(word in reason for word in ('несовершеннолет', 'малолет', 'underage', 'детский персонаж', 'ребёнок', 'ребенок'))
+                or re.search(r'\b(?:[0-9]|1[0-7])\s*(?:лет|год(?:а)?)\b', reason)):
+            return True
+    return False
 
 
 def source_default(item,post=None):
@@ -76,6 +80,85 @@ def model_signature(c,item,post=None):
     urls=(post or {}).get('images') or item.get('gallery_urls') or []
     count=len((post or {}).get('photo_ids') or urls) or item.get('source_photo_count') or 0
     return digest(item['url'],identity(item),fingerprint or item.get('evidence',''),latest,str(count),*sorted(albums.photo_url_key(url) for url in urls))
+
+
+class ModelMediaIndex(dict):
+    """Media bound to this read transaction and its per-batch historical checks."""
+    def __init__(self):
+        super().__init__()
+        self.files = {}
+        self.assignments = {}
+        self.legacy = {}
+
+
+def model_media_index(c, rows, *, promotional=None):
+    """One read of original files and assignments per projection, scoped to its offers."""
+    from pathlib import Path
+    import albums
+    import review_media
+    folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+    if promotional is None:
+        promotional = albums.promotional_frames(folder)
+    indexed = {}
+    originals = set()
+    for item, local, selection in rows:
+        key = (item['url'], identity(item))
+        files, assignments = indexed.setdefault(key, (set(), []))
+        files.update(review_media.cached_files(c, item))
+        files.update((item.get('gallery_cache') or {}).values())
+        files.update(local)
+        if selection or item.get('photo_scope'):
+            assignments.append((item.get('lot', ''), selection, item.get('photo_scope', '')))
+        originals.update(files)
+    usable = albums.usable_files(folder, originals - promotional)
+    result = ModelMediaIndex()
+    for key, (files, assignments) in indexed.items():
+        products = files - promotional
+        result.files[key] = tuple(sorted(products))
+        result.assignments[key] = tuple(sorted(assignments))
+        if not files and not assignments:
+            result[key] = ''
+        elif not products or not products <= usable:
+            result[key] = None
+        else:
+            result[key] = digest(sorted(files), sorted(products), sorted(assignments))
+    return result
+
+
+def _model_media(c, item, *, return_index=False):
+    """The write path and isolated checks need evidence only from this publication."""
+    key = (item['url'], identity(item))
+    rows = []
+    for row in c.execute("""SELECT l.value,a.files,m.value AS assignment FROM listings l
+                            LEFT JOIN albums a ON a.lot=l.lot
+                            LEFT JOIN metadata m ON m.key='photo-assignment:'||l.lot
+                            WHERE json_extract(l.value,'$.url')=?""", (item['url'],)):
+        saved = json.loads(row['value'])
+        if identity(saved) == key[1] and not saved.get('source_superseded'):
+            rows.append((saved, json.loads(row['files'] or '[]'), json.loads(row['assignment'] or '[]')))
+    if not rows:
+        rows.append((item, [], []))
+    index = model_media_index(c, rows)
+    return index if return_index else index[key]
+
+
+def model_matches(c, item, model, post=None, *, media_index=None):
+    signature = model_signature(c, item, post)
+    if signature not in model.get('signatures', []):
+        return False
+    # Legacy feedback without a batch still protects conflicting decisions.
+    # It cannot qualify a release because that requires a confirmed batch.
+    if not model.get('batch'):
+        return True
+    if media_index is None:
+        media_index = _model_media(c, item, return_index=True)
+    media = media_index.get((item['url'], identity(item)))
+    if media is None:
+        return False
+    if 'media' in model:
+        return media == model['media'].get(signature)
+    import legacy_batch_media
+    return legacy_batch_media.matches(c, item, model, signature, index=media_index)
 
 
 def model_review_eligible(c,row):
@@ -164,12 +247,13 @@ def apply_feedback(c,item,post=None):
     item=dict(item)
     key=identity(item)
     decision=s.meta(c,'nsfw:feedback:'+key,{})
+    if decision.get('scope')=='family':decision={}
     if decision.get('sale_unverified'):decision={}
     veto=s.meta(c,'nsfw:veto:'+key)
     model=s.meta(c,'nsfw:model-feedback:'+key,{})
     state=item.get('nsfw_status')
-    model_matches=bool(model and model_signature(c,item,post) in model.get('signatures',[]))
-    if model and not model_matches and not decision and not veto and item.get('nsfw_reason')!=SOURCE_RULE_REASON:
+    model_matches_current=bool(model and model_matches(c,item,model,post))
+    if model and not model_matches_current and not decision and not veto and item.get('nsfw_reason')!=SOURCE_RULE_REASON:
         item.update(nsfw=False,nsfw_status='review',nsfw_reason='Новые сведения после автоматической сверки требуют новой проверки.');state='review'
     if state=='excluded' or veto:
         item.update(nsfw=False,nsfw_status='excluded',nsfw_reason=veto or item.get('nsfw_reason',''))
@@ -182,7 +266,7 @@ def apply_feedback(c,item,post=None):
     elif decision.get('decision')=='adult' and state!='review':
         item.update(nsfw=True,nsfw_status='adult',nsfw_reason=decision.get('reason') or 'Категория подтверждена владельцем')
     elif model and not decision and item.get('nsfw_reason')!=SOURCE_RULE_REASON:
-        if model_matches:
+        if model_matches_current:
             item.update(nsfw=model['decision']=='adult',nsfw_status=model['decision'],nsfw_reason=MODEL_RULE_REASON)
         else:item.update(nsfw=False,nsfw_status='review',nsfw_reason='Новые сведения после автоматической сверки требуют новой проверки.')
     elif state=='adult' and (not item.get('nsfw') or not item.get('nsfw_reason')):
@@ -195,13 +279,22 @@ def apply_feedback(c,item,post=None):
 def existing_offer(c,item):
     """Category changes never create a second listing for an exact seller variant."""
     from domain import dispatch_origin
+    import edition_checks
     key=identity(item)
     matches=[]
+    active = 0
     for row in c.execute("SELECT value FROM listings WHERE json_extract(value,'$.url')=?",(item['url'],)):
         current=json.loads(row[0])
-        if current.get('source_replaced') or not sale_policy.supported(current):continue
+        if current.get('source_replaced') or current.get('source_superseded') or not sale_policy.supported(current):continue
+        active += 1
         if identity(current)==key and norm(current.get('vendor',''))==norm(item.get('vendor','')) and dispatch_origin(current)==dispatch_origin(item):
             matches.append(current)
+        elif (item.get('source_photo_count') and not item.get('variant')
+              and edition_checks.same_single_post(current, item)
+              and not edition_checks.single_post_protected(c, current, item)):
+            matches.append(current)
+    if len(matches) == 1 and active > 1 and identity(matches[0]) != key:
+        return None
     return matches[0] if len(matches)==1 else None
 
 
@@ -243,13 +336,49 @@ def review_candidate(item,post=None):
     return candidate
 
 
+def single_post_review(c, item):
+    """A pending review can precede the first saved listing for this revision."""
+    import edition_checks
+    if item.get('variant') or not item.get('source_photo_count') or not item.get('source_fingerprint'):
+        return None
+    index = 'nsfw:single-post:' + digest(item['url'], item['source_fingerprint'])
+    number = s.meta(c, index)
+    if not number:
+        return None
+    try:
+        row = s.get(c, REVIEW_KIND, number)
+    except LookupError:
+        return None
+    if row['state'] not in ('pending', 'adult', 'excluded'):
+        return None
+    candidates = [d for d in row.get('items', [row['item']]) if d['url'] == item['url']]
+    if (len(candidates) == 1 and edition_checks.same_single_post(item, candidates[0])
+            and not edition_checks.single_post_protected(c, item, candidates[0])):
+        return candidates[0]
+    return None
+
+
 def remember_review(c,item,post=None):
     if sale_policy.source_disabled(c,item.get('url')):return
     if sale_policy.replaced_heading(c,item,post):return
     if not sale_policy.supported(item,post) or sale_policy.bulk_excluded_item(c,item,post) or duplicate_promotion(c,item):return
+    if item.get('nsfw_status') == 'review' and not item.get('variant'):
+        try:
+            candidate = review_candidate(item, post)
+        except ValueError:
+            return
+        if candidate.get('source_photo_count') and candidate.get('source_fingerprint'):
+            saved = existing_offer(c, candidate) or single_post_review(c, candidate)
+            if saved and identity(saved) != identity(candidate):
+                if confirmed(saved) and s.meta(c, 'nsfw:feedback:' + identity(saved), {}).get('decision') == 'adult':
+                    return
+                # The decision must target the saved identity, not a second
+                # translation of the same single-product publication.
+                item = dict(saved, nsfw=False, nsfw_status='review', nsfw_reason=item.get('nsfw_reason', ''))
     item=apply_feedback(c,apply_source_prior(c,item,post),post)
     key=identity(item);existing=s.meta(c,'nsfw:review:'+key)
     feedback=s.meta(c,'nsfw:feedback:'+key,{})
+    if feedback.get('scope')=='family':feedback={}
     if feedback.get('sale_unverified'):feedback={}
     state=item.get('nsfw_status')
     previous=s.get(c,REVIEW_KIND,existing) if existing else {}
@@ -274,7 +403,7 @@ def remember_review(c,item,post=None):
         if state not in ('adult','excluded'):
             item=dict(item,nsfw=False,nsfw_status='review',nsfw_reason=item.get('nsfw_reason') or 'Изменились данные проверенного семейства.')
             state='review'
-    if item.get('nsfw_reason')==MODEL_RULE_REASON and model_signature(c,item,post) in s.meta(c,'nsfw:model-feedback:'+key,{}).get('signatures',[]):return
+    if item.get('nsfw_reason')==MODEL_RULE_REASON and model_matches(c,item,s.meta(c,'nsfw:model-feedback:'+key,{}),post):return
     if state=='excluded':
         affected=invalidate_matches(c,item,'excluded')
         if affected or feedback.get('decision')!='excluded':
@@ -309,9 +438,12 @@ def remember_review(c,item,post=None):
     if existing:row['id']=existing
     number=s.save(c,REVIEW_KIND,row)
     s.remember(c,review_key,number)
+    if not candidate.get('variant') and candidate.get('source_fingerprint') and candidate.get('source_photo_count'):
+        s.remember(c, 'nsfw:single-post:' + digest(candidate['url'], candidate['source_fingerprint']), number)
     if post and candidate.get('photo_scope')=='shared':
         import source_gallery_proof
         source_gallery_proof.remember(c,candidate,post)
+    return number
 
 
 def seed_existing(c):
@@ -350,16 +482,188 @@ def examples(c,limit=12,posts=None):
     return result
 
 
-def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
+def decision_versions(c, *, lots=None, reviews=None):
+    """Bind an answer to its exact question and relevant release, not unrelated activity."""
+    from collections import defaultdict
+    import albums
+    import review_media
+    if not lots and not reviews:return {}
+    folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+    promotional=albums.promotional_frames(folder)
+    targets=[]
+    if reviews:
+        targets=[dict(json.loads(r['value']),id=r['id']) for r in c.execute("""SELECT id,value FROM records
+                   WHERE kind=? AND id IN (SELECT value FROM json_each(?))""",(REVIEW_KIND,json.dumps(list(reviews))))]
+    candidates=[d for row in targets for d in (row.get('items') or [row['item']])]
+    selected=set(lots or ()) | {d.get('lot') for d in candidates if d.get('lot')}
+    urls={d['url'] for d in candidates}
+    # decide() targets all seller offers of the reviewed identity, including
+    # offers from other URLs. Collect them once for the entire review page.
+    if targets:
+        reviewed_keys = {row['key'] for row in targets}
+        selected.update(lot for lot, value in c.execute('SELECT lot,value FROM listings')
+                        if identity(json.loads(value)) in reviewed_keys)
+    rows=c.execute("""WITH chosen AS (
+                      SELECT DISTINCT m.family FROM family_members m JOIN listings l ON l.edition=m.edition
+                      WHERE l.lot IN (SELECT value FROM json_each(?))
+                         OR json_extract(l.value,'$.url') IN (SELECT value FROM json_each(?))
+                    ), sources AS (
+                      SELECT DISTINCT json_extract(l.value,'$.url') AS url FROM listings l JOIN family_members m
+                      ON l.edition=m.edition WHERE m.family IN (SELECT family FROM chosen)
+                    )
+                    SELECT l.value,m.family,m.variant,a.files FROM listings l
+                    JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot
+                    WHERE json_extract(l.value,'$.url') IN (SELECT url FROM sources) ORDER BY l.lot""",
+                   (json.dumps(list(selected)),json.dumps(list(urls)))).fetchall()
+    listings=[(row,json.loads(row['value'])) for row in rows]
+    all_items=[item for _,item in listings]+candidates
+    keys={identity(item) for item in all_items}
+    metadata={'family-category-owner:'+row['family'] for row in rows}
+    for item in all_items:
+        url=item['url']
+        source=item.get('source_url') or url.rsplit('/',1)[0]
+        metadata.update((review_media.key(item),'feed:latest:'+digest(source,url),
+                         'shared-gallery-owner:'+digest(url),'photo-assignment:'+item.get('lot',''),
+                         'edition:ambiguous:'+item.get('key','')))
+    metadata.update('nsfw:'+prefix+key for key in keys
+                    for prefix in ('feedback:','conflict:','veto:','model-feedback:','review:'))
+    meta=dict(c.execute("SELECT key,value FROM metadata WHERE key IN (SELECT value FROM json_each(?))",
+                        (json.dumps(list(metadata)),)))
+    by_key=defaultdict(list)
+    for row in c.execute("""SELECT value FROM records WHERE kind=?
+                            AND json_extract(value,'$.key') IN (SELECT value FROM json_each(?)) ORDER BY id""",
+                         (REVIEW_KIND,json.dumps(list(keys)))):
+        by_key[json.loads(row[0])['key']].append(row[0])
+    by_source=defaultdict(list)
+    by_family=defaultdict(list)
+    by_identity=defaultdict(set)
+    memberships={}
+
+    def evidence(item, files=()):
+        key=identity(item)
+        url=item['url']
+        source=item.get('source_url') or url.rsplit('/',1)[0]
+        media=review_media.key(item)
+        names=[*files,*(item.get('gallery_cache') or {}).values(),*json.loads(meta.get(media,'{}')).get('files',[])]
+        revisions=[]
+        for name in names:
+            path=folder/'media'/Path(name).name
+            try:
+                stat=path.stat()
+                revisions.append((name,stat.st_size,stat.st_mtime_ns,stat.st_ctime_ns,name in promotional))
+            except OSError:
+                revisions.append((name,None))
+        answer=[meta.get('nsfw:'+prefix+key) for prefix in ('feedback:','conflict:','veto:','model-feedback:','review:')]
+        return digest(s.dump(item),revisions,answer,by_key[key],meta.get(media),
+                      meta.get('feed:latest:'+digest(source,url)),meta.get('shared-gallery-owner:'+digest(url)),
+                      meta.get('photo-assignment:'+item.get('lot','')),meta.get('edition:ambiguous:'+item.get('key','')))
+
+    for row,item in listings:
+        family=row['family']
+        memberships[item['lot']]=family
+        by_identity[identity(item)].add(family)
+        by_source[item['url']].append(digest(family,row['variant'],evidence(item,json.loads(row['files'] or '[]'))))
+        by_family[family].append(item['url'])
+    versions={family:digest(family,meta.get('family-category-owner:'+family),
+                            *[by_source[url] for url in sorted(set(urls))])
+              for family,urls in by_family.items()}
+    if reviews is None:
+        return {lot:digest(lot,versions[memberships[lot]]) for lot in lots if lot in memberships}
+    result={}
+    for row in targets:
+        items=row.get('items') or [row['item']]
+        related=sorted(by_identity[row['key']])
+        result[row['id']]=digest(row['id'],s.dump(row),*[versions[f] for f in related],
+                                *[digest(evidence(item),by_source[item['url']]) for item in items])
+    return result
+
+
+def _check_age(c,row,reason):
+    items=[row['item'],*row.get('items',[])]
+    key=row['key']
+    feedback=s.meta(c,'nsfw:feedback:'+key,{})
+    texts=[reason,row.get('reason'),feedback.get('reason'),s.meta(c,'nsfw:veto:'+key)]
+    for item in items:
+        texts.extend([item.get('nsfw_reason'),item.get('evidence')])
+    if any(explicit_age_conflict({'nsfw_reason':text}) for text in texts):
+        raise ValueError('Есть указание на несовершеннолетний возраст. Сохранена прежняя сверка.')
+
+
+def decide_family(c,lot,decision,reason):
+    import family_category
+    if decision not in ('adult','excluded'):raise ValueError('Неизвестное решение')
+    found=c.execute("""SELECT l.value,m.family FROM listings l JOIN family_members m ON m.edition=l.edition
+                       WHERE l.lot=?""",(lot,)).fetchone()
+    if not found:raise LookupError()
+    item=json.loads(found['value'])
+    family=found['family']
+    snapshot=family_category.snapshot(c,family)
+    if not any(p['lot']==lot for p in snapshot) or any(p['protected'] for p in snapshot):
+        raise ValueError('Состав или привязка фотографий требует проверки.')
+    if s.meta(c,'family-category-owner:'+family):
+        raise ValueError('Для выпуска уже есть решение владельца. Требуется сверка.')
+    keys=set()
+    for proof in snapshot:
+        candidate=json.loads(c.execute('SELECT value FROM listings WHERE lot=?',(proof['lot'],)).fetchone()[0])
+        key=identity(candidate)
+        keys.add(key)
+        _check_age(c,dict(key=key,item=candidate),reason)
+        feedback=s.meta(c,'nsfw:feedback:'+key,{})
+        if feedback and (feedback.get('decision')!=decision or feedback.get('scope')!='family'):
+            raise ValueError('Решение конфликтует с предыдущим ответом. Требуется сверка.')
+    reviews=[]
+    for row in s.rows(c,REVIEW_KIND):
+        if row['key'] in keys:
+            _check_age(c,row,reason)
+            if row['state']=='pending':reviews.append(row)
+    label=reason.strip() or (OWNER_CATEGORY_REASON if decision=='adult' else OWNER_EXCLUSION_REASON)
+    s.remember(c,'nsfw:feedback:'+identity(item),dict(decision=decision,reason=label,at=now(),
+               scope='family',catalog_snapshot=snapshot))
+    current=family_category.project(c,family_ids={family})
+    if not current or set(current.values())!={decision}:
+        raise ValueError('Решение конфликтует с составом или предыдущей сверкой выпуска.')
+    for row in reviews:
+        s.save(c,REVIEW_KIND,dict(row,state='resolved',decision_origin='owner-family',updated=now()))
+    return dict(ok=True,state=decision,scope='family')
+
+
+def decide(c,number,decision,reason,*,source_rule=False,model_batch=None,listing_lot=None):
     if decision not in ('adult','excluded'):raise ValueError('Неизвестное решение')
     row=s.get(c,REVIEW_KIND,number)
     if not row:raise LookupError()
+    _check_age(c,row,reason)
     if source_rule and (decision!='adult' or s.meta(c,SOURCE_RULE_KEY,{}).get('approved') is not True or not source_review_eligible(c,row)):
         raise ValueError('Карточка не соответствует подтверждённому правилу источника.')
     model_approval=s.meta(c,'nsfw:model-batch-approved:'+model_batch,{}) if model_batch else {}
     if model_batch and (source_rule or not model_review_eligible(c,row) or model_approval.get('decisions',{}).get(str(number))!=decision):
         raise ValueError('Карточка не входит в подтверждённый пакет автоматической сверки.')
+    import feed_composition
+    deferred=feed_composition.deferred(c,row,correction=listing_lot is not None)
+    if deferred and row['state']!='pending' and listing_lot is None:
+        if row['state']!=decision:
+            raise ValueError('Категория уже подтверждена. Обновите карточку.')
+        return dict(ok=True,id=number,state=decision,shadow=[])
     item=dict(row['item'])
+    matches=[json.loads(r[0]) for r in c.execute('SELECT value FROM listings') if identity(json.loads(r[0]))==row['key']]
+    for candidate in matches:
+        _check_age(c,dict(key=row['key'],item=candidate),reason)
+    variant_scope=None
+    if not source_rule and not model_batch and matches:
+        import families
+        import family_category
+        memberships=[families.membership(c,d['key']) for d in matches if sale_policy.supported(d)]
+        scopes={(m['family'],m['variant']) for m in memberships}
+        if len(scopes)>1:
+            raise ValueError('Предложения относятся к разным комплектациям. Нужна отдельная сверка.')
+        if scopes:
+            variant_scope=next(iter(scopes))
+            family=variant_scope[0]
+            siblings=c.execute('''SELECT l.value FROM listings l JOIN family_members m ON m.edition=l.edition
+                                  WHERE m.family=?''',(family,))
+            if (s.meta(c,'family-category-owner:'+family) or
+                    any(s.meta(c,'nsfw:feedback:'+identity(json.loads(r[0])),{}).get('scope')=='family'
+                        for r in siblings)):
+                raise ValueError('У выпуска есть прежнее решение. Проверьте категорию всей карточки.')
     if row['state']=='bulk_excluded' or sale_policy.bulk_excluded_item(c,item):
         raise ValueError('Фотографии этой позиции не привязаны к отдельной фигурке. Категория не изменена.')
     if row['state']=='non_sale' or not sale_policy.supported(item):
@@ -374,12 +678,19 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
         s.remember(c,'nsfw:source-rule:'+row['key'],dict(at=now(),sources=sorted({candidate['url'] for candidate in row.get('items',[item]) if source_default(candidate)})))
     elif model_batch:
         label=MODEL_RULE_REASON
+        media={}
         for candidate in row.get('items',[item]):
             if not sale_policy.supported(candidate):continue
-            signatures.add(model_signature(c,candidate))
             old=existing_offer(c,candidate)
-            if old:signatures.add(model_signature(c,old))
-        s.remember(c,'nsfw:model-feedback:'+row['key'],dict(decision=decision,batch=model_batch,at=now(),signatures=sorted(signatures)))
+            for offer in (candidate,old):
+                if not offer:continue
+                signature=model_signature(c,offer)
+                proof=_model_media(c,offer)
+                if proof is None or (signature in media and media[signature]!=proof):
+                    raise ValueError('Оригиналы или привязки фотографий изменились.')
+                signatures.add(signature)
+                media[signature]=proof
+        s.remember(c,'nsfw:model-feedback:'+row['key'],dict(decision=decision,batch=model_batch,at=now(),signatures=sorted(signatures),media=media))
     else:
         import nsfw_shadow
         shadow=nsfw_shadow.record_owner_decision(c,row,decision)
@@ -392,9 +703,10 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
     from domain import score,accepts
     interests=[q for q in s.rows(c,'interests') if q['kind']=='NSFW' and not q.get('paused')]
     # Existing sellers retain their own current price, lot, gallery and identity.
-    matches=[json.loads(r[0]) for r in c.execute('SELECT value FROM listings') if identity(json.loads(r[0]))==row['key']]
     for d in matches:
         if not sale_policy.supported(d):continue
+        entry=deferred.get(d['url'])
+        if entry is not None and entry.get('existing')!=d['lot'] and d['lot']!=listing_lot:continue
         if source_rule and (not source_default(d) or d.get('nsfw_status')=='excluded'):continue
         if model_batch and (model_signature(c,d) not in signatures or d.get('nsfw_status')=='excluded'):continue
         d.update(nsfw=item['nsfw'],nsfw_status=item['nsfw_status'],nsfw_reason=label)
@@ -402,6 +714,7 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
         for q in interests:
             rank=score(q,d)
             if rank and accepts(q,d) and s.within(q,d):
+                if entry is not None and entry.get('post',{}).get('targets',{}).get(str(q['id']))!=q['revision']:continue
                 s.remember_interest(c,q,d,rank,local=True)
             else:
                 c.execute('DELETE FROM matches WHERE lot=? AND interest=?',(d['lot'],q['id']))
@@ -409,6 +722,7 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
     if decision=='adult':
         import stores
         for candidate in row.get('items',[row['item']]):
+            if candidate['url'] in deferred:continue
             if source_rule and not source_default(candidate):continue
             if existing_offer(c,candidate):continue
             candidate=apply_feedback(c,dict(candidate,nsfw=True,nsfw_status='adult',nsfw_reason=label))
@@ -421,6 +735,17 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
     if model_batch:
         remaining=dict(model_approval['decisions']);remaining.pop(str(number))
         s.remember(c,'nsfw:model-batch-approved:'+model_batch,dict(model_approval,decisions=remaining))
+    if variant_scope:
+        family,variant=variant_scope
+        snapshot=[p for p in family_category.snapshot(c,family) if p['variant']==variant]
+        if not snapshot or any(p['protected'] for p in snapshot):
+            raise ValueError('Состав или привязка фотографий требует проверки.')
+        key='nsfw:feedback:'+row['key']
+        s.remember(c,key,dict(s.meta(c,key),scope='variant',catalog_snapshot=snapshot))
+    for candidate in row.get('items',[row['item']]):
+        entry=deferred.get(candidate['url'])
+        if entry and not entry.get('existing') and (not source_rule or source_default(candidate)):
+            feed_composition.restore(c, candidate, entry, decision, label)
     import reposts
     approved=[d for d in row.get('items',[row['item']]) if not source_rule or source_default(d)]
     reposts.on_decision(c,dict(row,items=approved,reason=label),decision)
@@ -431,6 +756,7 @@ def decide_listing(c,lot,decision,reason):
     found=c.execute('SELECT value FROM listings WHERE lot=?',(lot,)).fetchone()
     if not found:raise LookupError()
     item=json.loads(found[0]);key=identity(item)
+    _check_age(c,dict(key=key,item=item),reason)
     if not sale_policy.supported(item):raise ValueError('Продажа этой фигурки не подтверждена.')
     number=s.meta(c,'nsfw:review:'+key)
     if not number:
@@ -438,8 +764,9 @@ def decide_listing(c,lot,decision,reason):
         s.remember(c,'nsfw:review:'+key,number)
     else:
         previous=s.get(c,REVIEW_KIND,number)
+        _check_age(c,previous,reason)
         if previous['state'] in ('non_sale','bulk_excluded'):
             s.save(c,REVIEW_KIND,dict(previous,state='pending',item=item,items=[item],updated=now()))
         elif previous['item'].get('nsfw_status')!='excluded':
             s.save(c,REVIEW_KIND,dict(previous,item=item,updated=now()))
-    return decide(c,number,decision,reason)
+    return decide(c,number,decision,reason,listing_lot=lot)

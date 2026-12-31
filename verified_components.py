@@ -5,6 +5,8 @@ import json
 import math
 import albums
 import comparison_advice as advice
+import edition_checks
+import families
 import identity_merge as identity
 import related_review as related
 import storage
@@ -62,6 +64,27 @@ def plain_title(left,right):
     return bool(clean(left) and clean(left)==clean(right))
 
 
+def _compatible_partition(groups, parts):
+    """A mixed component must independently identify every paid option."""
+    offers = [d for part in parts for key in part for d in groups[key].offers]
+    if not any(edition_checks.category_differs(offers[0], d) for d in offers[1:]):
+        return True
+    if len(parts) > 1:
+        signatures = {families.descriptor(d)[0] for d in offers}
+        if len(signatures) != 1 or None in signatures or not all(d.get('variant') for d in offers):
+            return False
+        codes = [{families.option(d) for key in part for d in groups[key].offers} for part in parts]
+        if any(len(code) != 1 or not next(iter(code)) for code in codes):
+            return False
+        if len(set.union(*codes)) != len(parts):
+            return False
+    for part in parts:
+        rows = [d for key in part for d in groups[key].offers]
+        if not all(edition_checks.same_variant(a,b) for a,b in combinations(rows,2)):
+            return False
+    return True
+
+
 def propose(data,job,groups,forecasts):
     if job['state'] not in ('investigate','independent'):return
     hidden=job.get('retired',{})
@@ -91,7 +114,7 @@ def propose(data,job,groups,forecasts):
                for family in job['families'] for part in parts):return
     from verified_source_family_link import _complete_gallery
     import duplicate_review_pilot as pilot
-    if len({d.get('nsfw_status') or '' for k in keys for d in groups[k].offers})!=1:return
+    if not _compatible_partition(groups, parts):return
     for k in keys:
         for d in groups[k].offers:
             if not d.get('shop_id') or pilot.explicit_figure_bundle(d):return
@@ -129,15 +152,9 @@ def commit(c,review,groups,job,parts):
     if set(members)!=set(keys):raise ValueError('Manual or changed membership')
     full=extend(parts,job.get('retired',{}),members)
     if not full:raise ValueError('Unrepresented historical option')
-    if any(storage.meta(c,prefix+family) for family in job['families'] for prefix in (
-            'family-category-owner:','owner-family-presentation:')):raise ValueError('Protected family')
     if any(storage.meta(c,'owner-variant-label:'+k) for k in keys):raise ValueError('Protected variant')
-    for k in keys:
-        if k not in groups:continue
-        for d in groups[k].offers:
-            if any(storage.meta(c,prefix+nsfw_policy.identity(d)) for prefix in
-                   ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):raise ValueError('Protected feedback')
-            if storage.meta(c,'shared-gallery-owner:'+storage.digest(d['url'])):raise ValueError('Protected gallery')
+    offers = [d for k in keys if k in groups for d in groups[k].offers]
+    if identity.protected_category(c, offers, job['families']):raise ValueError('Protected category')
     before=related.snapshot(c,keys)
     anchors=nightly.owner_anchors(c)
     closed=review._apply_partition(c,full,None,{},lambda:None,'verified-commercial-component',

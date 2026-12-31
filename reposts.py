@@ -4,10 +4,11 @@ import sqlite3
 
 import albums
 import comparisons
+import collection_sources
 import my_collection
+import repost_composition as composition
 import sale_policy
 import storage as s
-from domain import digest
 
 
 def setup(c):
@@ -72,6 +73,7 @@ def pending(c):
     if not available(c):
         return []
     import forum
+    import forum_inbox
     chat=forum.config(c).get('inbox')
     result=[]
     cursor=c.cursor()
@@ -80,6 +82,12 @@ def pending(c):
                                  WHERE dismissed=0 AND edition='' AND state<>'Добавлено'
                                  ORDER BY id DESC"""):
         item=dict(row)
+        detail=composition.preview(c,row)
+        if detail:
+            item['composition']=detail
+        interest=forum_inbox.interest_status(c,row)
+        if interest:
+            item['interest']=interest
         item['url']=row['url'] or forum.link(chat,row['id'])
         if not albums.FILE.fullmatch(item['photo']):
             item['photo']=''
@@ -162,7 +170,7 @@ def eligible(c,item):
     feedback=s.meta(c,'nsfw:feedback:'+key,{})
     if feedback.get('sale_unverified'):feedback={}
     if model and not feedback and item.get('nsfw_reason')!=nsfw_policy.SOURCE_RULE_REASON:
-        if model.get('decision')!=item.get('nsfw_status') or nsfw_policy.model_signature(c,item) not in model.get('signatures',[]):
+        if model.get('decision')!=item.get('nsfw_status') or not nsfw_policy.model_matches(c,item,model):
             return False
     if item.get('nsfw_status')=='excluded':
         return not item.get('nsfw') and (feedback or model).get('decision')=='excluded'
@@ -172,7 +180,8 @@ def eligible(c,item):
 def choices(c,url):
     if not url:
         return {}
-    return {item['key']:item for item,_ in _offers(c,url) if eligible(c,item)}
+    return {item['key']:item for item,_ in _offers(c,url) if eligible(c,item)
+            and collection_sources.allows(collection_sources.policy(c),item)}
 
 
 def _favorite(c,row,item,enqueue=True):
@@ -198,16 +207,6 @@ def unbind(c,row):
     c.execute("UPDATE forum_inbox SET edition='',owned=0 WHERE id=?",(row['id'],))
 
 
-def stage(c,row,items,post,photos):
-    """Retain the public evidence and proposed products only until the owner chooses."""
-    import review_media
-    unbind(c,row)
-    previous=[offer.get('source_fingerprint') for offer,_ in _offers(c,row['url'])]
-    content=dict(items=items,post=post,photos=photos,version=review_media.feed_version(c,items[0]),previous=previous)
-    c.execute("""UPDATE forum_inbox SET state='Нужна проверка',lease='',variants=?,
-                 error='Выберите фигурку из публикации.' WHERE id=?""",(s.dump(content),row['id']))
-
-
 def _choice_row(c,id):
     if not available(c):
         return None
@@ -215,41 +214,19 @@ def _choice_row(c,id):
                         AND edition='' AND state='Нужна проверка'""",(id,)).fetchone()
 
 
-def _variants(c,row):
-    if not row['variants']:
-        return {}
-    import forum_inbox
-    import review_media
-    data=json.loads(row['variants'])
-    result={}
-    existing={offer.get('source_fingerprint') for offer,_ in _offers(c,row['url'])}
-    changed=existing-set(data.get('previous',[]))-{None,''}
-    for item in data['items']:
-        if item['url'].lower()!=row['url'] or data['version']!=review_media.feed_version(c,item):
-            continue
-        if changed-{item.get('source_fingerprint')}:
-            continue
-        try:
-            checked=forum_inbox.checked_item(c,item,data['post'])
-        except ValueError:
-            continue
-        if eligible(c,checked):
-            key='repost:'+digest(row['id'],s.dump(item))
-            result[key]=checked
-    return result
-
-
 def choice_labels(c,id,url):
     row=_choice_row(c,id)
     if not row or not row['url'] or row['url'].lower()!=url.lower():
         return {}
-    items={**choices(c,url),**_variants(c,row)}
+    items=composition.choices(c,row)
     labels={}
     for key,item in items.items():
         fields=('name','variant','scale','maker','jan','character','franchise')
         parts=list(dict.fromkeys(filter(None,(item.get(k) for k in fields))))
         if item.get('price'):
             parts.append(f"{item['price']:g} {item['currency']}")
+        if item.get('deposit'):
+            parts.append(f"Депозит {item['deposit']:g} {item['currency']}")
         label=' · '.join(parts)
         if label in labels.values():
             label+=f" · {item.get('evidence','')[:100]} · {len(labels)+1}"
@@ -262,25 +239,12 @@ def bind_choice(c,id,edition,*,enqueue=True):
     if not row:
         return False
     import forum_inbox
-    if edition.startswith('repost:'):
-        item=_variants(c,row).get(edition)
-        if not item:
-            return False
-        data=json.loads(row['variants'])
-        from pathlib import Path
-        folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-        photos=[name for name in data['photos'] if albums.usable(folder,name)]
-        c.execute('SAVEPOINT repost_choice')
-        try:
-            forum_inbox.save_choice(c,row,item,photos,enqueue=enqueue)
-        except ValueError:
-            c.execute('ROLLBACK TO repost_choice')
-            c.execute('RELEASE repost_choice')
-            return False
-        c.execute('RELEASE repost_choice')
-        return True
-    item=choices(c,row['url']).get(edition)
+    item=composition.choices(c,row).get(edition)
     if not item:
+        return False
+    try:
+        forum_inbox._identity(item)
+    except ValueError:
         return False
     _favorite(c,row,item,enqueue)
     forum_inbox.complete(c,row,item,enqueue=enqueue)
@@ -288,32 +252,20 @@ def bind_choice(c,id,edition,*,enqueue=True):
 
 
 def bind(c,row):
-    """Use the complete, current publication. A shared album is not a product ID."""
-    if not row['url'] or row['dismissed'] or row['edition'] or row['variants']:
+    """Only a current, fully checked single product can be added automatically."""
+    if not row['url'] or row['dismissed'] or row['edition']:
         return None
-    offers=[]
-    for item,files in _offers(c,row['url']):
-        offers.append(item)
+    for _,files in _offers(c,row['url']):
         if not row['photo']:
             for name in json.loads(files or '[]'):
                 if albums.FILE.fullmatch(name):
                     c.execute("UPDATE forum_inbox SET photo=? WHERE id=? AND photo=''",(name,row['id']))
                     break
-    if not offers:
+    data=composition.evidence(c,row)
+    if not data or data['status']!='single':
         return None
-    if len({item['key'] for item in offers})!=1 or any(
-            item.get('photo_scope')=='shared' or item.get('identity_ambiguous') for item in offers):
-        c.execute("""UPDATE forum_inbox SET state='Нужна проверка',
-                     error='В публикации несколько фигурок или вариантов.' WHERE id=?""",(row['id'],))
-        return None
-    if not all(eligible(c,item) for item in offers):
-        import nsfw_policy
-        for item in offers:
-            if item.get('nsfw_status')=='review' or item.get('nsfw') and not nsfw_policy.confirmed(item):
-                if not s.meta(c,'nsfw:review:'+nsfw_policy.identity(item)):
-                    nsfw_policy.remember_review(c,item)
-        c.execute("""UPDATE forum_inbox SET state='Нужна проверка',
-                     error='Требуется сверка категории.' WHERE id=?""",(row['id'],))
+    offers=composition.available(c,row,data)
+    if not offers or len(offers)>1 and not data['report']['routes']:
         return None
     _favorite(c,row,offers[0])
     return offers[0]
@@ -327,10 +279,11 @@ def on_store(c,d):
                      AND edition='' AND state<>'Добавлено'""",(d['url'].lower(),)).fetchone()
     if not row:
         return
-    item=bind(c,row)
-    if item:
-        import forum_inbox
-        forum_inbox.complete(c,row,item)
+    # A feed import can add the previously missing block. The inbox worker
+    # verifies the whole post before a star or search can be created.
+    data=composition.evidence(c,row)
+    if data and row['state']=='Нужна проверка' and data['snapshot']!=composition.snapshot(c,row['url']):
+        c.execute("UPDATE forum_inbox SET state='Ожидает',attempt=0 WHERE id=?",(row['id'],))
 
 
 def on_decision(c,row,decision):
@@ -339,9 +292,6 @@ def on_decision(c,row,decision):
         return
     import forum_inbox
     import nsfw_policy
-    import review_media
-    import stores
-    from pathlib import Path
     for candidate in row.get('items',[row['item']]):
         inbox=c.execute("""SELECT * FROM forum_inbox WHERE url=? AND dismissed=0
                            AND edition='' AND state<>'Добавлено'""",(candidate['url'].lower(),)).fetchone()
@@ -351,23 +301,9 @@ def on_decision(c,row,decision):
                                                nsfw_reason=row.get('reason','')))
         if not eligible(c,item):
             continue
-        if inbox['variants']:
-            data=json.loads(inbox['variants'])
-            for variant in data['items']:
-                if (nsfw_policy.identity(variant)==nsfw_policy.identity(candidate)
-                        and variant.get('source_fingerprint')==candidate.get('source_fingerprint')):
-                    variant.update(nsfw=item['nsfw'],nsfw_status=item['nsfw_status'],nsfw_reason=item['nsfw_reason'])
-            c.execute('UPDATE forum_inbox SET variants=? WHERE id=?',(s.dump(data),inbox['id']))
+        data=composition.evidence(c,inbox)
+        if data:
+            forum_inbox.category_changed(c,inbox,data,candidate,item)
             continue
-        existing=nsfw_policy.existing_offer(c,candidate)
-        if existing:
-            if eligible(c,existing):
-                on_store(c,existing)
-            continue
-        folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-        photos=[name for name in review_media.cached_files(c,item) if albums.usable(folder,name)]
-        try:
-            forum_inbox.commit(c,inbox,[stores.prepare(item,s.rows(c,'shops'))],photos)
-        except ValueError as exc:
-            c.execute("UPDATE forum_inbox SET state='Нужна проверка',error=? WHERE id=?",
-                      (str(exc)[:200],inbox['id']))
+        if inbox['state']=='Нужна проверка':
+            c.execute("UPDATE forum_inbox SET state='Ожидает',attempt=0 WHERE id=?",(inbox['id'],))

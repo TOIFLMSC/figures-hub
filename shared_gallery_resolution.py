@@ -54,10 +54,9 @@ def clearly_distinct_options(items):
 
 
 def conflicting_product_codes(items):
-    articles=set()
-    for item in items:
-        evidence=' '.join([item.get('evidence') or '',*(item.get('tags') or [])])
-        articles.update(re.findall(r'(?i)\b(?:артикул|арт\.?|sku)\s*[:№#-]?\s*([a-zа-я0-9]+(?:[-/][a-zа-я0-9]+)*)',evidence.casefold()))
+    from local_extract import article_codes
+    articles={code.casefold() for item in items for code in article_codes(item)}
+    articles.update(code for item in items if (code:=edition_checks.seller_catalog_sku(item)))
     return len(articles)>1 or len({code for item in items if (code:=edition_checks.barcode(item))})>1
 
 

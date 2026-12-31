@@ -8,17 +8,42 @@ function journalLine(title,status,meta,extra=''){
     '</strong></div><small>'+esc(meta)+'</small>'+extra+'</article>'
 }
 function taskLine(j){
-  const label=({pilot:'Первый поиск',daily:'Ежедневная проверка',feed:'Публикации',refresh:'Обновление'})[j.mode]||
+  const info=j.initial_search
+  const label=(info?'Первый поиск':null)||({pilot:'Первый поиск',daily:'Ежедневная проверка',feed:'Публикации',refresh:'Обновление'})[j.mode]||
     ({interests:'Интерес',shops:'Условия магазина',searches:'Поиск'})[j.kind]||'Проверка'
   const failed=journalFailed(j.state)
   const gaps=failed?j.gaps?.slice(1):j.gaps
-  return journalLine(j.label,j.state,label+' · '+stamp(j.created)+
+  const detail=info?({prepare:'Подготовка',expand:'Уточнение запроса',discover:'Поиск',extract:'Разбор предложений',
+    apply:'Сохранение',complete:'Завершение'})[info.stage]:''
+  const scheduled=info&&j.state==='В очереди'&&j.retry>Date.now()/1000
+  const retry=info?.manual_retry&&(!window.figuresHub||state.config.permissions.includes('jobs'))
+  return journalLine(j.label,scheduled?'Повтор назначен':j.state,label+' · '+stamp(j.created)+
     (j.count!=null&&j.kind!=='shops'?' · Предложений '+j.count:''),
     (j.kind==='feed'?'<p class="jr-batch">'+(j.post_count??0)+' публикаций · '+(j.interest_count??0)+' интересов · '+(j.historical?'История':'Новые посты')+'</p>':'')+
+    (info?'<p>'+esc([detail,info.attempt?'Попытка '+info.attempt:'',info.external_success===true?'Ответ получен':'',
+      scheduled?'Повтор '+stamp(j.retry*1000):''].filter(Boolean).join(' · '))+'</p>':'')+
     (failed&&j.gaps?.length?'<p>'+esc(j.gaps[0])+'</p>':'')+
+    (retry?'<button class="btn" data-initial="'+esc(j.id)+'">'+(info.may_charge?'Условия повтора':'Продолжить сохранение')+'</button>':'')+
     issues(gaps).replace('<details>','<details id="job-'+esc(j.id)+'">')+
     (j.decisions?.length?'<details id="decision-'+esc(j.id)+'"><summary>Решения по публикациям · '+j.decisions.length+'</summary>'+
       j.decisions.map(v=>'<p>'+esc(v.state)+' · <a class="link" target="_blank" rel="noopener noreferrer" href="'+esc(v.url)+'">Публикация ↗</a></p>').join('')+'</details>':''))
+}
+function offerInitialRetry(job){
+  const info=job.initial_search
+  const warning=info.may_charge?'Результат предыдущего запроса не подтверждён. Повторный запрос может ещё раз потратить лимит подписки.':
+    'Продолжим с сохранённого результата. Повторно запрашивать его не потребуется.'
+  popup('<h2 id="title">Первый поиск</h2><p>'+esc(job.label)+'</p><p>'+warning+'</p>'+
+    '<button class="btn primary full" id="confirmInitial">'+(info.may_charge?'Повторить поиск':'Продолжить сохранение')+'</button>')
+  $('#confirmInitial').onclick=async event=>{
+    event.currentTarget.disabled=true
+    try{
+      await change('jobs/retry-initial',{id:job.id,revision:info.revision,version:info.version,confirm_charge:info.may_charge})
+    }catch(error){
+      if(panel.open&&$('#confirmInitial'))panel.close()
+      tell(error.message)
+      await reload()
+    }
+  }
 }
 function deliveryRows(p,events){
   const rows=state.notices.map(n=>({title:n.item.name,source:[n.item.vendor,n.deliveryKind].filter(Boolean).join(' · '),status:n.status,at:n.created,card:n.family,telegram:n.telegramUrl,url:n.item.url,error:n.error}))
@@ -97,6 +122,7 @@ function journalFeed(p,events,sent){
       (r.telegram?'<a class="link" href="'+esc(r.telegram)+'" target="_blank" rel="noopener noreferrer">Telegram ↗</a>':''))
     ).join('')||'<div class="jr-empty" role="status">'+(rows.length?
       'Ничего не найдено. '+button('Сбросить фильтры','jrReset','link'):empty)+'</div>'
+    if(jobs)qa('[data-initial]',b=>b.onclick=()=>offerInitialRetry(rows.find(j=>j.id===+b.dataset.initial)))
     if($('#jrReset'))$('#jrReset').onclick=()=>{
       journal.filter=journal.query=$('#jrFilter').value=$('#jrSearch').value=''
       fill()

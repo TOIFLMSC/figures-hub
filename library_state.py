@@ -10,7 +10,10 @@ import albums
 import comparisons
 from domain import now
 import exchange
+import family_category
 import forum
+import nsfw_policy
+import sfw_media
 import parcel_reference
 import storage
 import stores
@@ -22,12 +25,14 @@ import tariffs
 _TABLES = ("listings", "editions", "matches", "albums", "price_events", "family_members",
            "figure_families", "family_redirects", "family_aliases", "duplicate_feedback",
            "duplicate_review_answers", "duplicate_review_derived")
-_PREFIXES = ("photo-assignment:", "preorder-bonus:", "owner-", "reviewed-reprint:",
+_PREFIXES = ("photo-assignment:", "photo-assignment-proof:", "preorder-bonus:", "owner-", "reviewed-reprint:",
              "review-original-album:", "shared-gallery-owner:", "family-category-owner:",
              "nsfw:veto:", "nsfw:conflict:", "nsfw:feedback:", "nsfw:model-feedback:",
              "nsfw:source-", "sources:", "compare:", "bookari-live-photo:",
              "review-media:", "feed:latest:", "verified-single-gallery:", "verified-six-gallery:",
-             "dispatch-album:", "manual-edition:", "edition:ambiguous:")
+             "dispatch-album:", "manual-edition:", "edition:ambiguous:", "bulk-source:",
+             "nsfw:review:", "review-batch-plan:", "review-batch-result:", "review-batch-revalidation:",
+             "nsfw:model-batch-approved:", "pending-family-batch-result:", "pending-family-application:")
 _QUERIES = [
     "SELECT id,kind,value FROM records WHERE kind IN ('shops','interests','nsfw_reviews') ORDER BY id",
     "SELECT edition,owned,state FROM forum_inbox WHERE dismissed=0 AND (owned=1 OR state='Добавлено') ORDER BY id",
@@ -74,10 +79,11 @@ class Library(list):
 
 
 class Projection:
-    def __init__(self, path, remote):
+    def __init__(self, path, remote, *, category_actions=False):
         self.path = path
         self.folder = Path(path).parent
         self.remote = remote
+        self.category_actions = category_actions
         self.lock = Lock()
         self.signature = self.value = None
 
@@ -101,7 +107,23 @@ class Projection:
             signature = _signature(c, self.folder)
             if signature is not None and self.signature == signature:
                 return self.value
-            library = Library(stores.describe_costs(storage.library(c), shops))
+            statuses = {}
+            display_statuses = {}
+            delivery = {}
+            interests = storage.rows(c, 'interests')
+            matches = family_category.matches(c, interests, statuses=statuses,
+                                              display_statuses=display_statuses, delivery=delivery)
+            category_links = display_statuses, matches
+            library = Library(stores.describe_costs(storage.library(c, category_links=category_links), shops))
+            library.category_statuses = statuses
+            library.category_versions = {}
+            ordinary = {q['id'] for q in interests if q.get('sfw_only')}
+            library.sfw_media = sfw_media.urls(c, [d for g in library for d in g['offers']
+                                                   if ordinary.intersection(d['matches'])], folder=self.folder)
+            if self.category_actions and any(family_category.is_nsfw(q) for q in interests):
+                visible = {item['lot'] for group in library for item in group['offers']
+                           if not item.get('source_superseded') and item['lot'] in statuses}
+                library.category_versions = nsfw_policy.decision_versions(c, lots=visible)
             for group in library:
                 for item in group["offers"]:
                     exchange.describe(item, fx)
@@ -114,7 +136,7 @@ class Projection:
                     item["photo_fingerprints"] = {u: fp for u, fp in item.get("photo_fingerprints", {}).items()
                                                   if not ids.get(u)}
             coverage = comparisons.describe(c, library, compact=self.remote)
-            routing = forum.report_routes(c) if forum.config(c) else None
+            routing = forum.report_routes(c, category_links=(statuses, delivery)) if forum.config(c) else None
             self.value = (library, coverage, routing)
             self.signature = signature
             return self.value

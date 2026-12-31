@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse, Response
 
 import albums
 import app
+import family_category
 import storage
 
 STATIC = Path(__file__).resolve().parents[1] / "static"
@@ -44,6 +45,7 @@ OPTIONAL = {
         "notifications/settings": "Изменить настройки отправки в Telegram",
     },
     "jobs": {
+        "jobs/retry-initial": "Повторить первичный поиск с возможным расходом лимита",
         "repost/choose": "Добавить фигурку в избранное и запустить поиск по персонажу",
         "compare": "Поставить сравнение в очередь",
         "research": "Поставить исследование магазина в очередь",
@@ -170,13 +172,14 @@ class Hub:
             if action.startswith("vk/history/verified?parallel="):
                 return endpoint, {"parallel": action[-1]}
             return endpoint, {}
-        if action == "interests" and body.get("kind") == "NSFW" and "categories" not in self.permissions:
-            raise HTTPException(403, LOCAL_ONLY)
         if body.keys() - model.model_fields.keys():
             raise ValueError
         if action == "vk/import" and body.keys() != {"source", "records"}:
             raise ValueError
         values = {"data": model.model_validate(body)}
+        if (action == "interests" and "categories" not in self.permissions
+                and family_category.is_nsfw(values["data"].model_dump())):
+            raise HTTPException(403, LOCAL_ONLY)
         if action.startswith("interest/"):
             values["action"] = action.split("/")[1]
         return endpoint, values

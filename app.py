@@ -17,7 +17,7 @@ from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field
 
-from domain import Settings, Shop, now, norm, accepts, score, digest
+from domain import Settings, Shop, now, norm, score, digest
 from worker import Worker, config
 import storage as s
 from library_state import Projection
@@ -25,6 +25,7 @@ import reposts
 import collection_sources
 import sale_policy
 import families
+import family_category
 import notifications
 import telegram_bridge as tg
 import albums
@@ -37,6 +38,7 @@ from tariffs import Tariff, Parcel
 import comparisons
 import watchpilot
 import forum
+import initial_search
 import my_collection
 import edition_checks
 import private_config
@@ -45,6 +47,7 @@ import exchange
 import vk_dataset
 import tg_history
 import nsfw_policy
+import sfw_media
 from connections import bot_routes
 
 ROOT=Path(__file__).parent.resolve()
@@ -60,14 +63,35 @@ class RepostChoice(Action):
     key:str=Field(min_length=1,max_length=200)
 
 
+class InitialRetry(Action):
+    revision:str=Field(min_length=1,max_length=200)
+    version:str=Field(min_length=1,max_length=128)
+    confirm_charge:bool=Field(default=False,strict=True)
+
+
+def journal_jobs(c):
+    jobs=sorted(s.rows(c,'jobs'),key=lambda j:{'В работе':0,'В очереди':1}.get(j['state'],2))
+    visible=[]
+    for index,job in enumerate(jobs):
+        if index>=80 and not (initial_search.applies(job) and job['state'] in initial_search.FAILURES):
+            continue
+        public=initial_search.public_job(c,job)
+        if index<80 or public.get('initial_search',{}).get('manual_retry'):
+            visible.append({k:v for k,v in public.items() if k!='posts'})
+    return visible
+
+
 class NSFWListingDecision(BaseModel):
     lot:str
     decision:Literal['adult','excluded']
+    scope:Literal['variant','family']='variant'
+    version:str
     reason:str=Field(default='',max_length=500)
 
 
 class NSFWDecision(Action):
     decision:Literal['adult','excluded']
+    version:str
     reason:str=Field(default='',max_length=500)
 
 
@@ -231,10 +255,23 @@ def vk_monitor_allowed(c):
     return prefs['active'] and prefs['monitor']
 
 
+def _active_search_results(c, q, statuses=None, *, out=None):
+    """Recheck a saved category search against today's offer and membership."""
+    items = [d for d in q.get('results', []) if sale_policy.active_result(c, d)]
+    if not items:
+        return items
+    if not (family_category.is_nsfw(q) or q.get('sfw_only')):
+        if out is not None:
+            out.update(family_category.search_statuses(c, items, statuses=statuses))
+        return items
+    return family_category.filter_results(c, q, items, statuses=statuses, out=out)
+
+
 def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset()):
     queue=not remote or 'jobs' in permissions
     paths={False:folder/'personal.sqlite',True:folder/'practice.sqlite'}
-    projections={demo:Projection(path,remote) for demo,path in paths.items()}
+    projections={demo:Projection(path,remote,category_actions=not remote or 'write' in permissions)
+                 for demo,path in paths.items()}
     login=qr_auth.build_router(folder) if not remote else None
     @asynccontextmanager
     async def lifespan(app):
@@ -608,14 +645,18 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
             parcels=s.meta(c,'parcel:references',[])
             library,coverage_sources,routing=projections[demo].read(c,shops,fx,parcels)
             searches=public('searches')
-            for search in searches:
-                search['results']=[d for d in search.get('results',[]) if sale_policy.active_result(c,d)]
+            statuses=library.category_statuses if searches else {}
             fingerprints={}
             excluded=albums.promotional_frames(folder) if searches else set()
             for search in searches:
-                s.annotate_source_photos(search.get('results',[]))
-                families.annotate_search(c,search.get('results',[]))
-                for item in search.get('results',[]):
+                categories={}
+                search['results']=_active_search_results(c,search,statuses,out=categories)
+                families.annotate_search(c,search['results'],categories=categories)
+                s.annotate_source_photos(search['results'])
+                if search.get('sfw_only'):
+                    photos=sfw_media.urls(c,search['results'],folder=folder,excluded=excluded)
+                    for item in search['results']:sfw_media.restrict(item,photos[item['lot']])
+                for item in search['results']:
                     s.annotate_gallery_media(c,item,folder,excluded,fingerprints)
                     edition_checks.annotate(item)
                     item['costs']=__import__('tariffs').describe(item,shops)
@@ -655,9 +696,11 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
                       alerts=not demo and os.getenv('FIGURES_HUB_ALERTS')=='1' and not s.meta(c,'notifications:hold',False),
                       notificationsHeld=not demo and s.meta(c,'notifications:hold',False),notificationSettings=notifications.report(c),forum=forum.report(c,routing=routing) if not demo else None,stats=stats,
                       limit=budget.daily_cap(c),schedule=schedule.read(c),ceiling=budget.caps()[0],error=s.meta(c,'tg_error','')),
+                    categoryVersions=library.category_versions,
+                    sfwMedia=library.sfw_media,
                     shops=shops,reports=public('reports'),interests=interests,searches=searches,
                     jobCounts={r[0]:r[1] for r in c.execute("SELECT json_extract(value,'$.state'), count(*) FROM records WHERE kind='jobs' GROUP BY 1")},
-                    jobs=[{k:v for k,v in j.items() if k!='posts'} for j in sorted(s.rows(c,'jobs'),key=lambda j:{'В работе':0,'В очереди':1}.get(j['state'],2))[:80]],notices=events,library=library,
+                    jobs=journal_jobs(c),notices=events,library=library,
                     pendingFavorites=pending_favorites(c) if not demo else [],
                     familyRedirects=families.redirect_map(c),collection=my_collection.report(c))
         if remote or request is None:
@@ -720,8 +763,12 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
                 Item.model_validate(dict(item,**fields))
             except ValueError:
                 raise HTTPException(422,'Проверьте параметры упаковки.') from None
-            new=stores.reprice_item(dict(item,**fields,parcel_evidence=data.evidence,parcel_locked=True),s.rows(c,'shops'))
-            s.store_item(c,new)
+            try:
+                new=stores.reprice_item(dict(item,**fields,parcel_evidence=data.evidence,parcel_locked=True),s.rows(c,'shops'))
+                new['shop_id']=item.get('shop_id')
+                s.store_repriced(c,item,new,parcel=True)
+            except ValueError as exc:
+                raise HTTPException(409,str(exc)) from None
             s.refresh_listing_links(c,new)
         return {'ok':True}
 
@@ -730,6 +777,7 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
         with s.db(paths[demo]) as c:
             try:
                 s.assign_photos(c,data.lot,data.version,data.positions)
+                sfw_media.remember_binding(c,data.lot)
             except ValueError as exc:
                 raise HTTPException(422,str(exc)) from None
         return {'ok':True}
@@ -866,15 +914,18 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
             q=dict(data.model_dump(),revision=uuid4().hex,paused=False,created=now(),gaps=[])
             if data.id:
                 previous=s.get(c,'interests',data.id)
-                if remote and previous['kind']=='NSFW' and 'categories' not in permissions:
+                if remote and family_category.is_nsfw(previous) and 'categories' not in permissions:
                     raise HTTPException(403,'Настройка NSFW доступна на ПК.')
                 q.update(paused=previous['paused'],created=previous['created'])
+                if (previous.get('repost_pending') and previous['kind']==q['kind']
+                        and norm(previous['query'])==norm(q['query'])):
+                    q['repost_pending']=True
                 if previous['query']==q['query'] and previous['kind']==q['kind']:
                     for field in ('thread_id','canonical','franchise','sfw_only','excluded_editions','nsfw_confirmed_only','nsfw_vk_until_release','strict_character_aliases'):
                         if field in previous:
                             q[field]=previous[field]
                 c.execute("UPDATE notices SET status='Отменено' WHERE interest=? AND status='Ожидает'",(data.id,))
-            if remote and q['kind']=='NSFW' and 'categories' not in permissions:
+            if remote and family_category.is_nsfw(q) and 'categories' not in permissions:
                 raise HTTPException(403,'Настройка NSFW доступна на ПК.')
             if q['kind']=='NSFW' and not demo:q.update(nsfw_confirmed_only=True,nsfw_vk_until_release=True)
             q['id']=s.save(c,'interests',q)
@@ -892,12 +943,24 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
 
     @app.get('/api/nsfw/reviews')
     def nsfw_reviews(demo:bool=False,review:int|None=None):
-        with s.db(paths[demo],read_only=True) as c:return nsfw_policy.pending(c,review=review)
+        with s.db(paths[demo],read_only=True) as c:
+            pending=nsfw_policy.pending(c,review=review)
+            if pending['items']:
+                versions=nsfw_policy.decision_versions(c,reviews={row['id'] for row in pending['items']})
+                for row in pending['items']:row['version']=versions[row['id']]
+            return pending
+
+    def check_category_version(expected,actual):
+        if not actual or expected!=actual:
+            raise HTTPException(409,'Состав, фотографии или решение изменились. Обновите страницу и проверьте карточку заново.')
 
 
     @app.post('/api/nsfw/review')
     def nsfw_review(data:NSFWDecision,demo:bool=False):
         with s.db(paths[demo]) as c:
+            check_category_version(data.version,nsfw_policy.decision_versions(c,reviews={data.id}).get(data.id))
+            if s.get(c,nsfw_policy.REVIEW_KIND,data.id)['state']!='pending':
+                raise HTTPException(409,'Сверка уже завершена. Обновите страницу.')
             try:return nsfw_policy.decide(c,data.id,data.decision,data.reason)
             except ValueError as exc:raise HTTPException(422,str(exc)) from None
 
@@ -905,20 +968,47 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
     @app.post('/api/nsfw/listing')
     def nsfw_listing(data:NSFWListingDecision,demo:bool=False):
         with s.db(paths[demo]) as c:
-            try:return nsfw_policy.decide_listing(c,data.lot,data.decision,data.reason)
+            check_category_version(data.version,nsfw_policy.decision_versions(c,lots={data.lot}).get(data.lot))
+            decide=nsfw_policy.decide_family if data.scope=='family' else nsfw_policy.decide_listing
+            try:return decide(c,data.lot,data.decision,data.reason)
             except ValueError as exc:raise HTTPException(422,str(exc)) from None
 
+
+    @app.post('/api/jobs/retry-initial')
+    def retry_initial(data:InitialRetry,demo:bool=False):
+        if not queue:
+            raise HTTPException(403,'Действие требует права запускать задания.')
+        with s.db(paths[demo]) as c:
+            if remote and 'categories' not in permissions:
+                try:
+                    job=s.get(c,'jobs',data.id)
+                    if initial_search.applies(job) and family_category.is_nsfw(s.get(c,'interests',job['target'])):
+                        raise HTTPException(403,'Действие доступно на ПК.')
+                except LookupError:
+                    raise HTTPException(409,'Задание уже недоступно.') from None
+            try:
+                number=initial_search.retry(c,data.id,data.revision,data.version,confirm_charge=data.confirm_charge)
+            except ValueError as exc:
+                raise HTTPException(409,str(exc)) from None
+            return {'id':number}
 
     @app.post("/api/interest/{action}")
     def update(action:Literal['remove','pause','refresh','more'],data:Action,demo:bool=False):
         with s.db(paths[demo]) as c:
             q=s.get(c,'interests',data.id)
             if remote and ((not queue and action in ('refresh','more')) or
-                           (q['kind']=='NSFW' and 'categories' not in permissions)):
+                           (family_category.is_nsfw(q) and 'categories' not in permissions)):
                 raise HTTPException(403,'Действие доступно на ПК.')
+            if action=='pause' and q['paused'] and q.get('repost_pending'):
+                import forum_inbox
+                if forum_inbox.awaiting_choice(c,q['id'],include_edited=True):
+                    raise HTTPException(409,'Сначала выберите версию в избранном или уберите репост.')
+                q.pop('repost_pending')
             if action in ("refresh","more"):
                 if q['paused']:
                     raise HTTPException(409,"Сначала возобновите интерес")
+                if initial_search.blocked(c,q):
+                    raise HTTPException(409,'Первый поиск не завершён. Откройте задание в журнале для восстановления.')
                 if q['kind']=='NSFW' and not demo:
                     tg_history.start(c,q,uuid4().hex)
                 else:s.enqueue(c,'interests',data.id,action)
@@ -944,11 +1034,17 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
         with s.db(paths[demo]) as c:
             q=dict(data.model_dump(),id=0,notify=False,revision=uuid4().hex,created=now(),gaps=[])
             q['results']=[]
+            adult=family_category.is_nsfw(q)
+            statuses=family_category.project(c,active_only=True) if adult or q.get('sfw_only') else {}
+            rule=collection_sources.policy(c)
             for row in c.execute('SELECT value FROM listings'):
                 d=json.loads(row[0])
-                if not sale_policy.supported(d) or sale_policy.bulk_excluded_item(c,d):continue
-                rank=score(q,d)
-                if rank and accepts(q,d) and s.within(q,d):
+                if d.get('source_superseded') or not collection_sources.allows(rule,d) or not sale_policy.active_result(c,d):continue
+                d.pop('family_nsfw_status',None)
+                rank=100 if adult else score(q,d)
+                if not rank:continue
+                current=edition_checks.annotate(dict(d)) if adult or q.get('sfw_only') else d
+                if family_category.accepts_projected(q,current,statuses) and s.within(q,current):
                     q['results'].append(dict(d,rank=rank))
             n=s.save(c,'searches',q)
             if queue:s.enqueue(c,'searches',n)
@@ -965,19 +1061,28 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
     @app.post("/api/save")
     def pin_result(data:Add,demo:bool=False):
         with s.db(paths[demo]) as c:
-            matches=[d for d in s.get(c,'searches',data.id)['results'] if d['key']==data.key and sale_policy.active_result(c,d)]
+            search=s.get(c,'searches',data.id)
+            matches=[d for d in _active_search_results(c,search) if d['key']==data.key]
             if not matches:
                 raise LookupError()
             rule=collection_sources.policy(c)
+            added=False
             for d in matches:
                 if not c.execute('SELECT 1 FROM listings WHERE lot=?',(d['lot'],)).fetchone():
                     if not collection_sources.allows(rule,d):
                         raise HTTPException(409,'Источник доступен только для справки.')
+                    d.pop('family_nsfw_status',None)
                     s.store_item(c,stores.reprice_item(d,s.rows(c,'shops')))
+                    added=True
                     files=[v.removeprefix('/api/media/') for v in d.get('photos',[]) if
                            v.startswith('/api/media/') and albums.FILE.fullmatch(v.removeprefix('/api/media/'))]
                     if files:
                         albums.attach(c,d['lot'],files)
+            # A new listing may join an existing release when it is stored.
+            # Roll back the whole pin if its effective category no longer qualifies.
+            if added and (family_category.is_nsfw(search) or search.get('sfw_only')):
+                if len(family_category.filter_results(c,search,matches))!=len(matches):
+                    raise HTTPException(409,'Категория или условия предложения изменились. Обновите поиск.')
             c.execute("UPDATE editions SET manual=1 WHERE key=?",(data.key,))
         return {"ok":True}
 

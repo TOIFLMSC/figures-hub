@@ -7,9 +7,9 @@ import sqlite3
 import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
 import family_live_review
-import manual_review
 import nightly_review
 import nightly_family_forecasts
+import review_questions
 import storage
 
 
@@ -23,47 +23,33 @@ def open_families(audit):
 
 
 def live_controls(c, audit, specs, known, *, versioned=False):
-    """Keep signed controls separate from ordinary owner decisions."""
-    families, _ = open_families(audit)
-    reserved = {rid for row in families for rid in row.get('review_ids', [])}
-    reserved_cases,reserved_reviews,_=nightly_review.reserved(c)
-    reserved_reviews.update(nightly_family_forecasts.reserved_family_rows(audit)[1])
-    active = {}
-    number = 0
-    for plan in nightly_review.active_plans(c):
-        for group in plan['groups']:
-            number += 1
-            state = storage.meta(c, 'review-batch-result:'+group['id'], {}).get('state')
-            if state in nightly_review.TERMINAL:
-                continue
-            for card in nightly_review.sample_cards(group, specs, number):
-                if card.get('review_id') not in reserved:
-                    active[card['id']] = card
-    answered = {row[0] for row in c.execute('''SELECT a.case_id FROM duplicate_review_answers a
-        LEFT JOIN duplicate_review_derived d ON a.case_id=d.case_id
-        WHERE d.kind IS NULL OR d.kind!='transitive' OR a.status='applied' ''')}
-    priorities=queue.ReviewPriorities(c)
-    manual=manual_review.current(c,specs,reserved_cases,reserved_reviews,answered=answered,priorities=priorities)
-    records=nightly_review.registry(c).get('manual_queue',{})
+    """Present the same owner questions as the heartbeat, with a legacy display filter."""
+    audit.row_factory = sqlite3.Row
+    audit.execute('BEGIN')
+    reserved = nightly_family_forecasts.reserved_family_rows(audit)[1]
+    index = review_questions.build(c, dict(cases=list(specs.values())), family_reserved=reserved)
+    records = nightly_review.registry(c).get('manual_queue', {})
+    available = sorted(index.cards, key=lambda cid: index.questions[cid]['priority'])
     if not versioned:
-        manual={cid:spec for cid,spec in manual.items() if not records[cid].get('shared')}
-    ordinary=manual_review.ordinary(c,specs,reserved_cases | answered | records.keys(),
-                                    reserved_reviews,priorities) if versioned else {}
-    visible = known | active.keys() | manual.keys() | ordinary.keys()
-    archived = queue.archived_cases(c, [specs[cid] for cid in visible if cid in specs],priorities)
-    available=sorted([*active.values(),*manual.values(),*ordinary.values()],key=priorities.case)
-    revisions={cid:manual_review.revision(records[cid]) for cid in manual if cid not in archived}
-    revisions.update({cid:manual_review.ordinary_revision(spec) for cid,spec in ordinary.items()})
-    refresh={cid for cid,rev in revisions.items() if versioned and cid+'@'+rev not in known}
-    banners={cid:spec['html'].split('<div class="pilot-proposal">',1)[1].split('</div>',1)[0]
-             for cid,spec in active.items() if cid in known and '<div class="pilot-proposal">' in spec['html']}
-    return dict(controls=[cid for cid in sorted(active,key=lambda cid:priorities.case(active[cid])) if cid not in archived],control_banners=banners,
-                manual=[spec['id'] for spec in available if spec['id'] not in archived and spec['id'] in revisions],
-                priorities={cid:priorities.case(specs[cid]) for cid in visible if cid in specs},
-                manual_revisions=revisions,
-                archived=sorted(archived),
-                cases=queue.live_offer_rows(c,[spec for spec in available if spec['id'] not in archived | answered
-                                              and (spec['id'] not in known or spec['id'] in refresh)]))
+        available = [cid for cid in available if index.questions[cid]['route'] != 'ordinary'
+                     and not records.get(cid, {}).get('shared')]
+    controls = [cid for cid in available if index.questions[cid]['route'] == 'control']
+    manual = [cid for cid in available if cid in index.manual_revisions]
+    revisions = {cid: index.manual_revisions[cid] for cid in manual}
+    question_revisions = {cid: index.questions[cid]['revision'] for cid in available}
+    refresh = {cid for cid, rev in revisions.items() if versioned and cid+'@'+rev not in known}
+    if versioned:
+        refresh.update(cid for cid, rev in question_revisions.items()
+                       if cid+'#'+rev not in known and any(key.startswith(cid+'#') for key in known))
+    banners = {cid: index.cards[cid]['html'].split('<div class="pilot-proposal">',1)[1].split('</div>',1)[0]
+               for cid in controls if cid in known and '<div class="pilot-proposal">' in index.cards[cid]['html']}
+    visible = known | set(available)
+    return dict(controls=controls, control_banners=banners, manual=manual,
+                priorities={cid:index.questions[cid]['priority'] for cid in visible if cid in specs},
+                manual_revisions=revisions, question_revisions=question_revisions,
+                archived=sorted(index.archived & visible),
+                cases=queue.live_offer_rows(c,[index.cards[cid] for cid in available
+                                              if cid not in known or cid in refresh]))
 
 
 def current_cases(data, controls, c, audit, pilots):

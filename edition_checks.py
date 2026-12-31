@@ -96,24 +96,77 @@ def incompatible(a,b):
         return True
     if a.get('height_cm') and b.get('height_cm') and abs(a['height_cm']-b['height_cm'])>0.5:
         return True
-    return False
+    from shared_gallery_resolution import conflicting_product_codes
+    if not conflicting_product_codes((a,b)):
+        return False
+    # Replaying the exact same lot cannot resolve a conflict inside the
+    # publication, but must not split this lot into a second product either.
+    return not (a.get('lot') and a.get('url') and all(a.get(k)==b.get(k) for k in (
+        'lot','key','url','vendor','shop_id','source_fingerprint','evidence','tags',
+        'name','variant','character','franchise','price','deposit','currency','status')))
 
 
-def identity(a,b):
-    if incompatible(a,b):
-        return ''
-    if a.get('jan') and a['jan']==b.get('jan'):
-        return 'JAN'
-    if not all(a.get(k) and b.get(k) for k in ('maker','height_cm','scale','character','franchise')):
-        return ''
-    if a.get('nsfw')!=b.get('nsfw') or not all(parts(a[k]) & parts(b[k]) for k in ('character','franchise')):
-        return ''
+def category_differs(a, b):
+    return (bool(a.get('nsfw')), a.get('nsfw_status') or '') != (
+        bool(b.get('nsfw')), b.get('nsfw_status') or '')
+
+
+def same_variant(a, b):
+    """Independent commercial proof for linking differently classified offers."""
+    import families
+    import nsfw_policy
+    from shared_gallery_resolution import conflicting_product_codes
+
+    if not a.get('url') or not b.get('url') or a['url'] == b['url']:
+        return False
+    if a.get('source_fingerprint') and a['source_fingerprint'] == b.get('source_fingerprint'):
+        return False
+    if any(d.get('identity_ambiguous') or d.get('source_superseded') or d.get('source_replaced')
+           or d.get('source_disabled') or d.get('source_bulk_unattributed')
+           or d.get('nsfw_status') == 'review' or nsfw_policy.explicit_age_conflict(d)
+           or d.get('photo_scope') == 'shared' for d in (a, b)):
+        return False
+    if incompatible(a, b) or conflicting_product_codes((a, b)):
+        return False
+    if not all(a.get(k) and b.get(k) for k in ('maker', 'character', 'franchise', 'scale', 'height_cm')):
+        return False
+    if (a['height_cm'] != b['height_cm'] or not same_post_characters(a['character'], b['character'])
+            or norm(a['franchise']) != norm(b['franchise'])
+            or families.producer_identity(a) != families.producer_identity(b)):
+        return False
+    if any((a.get(k) or '').strip().casefold() != (b.get(k) or '').strip().casefold()
+           for k in ('variant', 'model_family')):
+        return False
+    article_a, article_b = nsfw_policy.article_number(a), nsfw_policy.article_number(b)
+    if article_a and article_b and article_a != article_b:
+        return False
+    if not _same_description(a, b):
+        return False
+    # Bare titles still need the normal independent JAN or trusted photo proof.
+    return True
+
+
+def _same_description(a, b):
     def version(d):
         name=' '+norm(d['name'])+' '
         for token in sorted(parts(d['character'])|parts(d['franchise'])|{norm(d['maker'])},key=len,reverse=True):
             name=name.replace(' '+token+' ',' ')
         return re.sub(r'\b(?:ver|version|версия)\b','',name).strip()
-    if version(a)==version(b) and ('+' in a['name'])==('+' in b['name']):
+    return version(a)==version(b) and ('+' in a['name'])==('+' in b['name'])
+
+
+def identity(a,b):
+    if incompatible(a,b):
+        return ''
+    if category_differs(a,b) and not same_variant(a,b):
+        return ''
+    if a.get('jan') and a['jan']==b.get('jan'):
+        return 'JAN'
+    if not all(a.get(k) and b.get(k) for k in ('maker','height_cm','scale','character','franchise')):
+        return ''
+    if not all(parts(a[k]) & parts(b[k]) for k in ('character','franchise')):
+        return ''
+    if _same_description(a,b):
         return 'Производитель, персонаж, версия, масштаб и высота'
     return ''
 
@@ -382,6 +435,134 @@ def _separated(c,first,second):
         c,[families.membership(c,k)['family'] for k in keys])
 
 
+def same_single_post(a, b):
+    """Compare a complete single-product headline and its detailed extraction."""
+    import nsfw_policy
+    from shared_gallery_resolution import conflicting_product_codes
+    if post_heading(a) == post_heading(b):
+        return False
+    heading, offer = (a, b) if post_heading(a) else (b, a)
+    if any(d.get('variant') or not d.get('source_photo_count') or not d.get('scale')
+           or not d.get('height_cm') or not d.get('vendor') or not d.get('source_url')
+           or nsfw_policy.explicit_age_conflict(d) for d in (a, b)):
+        return False
+    if norm(a['vendor']) != norm(b['vendor']) or a['source_url'] != b['source_url']:
+        return False
+    if any(a.get(k) != b.get(k) for k in ('price', 'deposit', 'scale', 'height_cm',
+                                           'source_photo_count', 'gallery_urls')):
+        return False
+    if any((a.get(k) or '') != (b.get(k) or '') for k in ('image', 'expected_by')):
+        return False
+    if conflicting_product_codes((a, b)) or dispatch_origin(a) != dispatch_origin(b):
+        return False
+    if not same_post_characters(a.get('character'), b.get('character')):
+        return False
+    # The shorter title must be the complete common suffix, not a sequel or side story.
+    first, second = sorted((norm(a.get('franchise', '')), norm(b.get('franchise', ''))), key=len)
+    if not first or (first != second and not second.endswith(' ' + first)):
+        return False
+    # Check both headings. Additional words in the detailed title can denote a paid option.
+    allowed = set(norm(offer['scale']).split())
+    for field in ('character', 'franchise', 'maker'):
+        allowed.update(norm(offer.get(field, '')).split())
+    if set(norm(offer['name']).split()) - allowed or re.search(r'[+|&]', offer['name']):
+        return False
+    if any(d.get('nsfw_status') == 'excluded' for d in (a, b)):
+        return False
+    # Category decisions are checked independently before reusing an existing lot.
+    return same_post_reparse(dict(heading, nsfw=offer.get('nsfw'),
+                                  nsfw_status=offer.get('nsfw_status')), offer)
+
+
+def single_post_protected(c, d, old):
+    """Check independent owner decisions before applying a commercial match."""
+    import nsfw_policy
+    from storage import meta
+    from domain import Item
+    d = d if d.get('key') and d.get('lot') else Item.model_validate(d).normalized()
+    old = old if old.get('key') and old.get('lot') else Item.model_validate(old).normalized()
+    keys = sorted((d['key'], old['key']))
+    if (_separated(c, *keys) or c.execute(
+            "SELECT 1 FROM duplicate_feedback WHERE left_key=? AND right_key=? AND decision!='same'", keys).fetchone()
+            or any(meta(c, 'edition:ambiguous:' + key) for key in keys)
+            or any(meta(c, 'manual-edition:' + item['lot']) for item in (old, d))
+            or any(meta(c, prefix + nsfw_policy.identity(item)) for item in (d, old)
+                   for prefix in ('nsfw:veto:', 'nsfw:conflict:', 'nsfw:model-feedback:'))):
+        return True
+    # A decision on either representation must not be silently moved to a
+    # different identity or overwrite a distinct prior response.
+    return any(meta(c, prefix + nsfw_policy.identity(d)) for prefix in ('nsfw:feedback:', 'nsfw:review:')) and any(
+        meta(c, prefix + nsfw_policy.identity(old)) for prefix in ('nsfw:feedback:', 'nsfw:review:'))
+
+
+def single_post_disagreement(d, old):
+    """A repeated reading of the same revision may contradict prior commercial facts."""
+    import nsfw_policy
+    from local_extract import article_codes
+    if (d.get('url') != old.get('url') or not d.get('source_fingerprint')
+            or d['source_fingerprint'] != old.get('source_fingerprint')
+            or not d.get('shop_id') or d['shop_id'] != old.get('shop_id')
+            or nsfw_policy.identity(d) != nsfw_policy.identity(old)):
+        return False
+    route, previous_route = dispatch_origin(d), dispatch_origin(old)
+    if (d.get('variant') or old.get('variant')) and not (route and route == previous_route):
+        return False
+    if (nsfw_policy.explicit_age_conflict(d) or len(article_codes(d) | article_codes(old)) > 1
+            or incompatible(d, old)):
+        return True
+    # Separate routes have independent terms. Within a route only the price
+    # may change without a new publication revision.
+    if route and previous_route and route != previous_route:
+        return False
+    if any(d.get(k) != old.get(k) for k in ('currency', 'deposit')):
+        return True
+    # A previously archived legacy headline may be restored as a live quote.
+    if d.get('status') != old.get('status') and not (
+            old.get('status') == 'archive' and not route and not previous_route
+            and legacy_post(old) and legacy_post(d)):
+        return True
+    if route and route == previous_route:
+        return False
+    return d.get('price') != old.get('price') and {d.get('price'), old.get('price')} != stock_prices(old)
+
+
+def resolve_single_post(c, d, rows):
+    """Reuse the first lot only when there is exactly one current, compatible offer."""
+    import nsfw_policy
+    from storage import meta
+    if any(single_post_disagreement(d, old) for old in rows):
+        d.update(identity_ambiguous=True, identity_issue='Различаются условия, артикул или возрастные сведения публикации.')
+        return True
+    if d.get('variant') or not d.get('source_photo_count'):
+        return False
+    candidates = [old for old in rows if not old.get('variant') and old.get('source_photo_count')
+                  and post_heading(old) != post_heading(d)
+                  and same_post_characters(old.get('character'), d.get('character'))]
+    if not candidates:
+        return False
+    old = candidates[0]
+    if len(rows) != 1 or not same_single_post(d, old):
+        d.update(identity_ambiguous=True, identity_issue='Сверьте редакцию, продавца, параметры и состав предложения.')
+        return True
+    if single_post_protected(c, d, old):
+        d.update(identity_ambiguous=True, identity_issue='Есть отдельное решение по товару или категории. Нужна сверка.')
+        return True
+    # Keep the original lot. A review already recorded against the headline
+    # also fixes its identity, so a later extraction cannot orphan the answer.
+    detail = old if post_heading(d) else d
+    old_identity = nsfw_policy.identity(old)
+    protected = any(meta(c, prefix + old_identity) for prefix in ('nsfw:feedback:', 'nsfw:review:'))
+    current = dict(old if protected else detail, key=old['key'], lot=old['lot'])
+    if not protected and not post_heading(d):
+        current['post_original_key'] = d['key']
+    if protected and not old.get('nsfw_status') and d.get('nsfw_status'):
+        current.update(nsfw=d.get('nsfw'), nsfw_status=d.get('nsfw_status'), nsfw_reason=d.get('nsfw_reason'))
+    if old.get('nsfw_status') or old.get('nsfw'):
+        current.update(nsfw=old.get('nsfw'), nsfw_status=old.get('nsfw_status'), nsfw_reason=old.get('nsfw_reason'))
+    d.update(current, matched_by='Одна публикация и подтверждённая комплектация')
+    return True
+
+
 def resolve(c,d,extra=()):
     """A resolved key keeps stable edition links even if sellers spell a name differently."""
     from storage import meta,remember
@@ -411,6 +592,15 @@ def resolve(c,d,extra=()):
     rows.extend(dict(row) for row in extra if not row.get('source_disabled') and not sale_policy.source_disabled(c,row.get('url')))
     if d.get('source_fingerprint') and d.get('shop_id') and not ambiguous:
         same_url=[other for other in rows if other['url']==d['url'] and not other.get('source_superseded')]
+        if not same_url:
+            import nsfw_policy
+            reviewed = nsfw_policy.single_post_review(c, d)
+            if reviewed:
+                for field in ('name', 'character', 'franchise', 'maker', 'scale', 'variant', 'evidence', 'tags'):
+                    d[field] = reviewed[field]
+                d.update(nsfw_policy.apply_feedback(c, d))
+        if resolve_single_post(c, d, same_url):
+            return d
         if not any(other.get('lot')==d['lot'] for other in same_url):
             equivalent=[other for other in same_url if other.get('lot') and repeated_import(d,other)]
             if len(equivalent)==1:
@@ -465,12 +655,19 @@ def resolve(c,d,extra=()):
         if incompatible(d,other):
             conflicts.add(other['key'])
             continue
+        # Cross-category matches belong in the family layer. Reusing another
+        # edition here could also reuse its lot on the next import.
+        if category_differs(d,other):
+            continue
         reason=identity(d,other)
         if reason:
             candidates[other['key']]=reason
     valid={k:r for k,r in candidates.items() if k not in conflicts}
     if key in conflicts:
-        key=digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'),sku) if sku else digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'))
+        from local_extract import article_codes
+        codes=sorted(code.casefold() for code in article_codes(d))
+        discriminator=sku or ('|'.join(codes) if codes else '')
+        key=digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'),discriminator) if discriminator else digest(original,d.get('jan'),d.get('height_cm'),d.get('variant'))
     exact={k for k,v in valid.items() if v=='JAN'}
     keys=exact or set(valid)
     if len(keys)==1 and (not ambiguous or exact) and not any(other['key']==key for other in rows):

@@ -24,6 +24,8 @@ import local_extract
 import vk_bridge
 import exchange
 import feed_queue
+import feed_composition
+import initial_search
 import catalog_bridge
 import collection_sources
 import sale_policy
@@ -116,6 +118,47 @@ def tg_only(entries):
     return list(dict.fromkeys(x["url"] for x in entries if x["url"].startswith('https://t.me/')))
 
 
+def prepare_composition(c,post,items,targets,shops,*,reviews,files=()):
+    import nsfw_policy
+    offers=[]
+    age_conflict=nsfw_policy.explicit_age_conflict(dict(nsfw_reason=post['text']))
+    for item in items:
+        if not sale_policy.active_result(c,item) or nsfw_policy.duplicate_promotion(c,item):continue
+        if sale_policy.replaced_heading(c,item,post):continue
+        if age_conflict and (item.get('nsfw') or item.get('nsfw_status')=='review'):
+            item=dict(item,nsfw=False,nsfw_status='review',nsfw_reason='В публикации есть указание на несовершеннолетний возраст.')
+        item=nsfw_policy.apply_feedback(c,nsfw_policy.apply_source_prior(c,item,post),post)
+        offers.append(stores.prepare(reuse_catalog_identity(c,item),shops))
+    report=feed_composition.stage(c,post,offers,targets)
+    if not report or feed_composition.protect_existing(c,post,report):
+        return report,[]
+    if reviews:
+        for item in offers:
+            if item.get('_recovered') and item.get('nsfw_status')=='review' and not item.get('nsfw_reason'):
+                continue
+            single=len(items)==len(offers)==1 and item.get('nsfw_status')=='review' and post.get('targets')
+            previous=nsfw_policy.existing_offer(c,item) if single else None
+            number=nsfw_policy.remember_review(c,item,post)
+            if number and single:
+                feed_composition.defer(c,post,report,item,targets,number,files,
+                                       suspended_lot=previous['lot'] if previous and nsfw_policy.confirmed(previous) else None)
+    allowed=feed_composition.admissible(c,offers)
+    return report,[item for item in allowed if item.get('nsfw_status')!='review'
+                   and (not item.get('nsfw') or nsfw_policy.confirmed(item))]
+
+
+def _recover_feed_quotes(source_by_post, items):
+    # Quote recovery needs the revision of the exact text sent for extraction.
+    for index, item in enumerate(items):
+        post = source_by_post.get(item['url'])
+        if post and not item.get('source_fingerprint'):
+            items[index] = dict(item, source_fingerprint=s.digest(post['text']))
+    original_count = len(items)
+    local_extract.recover_quotes(source_by_post, items)
+    for item in items[original_count:]:
+        item['_recovered'] = True
+
+
 def run_shared_feed(path,job,shops,demo=False,direct=False):
     """Parse each distinct publication, then apply each interest's local filters."""
     rebuilding=bool(job.get('rebuild_generation'))
@@ -125,6 +168,7 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
     prior_count=job.get('count',0)
     pending=[]
     parsed={}
+    cached=set()
     import vk_dataset,nsfw_policy,sale_policy
     with s.db(path,read_only=True) as c:
         rule=collection_sources.policy(c)
@@ -134,8 +178,14 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
             posts.sort(key=lambda p:priorities.get(p['url'].lower(),3))
         bulk_urls={post['url'] for post in posts if sale_policy.bulk_excluded_item(c,post,post) and not sale_policy.bulk_source_protected(c,post['url'])}
         adult_targets={post['url'] for post in posts if any(q.get('nsfw_confirmed_only') for q in feed_queue.current_targets(c,post))}
+        if not rebuilding:
+            cached={post['url'] for post in posts if post['url'] in adult_targets and
+                    feed_composition.reusable(c,post,feed_queue.current_targets(c,post))}
     extracted={}
     for post in posts:
+        if post['url'] in cached:
+            parsed[post['url']]=[]
+            continue
         if post['url'] in bulk_urls or sale_policy.preview_post(post) or sale_policy.mixed_sale_reason(post):
             parsed[post['url']]=[]
             continue
@@ -156,15 +206,14 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
             pending.append(post)
     def commit(batch,items):
         attached={}
-        if rebuilding:
-            invalid_urls=set()
-            for item in items:
-                try:Item.model_validate(item)
-                except ValueError:invalid_urls.add(item['url'])
-            if invalid_urls:
-                gaps.extend(url+' · Некорректная позиция; разбор публикации повторится.' for url in sorted(invalid_urls))
-                batch=[post for post in batch if post['url'] not in invalid_urls]
-                items=[item for item in items if item['url'] not in invalid_urls]
+        invalid_urls=set()
+        for item in items:
+            try:Item.model_validate(item)
+            except ValueError:invalid_urls.add(item['url'])
+        if invalid_urls:
+            gaps.extend(url+' · Некорректная позиция; разбор публикации повторится.' for url in sorted(invalid_urls))
+            batch=[post for post in batch if post['url'] not in invalid_urls]
+            items=[item for item in items if item['url'] not in invalid_urls]
         with s.db(path) as c:
             batch=[vk_dataset.enriched_post(c,p) for p in batch]
             source_by_post={p['url']:p for p in batch}
@@ -175,25 +224,19 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
             preserved={p['url'] for p in batch if p['url'] in valid and p['url'] not in excluded
                        and (p['url'] in bulk_urls or sale_policy.mixed_sale_reason(p))}
             valid.difference_update(excluded | preserved)
-            local_extract.recover_quotes(source_by_post,items)
+            _recover_feed_quotes(source_by_post, items)
             classified=[]
             for item in items:
                 if item['url'] not in valid:continue
                 post=source_by_post.get(item['url'])
                 if not sale_policy.supported(item,post) or sale_policy.generic_heading(item) and sale_policy.replaced_heading(c,item,post):continue
                 if nsfw_policy.duplicate_promotion(c,item):continue
-                item=nsfw_policy.apply_feedback(c,nsfw_policy.apply_source_prior(c,item,post),post)
-                if item['url'] in adult_targets:
-                    nsfw_policy.remember_review(c,item,post)
-                    if item.get('nsfw_status')=='review' or item.get('nsfw') and not nsfw_policy.confirmed(item):
-                        continue
                 classified.append(item)
         items=classified
         for item in items:
             post=source_by_post.get(item['url'])
             if not post:
                 continue
-            item['source_fingerprint']=s.digest(post['text'])
             item['source_url']=post['source']
             if post.get('photo_ids'):
                 item['source_photo_count']=len(post['photo_ids'])
@@ -215,6 +258,13 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
             gallery_urls=set()
             for post in batch:
                 targets=feed_queue.current_targets(c,post,latest_shops)
+                if post['url'] in cached:
+                    if feed_composition.reusable(c,post,targets):
+                        processed.add(feed_queue.version_key(post))
+                        keys=feed_composition.read(c,post)['related_keys']
+                        decisions.append(dict(url=post['url'],state='Состав уже подтверждён',
+                                              related_count=len(keys),related_keys=keys))
+                    continue
                 if post['url'] in preserved:
                     processed.add(feed_queue.version_key(post))
                     decisions.append(dict(url=post['url'],state='Сохранены защищённые предложения подборки'))
@@ -222,14 +272,24 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
                 if rebuilding:feed_queue.record_discarded(c,job,post,{str(q['id']):q['revision'] for q in targets})
                 prefs=schedule.read(c)
                 live=not job.get('historical',False) and (direct or prefs['active'] and prefs['monitor'])
-                offers=[stores.prepare(reuse_catalog_identity(c,item),latest_shops)
-                        for item in items if item['url']==post['url']] if targets else []
+                report,offers=None,[]
+                if targets and post['url'] in valid:
+                    report,offers=prepare_composition(c,post,[item for item in items if item['url']==post['url']],
+                        targets,latest_shops,reviews=any(q.get('nsfw_confirmed_only') for q in targets),
+                        files=attached.get(post['url'],()))
+                restricted=bool(targets and post['url'] in valid and report is None and not sale_policy.preview_post(post))
+                incomplete=restricted or feed_composition.incomplete(report)
+                if incomplete:
+                    gaps.append(post['url']+' · Состав не подтверждён полностью. Предыдущие предложения сохранены.')
                 found=set();invalid=0;matched_by_interest={}
+                adult_matches=[]
                 for q in targets:
                     # Broad semantic fallback requires the model to identify this interest.
                     matched,bad=s.transfer(c,'interests',q,offers,semantic='feed',
-                                           live=live,update_tracked=rebuilding)
+                                           live=live and not incomplete,update_tracked=rebuilding and not incomplete)
                     matched_by_interest[q['id']]={d['lot'] for d in matched}
+                    if q.get('nsfw_confirmed_only') and q['kind']=='NSFW':
+                        adult_matches.extend(matched)
                     for d in matched:
                         found.add(d['lot'])
                         if attached.get(d['url']):
@@ -238,13 +298,25 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
                     if bad:
                         gaps.append(f'Некорректных строк: {bad}.')
                         invalid+=bad
+                for d in feed_composition.save_companions(c,post,report,adult_matches):
+                    if attached.get(d['url']):
+                        albums.attach(c,d['lot'],attached[d['url']])
+                        gallery_urls.add(d['url'])
+                report=feed_composition.finish(c,post,report)
+                if report and report['complete'] and report['stored_complete'] is False and found:
+                    gaps.append(post['url']+' · В библиотеке сохранена только часть состава.')
+                    if report['verified_variants']:incomplete=True
+                if incomplete and c.stored_posts:
+                    c.stored_posts.pop(post['url'],None)
                 hits.update(found)
                 if invalid and rebuilding:continue
-                if rebuilding and targets:
+                if rebuilding and incomplete:
+                    job['rebuild_incomplete_composition']=True
+                if rebuilding and targets and not incomplete:
                     s.supersede_source(c,post['url'],s.digest(post['text']))
                     feed_queue.mark_verified(c,post,targets)
                 for q in targets:
-                    if rebuilding:
+                    if rebuilding and not incomplete:
                         confirmed=matched_by_interest[q['id']]
                         for old in c.execute('''SELECT l.value FROM listings l JOIN matches m ON m.lot=l.lot
                             WHERE m.interest=? AND json_extract(l.value,'$.url')=?''',(q['id'],post['url'])).fetchall():
@@ -254,7 +326,9 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
                     s.save(c,'interests',dict(q,checked=now()))
                 processed.add(feed_queue.version_key(post))
                 decisions.append(dict(url=post['url'],state='Добавлено' if found else
-                                      'Пропущено по фильтрам или нет подтверждённого лота'))
+                                      'Пропущено по фильтрам или нет подтверждённого лота',
+                                      related_count=len(report['related']) if report else 0,
+                                      related_keys=report['related_keys'] if report else []))
             hits.difference_update(sale_policy.reconcile_headings(c,gallery_urls))
             hits.difference_update(s.reconcile_post_duplicates(c,gallery_urls))
             if gallery_urls:
@@ -263,7 +337,7 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
             remaining=[p for p in job['posts'] if feed_queue.version_key(p) not in processed]
             state='В работе' if remaining else 'Частично' if gaps else 'Готово'
             update=dict(job,posts=remaining,state=state,decisions=decisions,count=prior_count+len(hits),gaps=gaps)
-            if rebuilding:update['rebuild_coverage_complete']=not remaining
+            if rebuilding:update['rebuild_coverage_complete']=not remaining and not job.get('rebuild_incomplete_composition')
             s.save(c,'jobs',update)
         job['posts']=remaining
     invalid_count=0
@@ -349,7 +423,7 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
                             needs_model=retry,retry=time.time()+(3600 if invalid_count else 300) if retry else 0,
                             gaps=list(dict.fromkeys(gaps)),decisions=decisions,
                             count=prior_count+len(hits),ended=now())
-        if rebuilding:update['rebuild_coverage_complete']=not retry
+        if rebuilding:update['rebuild_coverage_complete']=not retry and not job.get('rebuild_incomplete_composition')
         s.save(c,'jobs',update)
     return True
 
@@ -364,13 +438,16 @@ def retry_busy_job(path,job):
 
 
 def run_job(path,demo=False,feed=None):
+    first_search=None
     with s.db(path) as c:
         prune_feed(c)
         prefs=schedule.read(c)
         if feed:
             pending=s.get(c,'jobs',feed[0]['id'])
         else:
-            runnable=[j for j in reversed(s.rows(c,'jobs')) if j['state']=='В очереди'
+            jobs=s.rows(c,'jobs')
+            initial_search.recover(c,jobs)
+            runnable=[j for j in reversed(jobs) if j['state']=='В очереди'
                 and j.get('retry',0)<=time.time() and (j['mode']!='feed' or j.get('historical') or prefs['active'] and prefs['monitor'])
                 and (j['mode']!='feed' or not j.get('needs_model') or (ai.enabled() and budget.remaining(c)>0))]
             pending=next(iter(review_priority.job_order(c,runnable)),None)
@@ -387,7 +464,10 @@ def run_job(path,demo=False,feed=None):
             except LookupError:
                 q=None
         if kind!='feed' and (not q or q['revision']!=job['revision'] or q.get('paused')):
-            s.save(c,'jobs',dict(job,state='Отменено'))
+            if initial_search.applies(job):
+                initial_search.cancel(c,job)
+            else:
+                s.save(c,'jobs',dict(job,state='Отменено'))
             return True
         rule=collection_sources.policy(c)
         shops=collection_sources.shops(c)
@@ -397,8 +477,13 @@ def run_job(path,demo=False,feed=None):
                 s.save(c,'jobs',dict(job,state='Отменено',gaps=['Нет разрешённых источников.']))
                 return True
             q=selected[0]
-        job['state']='В работе'
-        s.save(c,'jobs',job)
+        if initial_search.applies(job):
+            first_search=initial_search.Search(c,job,q,jobs)
+            if job['state']!='В работе':
+                return True
+        else:
+            job['state']='В работе'
+            s.save(c,'jobs',job)
     if kind=='feed':
         try:
             return run_shared_feed(path,job,shops,demo,direct=feed is not None)
@@ -413,7 +498,6 @@ def run_job(path,demo=False,feed=None):
     processed=[]
     missing=[]
     attachments={}
-    cfg=config(demo)
     mode=job['mode']
     thread=q.get('thread_id')
 
@@ -425,19 +509,30 @@ def run_job(path,demo=False,feed=None):
             current=s.get(c,kind,q['id'])
             if current['revision']!=q['revision'] or current.get('paused'):
                 raise LookupError()
-        try:
-            reply=budget.invoke(path,job,task,body,thread)
-        except RuntimeError as e:
-            job["failed"]=True
-            gaps.append(str(e))
-            return {}
+        if first_search:
+            reply=first_search.invoke(path,task,body,thread)
+        else:
+            try:
+                reply=budget.invoke(path,job,task,body,thread)
+            except RuntimeError as e:
+                job["failed"]=True
+                gaps.append(str(e))
+                return {}
         thread=reply.get("thread_id")
         updates["thread_id"]=thread
-        gaps.extend(reply.get("gaps",[]))
+        if first_search and reply.get('gaps'):
+            gaps.append('Внешний поиск сообщил о неполных данных.')
+        else:
+            gaps.extend(reply.get("gaps",[]))
         return reply
 
     try:
-        if kind=="shops":
+        result=first_search.snapshot.get('result') if first_search else None
+        cfg=config(demo) if result is None else result['config']
+        if result is not None:
+            gaps,updates,items,posts,processed,missing,attachments=(
+                result[key] for key in ('gaps','updates','items','posts','processed','missing','attachments'))
+        elif kind=="shops":
             samples=[]
             for url in tg_only(q['sources']):
                 if cfg['telegram']:
@@ -496,9 +591,8 @@ def run_job(path,demo=False,feed=None):
                     terms.extend(v.strip() for v in franchise.split("/") if v.strip())
                 body.update(aliases=aliases,since=cutoff,sources=links,
                     shops=[{k:shop.get(k) for k in ("name","summary","rules")} for shop in shops],
-                    mode=mode+" · Только подходящие модели. Ищи также по тайтлу "+franchise+
-                    ". Учитывай все ранее найденные издания, не добавляй других героев. Для публикаций без даты не заявляй доступность без свежей проверки."+
-                    (" Ищи исключительно обычные несексуализированные коллекционные фигурки." if q.get("sfw_only") else ""))
+                    mode=mode+" · Учитывай тайтл "+franchise+
+                    " при проверке соответствия запросу. Для публикаций без даты не заявляй доступность без свежей проверки.")
                 posts=[]
                 if mode=="feed":
                     posts=feed[1] if feed else job.get('posts',[])
@@ -529,10 +623,13 @@ def run_job(path,demo=False,feed=None):
                                 except catalog_bridge.CatalogError as exc:
                                     gaps.append(shop['name']+' · '+str(exc))
                     if rule is None and q.get('web',True) and mode!='more' and cfg['codex']:
-                        items.extend(ask("discover",body).get("items",[]))
+                        search_mode=body['mode']+" Только подходящие модели, без других героев."
+                        if q.get("sfw_only"):search_mode+=" Ищи исключительно обычные несексуализированные коллекционные фигурки."
+                        items.extend(ask("discover",dict(body,mode=search_mode)).get("items",[]))
                     elif rule is None and q.get('web',True) and not cfg['codex']:
                         gaps.append("Внешний поиск Codex выключен.")
-                posts=[post for post in posts if collection_sources.allows(rule,post)]
+                posts=[dict(post,source=post.get('source') or post['url'].rsplit('/',1)[0])
+                       for post in posts if collection_sources.allows(rule,post)]
                 # Store only explicit structured seller facts. Ambiguous variants go to AI.
                 pending_posts=[]
                 source_by_post={p['url']:p for p in posts}
@@ -565,11 +662,9 @@ def run_job(path,demo=False,feed=None):
                     items=[item for item in items if (rule is None or item['url'] in source_by_post)
                            and item['url'] not in bulk_urls and not sale_policy.source_disabled(c,item['url'])
                            and sale_policy.supported(item,source_by_post.get(item['url']))]
-                local_extract.recover_quotes(source_by_post,items)
+                _recover_feed_quotes(source_by_post, items)
                 for item in items:
                     post=source_by_post.get(item['url'])
-                    if post:
-                        item['source_fingerprint']=s.digest(post['text'])
                     if post and post.get('source'):
                         item['source_url']=post['source']
                         if post.get('photo_ids'):
@@ -587,8 +682,11 @@ def run_job(path,demo=False,feed=None):
                             item['image']=post['images'][0]
                 if job.get('failed'):
                     updates.pop('offsets',None)
+        if first_search and result is None:
+            first_search.checkpoint(path,dict(config=cfg, gaps=gaps, updates=updates, items=items,
+                posts=posts, processed=processed, missing=missing, attachments=attachments))
         with s.db(path) as c:
-            latest=s.get(c,kind,q["id"])
+            latest=first_search.guard(c) if first_search else s.get(c,kind,q["id"])
             if latest["revision"]!=q["revision"] or latest.get("paused"):
                 raise LookupError()
             if kind=='interests' and posts:
@@ -608,13 +706,46 @@ def run_job(path,demo=False,feed=None):
                     for post in processed:
                         s.remember(c,discovery.seen_key(latest,post),True)
                 current_shops=collection_sources.shops(c)
-                items=[stores.prepare(reuse_catalog_identity(c,d),current_shops) for d in items]
+                reports={}
+                if posts:
+                    by_post={p['url']:[] for p in posts}
+                    direct=[]
+                    for item in items:
+                        if item['url'] in by_post:
+                            by_post[item['url']].append(item)
+                        else:
+                            direct.append(item)
+                    items=[dict(stores.prepare(reuse_catalog_identity(c,d),current_shops),
+                                interest_ids=[latest['id']]) for d in direct]
+                    for post in processed:
+                        url=post['url']
+                        if url in bulk_urls or not feed_queue.is_latest(c,post) or sale_policy.preview_post(post):continue
+                        report,offers=prepare_composition(c,post,by_post[url],[latest],current_shops,
+                            reviews=kind=='interests' and latest.get('nsfw_confirmed_only'))
+                        if not report:continue
+                        reports[url]=(post,report)
+                        if feed_composition.incomplete(report):
+                            gaps.append(url+' · Состав не подтверждён полностью. Предыдущие предложения сохранены.')
+                        for item in offers:
+                            item['interest_ids']=[latest['id']] if item.get('query_match') is True else []
+                            items.append(item)
+                else:
+                    items=[stores.prepare(reuse_catalog_identity(c,d),current_shops) for d in items]
                 if 'aliases' in updates and kind=='interests':
                     s.refresh_links(c,latest)
-                hits,bad=s.transfer(c,kind,latest,items,semantic=not demo,live=mode in ('daily','feed') and not job.get('historical'),
+                hits,bad=s.transfer(c,kind,latest,items,semantic='feed' if posts else not demo,live=mode in ('daily','feed') and not job.get('historical'),
                                     update_tracked=mode=='refresh',fresh_only=mode=='daily')
+                companions=[]
+                for url,(post,report) in reports.items():
+                    matched=[d for d in hits if d['url']==url]
+                    if kind=='interests' and latest['kind']=='NSFW' and latest.get('nsfw_confirmed_only'):
+                        companions.extend(feed_composition.save_companions(c,post,report,matched))
+                    result=feed_composition.finish(c,post,report)
+                    if kind=='interests' and matched and result['stored_complete'] is False:
+                        if c.stored_posts:c.stored_posts.pop(url,None)
+                        gaps.append(url+' · В библиотеке сохранена только часть состава.')
                 if kind=='interests':
-                    for d in hits:
+                    for d in [*hits,*companions]:
                         if attachments.get(d['url']):
                             albums.attach(c,d['lot'],attachments[d['url']])
                     gallery_sources={d['url'] for d in hits if attachments.get(d['url'])}
@@ -640,14 +771,33 @@ def run_job(path,demo=False,feed=None):
                     existing={d['lot']:d for d in latest['results']
                               if sale_policy.active_result(c,d) and (latest['kind']!='Персонаж' or score(latest,d))}
                     if 'aliases' in updates:
+                        current_rule=collection_sources.policy(c)
                         for row in c.execute('SELECT value FROM listings'):
                             d=json.loads(row[0])
-                            if not sale_policy.supported(d) or sale_policy.bulk_excluded_item(c,d):continue
+                            if (d.get('source_superseded') or not collection_sources.allows(current_rule,d)
+                                    or not sale_policy.supported(d) or sale_policy.bulk_excluded_item(c,d)):continue
                             rank=score(latest,d)
                             if rank and accepts(latest,d) and s.within(latest,d):
                                 existing[d['lot']]=dict(d,rank=rank)
                     existing.update({d['lot']:d for d in hits})
-                    latest['results']=list(existing.values())
+                    if latest['kind']=='NSFW' or latest.get('sfw_only'):
+                        import family_category
+                        history={}
+                        projected=family_category.project(c,active_only=True,history=history)
+                        if latest['kind']=='NSFW':
+                            # Include all eligible offers of already proven releases, preserving individual labels.
+                            for row in c.execute('SELECT value FROM listings'):
+                                d=json.loads(row[0])
+                                if projected.get(d['lot'])=='adult' and sale_policy.active_result(c,d) and s.within(latest,d):
+                                    existing[d['lot']]=dict(d,rank=100)
+                        previous={d['lot'] for d in latest['results']}
+                        for lot in previous:
+                            if lot in history:projected[lot]=history[lot]
+                        latest['results']=family_category.filter_results(c,latest,list(existing.values()),statuses=projected)
+                        accepted={d['lot'] for d in latest['results']}
+                        hits=[d for d in hits if d['lot'] in accepted]
+                    else:
+                        latest['results']=list(existing.values())
                 elif mode!='feed' and cfg['codex'] and not job.get('failed'):
                     latest["last_day"]=now()[:10]
             latest.update(checked=now(),gaps=list(dict.fromkeys(gaps)))
@@ -658,9 +808,15 @@ def run_job(path,demo=False,feed=None):
                 if unfinished:
                     job.update(needs_model=True,retry=time.time()+300)
             retry=bool(mode=='feed' and job.get('posts'))
-            s.save(c,'jobs',dict(job,state='В очереди' if retry else 'Частично' if gaps else 'Готово',
-                   gaps=latest['gaps'],count=len(hits),ended=now()))
+            if first_search:
+                first_search.complete(c,'Частично' if gaps else 'Готово',len(hits))
+            else:
+                s.save(c,'jobs',dict(job,state='В очереди' if retry else 'Частично' if gaps else 'Готово',
+                       gaps=latest['gaps'],count=len(hits),ended=now()))
     except Exception as exc:
+        if first_search:
+            first_search.fail(path,exc)
+            return True
         if isinstance(exc,sqlite3.OperationalError) and any(word in str(exc).lower() for word in ('locked','busy')):
             retry_busy_job(path,job)
             return True
@@ -679,7 +835,8 @@ def daily(path):
         if not preferences['active'] or budget.remaining(c)<=0:
             return
         prune_feed(c)
-        active={(j['kind'],j['target']) for j in s.rows(c,'jobs') if j['state'] in ('В очереди','В работе')
+        jobs=s.rows(c,'jobs')
+        active={(j['kind'],j['target']) for j in jobs if j['state'] in ('В очереди','В работе')
                 and (j['mode']!='feed' or preferences['monitor'] and j.get('retry',0)<=time.time())}
         if preferences['store_days']:
             for shop in collection_sources.shops(c):
@@ -692,7 +849,7 @@ def daily(path):
         if active:
             return
         for q in sorted(s.rows(c,'interests'),key=lambda q:(q.get('last_day',''),q['id'])):
-            if q.get('paused') or ('interests',q['id']) in active:
+            if q.get('paused') or ('interests',q['id']) in active or initial_search.blocked(c,q,jobs):
                 continue
             if datetime.now(MOSCOW).hour>=preferences['hour'] and q.get("last_day")!=now()[:10] and q.get('daily_attempt')!=now()[:10]:
                 s.enqueue(c,'interests',q['id'],'daily')
