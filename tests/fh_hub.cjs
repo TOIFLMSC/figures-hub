@@ -168,6 +168,37 @@ async function edit(page, remote) {
   }
 }
 
+async function compactMedia(page) {
+  const path = (hash, extension) => "/api/media/" + hash.repeat(64) + "." + extension;
+  const first = path("0", "jpg"), second = path("a", "webp"), third = path("f", "png");
+  const extra = path("1", "jpg");
+  const payload = {
+    library: [{
+      offers: [{photos: [third, first, third, first + "\n", path("A", "jpg"), path("b", "gif")]}],
+      shared_photos: [first],
+      gallery_cache: {[path("2", "png")]: {nested: [second]}},
+      portrait: third,
+      family_cover: first,
+      note: path("3", "png")
+    }],
+    mediaIds: ["one", "two", "three"],
+    media: {[extra]: "extra"}
+  };
+  const respond = route => route.request().postDataJSON()?.action === "state"
+    ? route.fulfill({json: payload}) : route.fallback();
+  await page.route("**/hub", respond);
+  try {
+    const result = await page.evaluate(() => figuresHub.api("state"));
+    assert.deepEqual(result.media, {[first]: "one", [second]: "two", [third]: "three", [extra]: "extra"});
+    assert.ok(!Object.hasOwn(result, "mediaIds"));
+    payload.mediaIds.pop();
+    await assert.rejects(page.evaluate(() => reload()), /Не удалось загрузить фотографии/);
+    assert.ok(await page.evaluate(() => figuresHub.hasPhoto(document.querySelector(".item img").dataset.photo)));
+  } finally {
+    await page.unroute("**/hub", respond);
+  }
+}
+
 async function backgroundGallery(browser) {
   let data, photos = 0, reuse = false, fail = false, lastBody, failPhoto = false;
   const page = await pageFor(browser, 1280, 850, origin, (request, reply) => {
@@ -265,7 +296,7 @@ async function backgroundGallery(browser) {
   data.revision++;
   data.shops[0].name = "Новый магазин";
   await page.evaluate(() => reload(true));
-  assert.deepEqual(lastBody, {revision: data.revision - 1, reuseLibrary: true});
+  assert.deepEqual(lastBody, {revision: data.revision - 1, reuseLibrary: true, compactMedia: true});
   assert.equal(await page.evaluate(() => state.shops[0].name), "Новый магазин");
   assert.ok(await page.evaluate(() => firstCard === document.querySelector(".item")), "Unrelated update replaced cards");
   data.revision++;
@@ -340,7 +371,7 @@ async function backgroundGallery(browser) {
   const beforeRetry = photos;
   await page.fill("[name=pin]", credentials.pin);
   await page.waitForFunction(() => document.querySelector(".item img")?.naturalWidth, null, {timeout: 3000});
-  assert.deepEqual(lastBody, {});
+  assert.deepEqual(lastBody, {compactMedia: true});
   assert.equal(await page.locator(".photo-next").count(), 0);
   assert.equal(photos, beforeRetry + 2);
   reuse = true;
@@ -350,6 +381,7 @@ async function backgroundGallery(browser) {
   }
   assert.ok(await page.evaluate(() => document.querySelector(".item img")?.naturalWidth));
   assert.equal(photos, beforeRetry + 2);
+  await compactMedia(page);
   await page.click("#devices");
   await page.click("#logout");
   await page.waitForSelector("[name=login]");

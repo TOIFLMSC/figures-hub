@@ -1253,11 +1253,11 @@ def library(c,*,family_ids=None,category_links=None):
     for group in grouped.values():
         sources.setdefault(group['all'][0]['family_id'],[]).extend(group['all'])
     names={url.rsplit('/',1)[-1] for d in by_lot.values() for url in [*d['photos'],*d['gallery_cache'].values()]}
-    fingerprints,details=albums.library_sidecars(folder,names)
+    fingerprints,detail_sources=albums.library_sidecars(folder,names)
     detail_files={}
     for offers in sources.values():
         names=[url.rsplit('/',1)[-1] for d in offers for url in [*d['photos'],*d['gallery_cache'].values()]]
-        index=albums.frame_index(folder,names,fingerprints=fingerprints,detail_files=detail_files,details=details)
+        index=albums.frame_index(folder,names,fingerprints=fingerprints,detail_files=detail_files,detail_sources=detail_sources)
         for d in offers:
             _attach_fingerprints(d,set(d['photos'])|set(d['gallery_cache'].values()),fingerprints)
             d['photo_ids']={url:index[url.rsplit('/',1)[-1]] for url in [*d['photos'],*d['gallery_cache'].values()]

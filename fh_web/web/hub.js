@@ -226,6 +226,32 @@ function confirmAction(label, signal) {
   });
 }
 
+function expandMedia(result) {
+  // Match the server projection: only values under photo fields have grants.
+  const fields = new Set(["photos", "shared_photos", "gallery_cache", "portrait", "family_cover"]);
+  const paths = new Set();
+  function collect(value, image) {
+    if (typeof value === "string") {
+      if (image && /^\/api\/media\/[a-f0-9]{64}\.(?:jpg|png|webp)$/.test(value)) paths.add(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) collect(item, image);
+    } else if (value && typeof value === "object") {
+      for (const key of Object.keys(value)) collect(value[key], image || fields.has(key));
+    }
+  }
+
+  const {library, mediaIds, media} = result;
+  const invalid = new Error("Не удалось загрузить фотографии. Повторите загрузку.");
+  if (!Array.isArray(library) || !Array.isArray(mediaIds) || !media || typeof media !== "object" ||
+      Array.isArray(media) || result.reuseLibrary || result.reuseMedia) throw invalid;
+  collect(library, false);
+  if (paths.size !== mediaIds.length || mediaIds.some(id => typeof id !== "string" || !id)) throw invalid;
+  const sorted = [...paths].sort();
+  if (sorted.some(path => Object.hasOwn(media, path))) throw invalid;
+  sorted.forEach((path, index) => { media[path] = mediaIds[index]; });
+  delete result.mediaIds;
+}
+
 async function hubRequest(action, body = {}) {
   const signal = requests.signal;
   const background = action === "state" && body.background;
@@ -252,6 +278,7 @@ async function hubRequest(action, body = {}) {
     return data;
   }
   if (background) body = revision === undefined ? {} : {revision, reuseLibrary: true};
+  if (action === "state") body = {...body, compactMedia: true};
   const params = {action, body};
   const limit = action === "vk/import" ? 7999800 : 262000;
   if (new TextEncoder().encode(JSON.stringify(params)).length > limit) throw new Error("Слишком большой запрос. Сократите данные.");
@@ -272,6 +299,7 @@ async function hubRequest(action, body = {}) {
     if (result.unchanged) return null;
     // Until the renderer accepts the result a later poll must request the full state.
     revision = undefined;
+    if (Object.hasOwn(result, "mediaIds")) expandMedia(result);
   }
   return result;
 }

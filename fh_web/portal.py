@@ -355,6 +355,8 @@ class Portal:
             return Response(status_code=429)
         proof = self.owner.begin(token)
         response = self.issue(Flow(proof, proof.mode, binding, source, browser_id, self.now() + FLOW_TTL))
+        if self.hub and proof.device and proof.mode in ("pin", "code"):
+            self.hub.prime_library()
         if fresh:
             response.set_cookie(FLOW_COOKIE, browser, secure=True, httponly=True, samesite="strict")
         return response
@@ -421,6 +423,8 @@ class Portal:
                     flow.stage = "pin"
                 else:
                     flow.stage = result
+                    if self.hub and flow.proof.mode == "full":
+                        self.hub.prime_library()
                 return self.issue(flow)
             if flow.proof.mode == "full":
                 self.flows = {k: f for k, f in self.flows.items() if f.browser != flow.browser}

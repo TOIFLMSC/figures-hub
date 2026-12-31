@@ -75,6 +75,47 @@ class LibrarySpeedTests(TestCase):
         self.assertTrue(albums._same_details(base, bytes([22]) + base[1:]))
         self.assertFalse(albums._same_details(base, bytes([23]) + base[1:]))
 
+    def test_library_reads_details_only_for_possible_duplicates(self):
+        media = self.folder / 'media'
+        thumbnails, details = media / '.fingerprints', media / '.detail-v1'
+        thumbnails.mkdir(parents=True)
+        details.mkdir()
+        names = [f'{n:064x}.jpg' for n in range(80)]
+        pixels = bytes(64 * 64 * 3)
+        for index, name in enumerate(names):
+            color = 0 if index == 1 else index
+            rgb = bytes([color % 5 * 40, color // 5 % 5 * 40, color // 25 * 40])
+            (thumbnails / (name + '.json')).write_text(json.dumps([1000, (rgb * 64).hex()]))
+            (details / name).write_bytes(pixels)
+        item = self.offer(0)
+        with s.db(self.path) as c:
+            s.store_item(c, item)
+            albums.attach(c, item['lot'], names)
+
+        def photo_ids():
+            with s.db(self.path, read_only=True) as c:
+                return s.library(c)[0]['offers'][0]['photo_ids']
+
+        with patch.object(albums, '_stored_detail', wraps=albums._stored_detail) as read:
+            ids = photo_ids()
+        self.assertEqual(ids['/api/media/' + names[1]], names[0])
+        self.assertEqual({Path(call.args[0]).name for call in read.call_args_list}, set(names[:2]))
+        self.assertEqual(read.call_count, 2)
+        # The detail byte cache may have evicted these files in a large library.
+        albums._stored_detail.cache_clear()
+        with patch.object(albums, '_stored_detail', side_effect=AssertionError):
+            self.assertEqual(photo_ids(), ids)
+        changed = details / names[1]
+        changed.write_bytes(bytes([23]) + pixels[1:])
+        self.assertEqual(photo_ids()['/api/media/' + names[1]], names[1])
+        changed.write_bytes(b'truncated')
+        self.assertEqual(photo_ids()['/api/media/' + names[1]], names[1])
+        changed.unlink()
+        self.assertEqual(photo_ids()['/api/media/' + names[1]], names[1])
+        self.assertFalse(changed.exists())
+        (thumbnails / (names[1] + '.json')).write_text(json.dumps([1000, 'invalid']))
+        self.assertEqual(photo_ids()['/api/media/' + names[1]], names[1])
+
     def test_scoped_category_still_requires_valid_original_and_complete_source(self):
         from io import BytesIO
         from PIL import Image

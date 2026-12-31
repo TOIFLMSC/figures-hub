@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import closing
+import gzip
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import zlib
 
 import uvicorn
 
@@ -61,6 +63,134 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
     async def request(self, action, body, **extra):
         return await self.client.post("/hub", headers=self.headers,
                                       json=dict(action=action, body=body, **extra))
+
+    async def test_warmup_requires_trusted_device_or_verified_password(self):
+        hub = self.f.app.hub
+        with patch.object(hub, "prime_library") as prime:
+            await self.client.get("/access/state")
+            prime.assert_not_called()
+            _, mode = await self.begin(self.client)
+            self.assertEqual(mode, "pin")
+            prime.assert_called_once_with()
+            prime.reset_mock()
+            self.f.now += 7 * gate.DAY
+            _, mode = await self.begin(self.client)
+            self.assertEqual(mode, "code")
+            prime.assert_called_once_with()
+            prime.reset_mock()
+            async with self.f.client() as other:
+                headers, mode = await self.begin(other)
+                self.assertEqual(mode, "full")
+                failed = await other.post("/access/unlock", headers=headers,
+                                          json=dict(login="synthetic", password="wrong"))
+                self.assertEqual(failed.status_code, 401)
+                prime.assert_not_called()
+                self.f.now += 2
+                headers["X-Login-State"] = failed.json()["state"]
+                valid = await other.post("/access/unlock", headers=headers,
+                                         json={k: gate.CREDENTIALS[k] for k in gate.STAGES["full"]})
+                self.assertEqual(valid.json()["mode"], "code")
+                prime.assert_called_once_with()
+                self.assertEqual((await other.post("/hub", json={})).status_code, 401)
+
+    async def test_compact_media_and_single_gzip_member(self):
+        paths = sorted("/api/media/" + name for name in self.f.files)
+        extra = "/api/media/" + "a" * 64 + ".png"
+        small = (await self.request("state", {"compactMedia": True})).json()
+        self.assertNotIn("mediaIds", small)
+        self.assertEqual(sorted(small["media"]), paths)
+        with storage.db(self.f.path) as db:
+            db.execute("UPDATE editions SET note=?", (extra + "Ж" * 40000,))
+            interest = storage.rows(db, "interests")[0]
+            storage.remember(db, "portrait:" + str(interest["id"]),
+                             dict(query=interest["query"], kind=interest["kind"], file=extra.split("/")[-1]))
+        legacy = await self.request("state", {})
+        compact = await self.request("state", {"compactMedia": True})
+        self.assertEqual(compact.headers["content-type"], "application/gzip")
+        decoder = zlib.decompressobj(31)
+        data = json.loads(decoder.decompress(compact.content))
+        self.assertTrue(decoder.eof)
+        self.assertFalse(decoder.unused_data)
+        self.assertEqual(list(data["media"]), [extra])
+        self.assertEqual(len(data["mediaIds"]), len(paths))
+        data["media"].update(zip(paths, data.pop("mediaIds")))
+        self.assertEqual(data, json.loads(gzip.decompress(legacy.content)))
+        for path in paths:
+            photo = await self.client.get("/photo/" + data["media"][path], headers=self.headers)
+            self.assertEqual(photo.content, (self.f.path.parent / "media" / path.split("/")[-1]).read_bytes())
+        with storage.db(self.f.path) as db:
+            storage.enqueue(db, "shops", data["shops"][0]["id"])
+        reuse = await self.request("state", dict(revision=data["revision"], reuseLibrary=True, compactMedia=True))
+        self.assertTrue(reuse.json()["reuseMedia"])
+        self.assertNotIn("mediaIds", reuse.json())
+        with storage.db(self.f.path) as db:
+            storage.remember(db, "portrait:" + str(interest["id"]), {})
+        changed = await self.request("state", dict(revision=reuse.json()["revision"], reuseLibrary=True,
+                                                   compactMedia=True))
+        self.assertTrue(changed.json()["reuseLibrary"])
+        self.assertNotIn("mediaIds", changed.json())
+        self.assertEqual(changed.json()["media"], {path: data["media"][path] for path in paths})
+        self.assertEqual((await self.request("state", {"compactMedia": 1})).status_code, 422)
+
+    async def test_warmup_single_flight_and_fresh_per_window_grants(self):
+        self.f.app.hub.close()
+        hub = self.f.app.hub = Hub(self.f.path)
+        started, release = threading.Event(), threading.Event()
+        original = storage.library
+
+        def blocked(c):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError
+            return original(c)
+
+        with patch.object(storage, "library", side_effect=blocked) as build:
+            with patch("fh_web.hub.monotonic", return_value=100):
+                hub.prime_library()
+                try:
+                    self.assertTrue(await asyncio.to_thread(started.wait, 3))
+                    with patch("fh_web.hub.monotonic", return_value=120):
+                        _, mode = await self.begin(self.client)
+                        self.assertEqual(mode, "pin")
+                    self.assertEqual(build.call_count, 1)
+                    self.assertIsNone(hub._prepared)
+                finally:
+                    release.set()
+                await asyncio.to_thread(hub._worker.join)
+                prepared = hub._prepared
+                self.assertIsNotNone(prepared)
+                hub.prime_library()
+                self.assertFalse(hub._worker.is_alive())
+            first = (await self.request("state", {})).json()
+            other = await gate.Web.unlock(self)
+            second = (await self.client.post("/hub", headers=other, json=dict(action="state", body={}))).json()
+            self.assertIs(hub._prepared, prepared)
+            self.assertEqual(build.call_count, 1)
+            self.assertEqual(first["library"], second["library"])
+            self.assertEqual(first["media"].keys(), second["media"].keys())
+            self.assertTrue(set(first["media"].values()).isdisjoint(second["media"].values()))
+            grant = next(iter(first["media"].values()))
+            self.assertEqual((await self.client.get("/photo/" + grant, headers=other)).status_code, 404)
+            with storage.db(self.f.path) as db:
+                db.execute("UPDATE editions SET note='changed after warmup'")
+            latest = (await self.request("state", {})).json()
+            self.assertEqual(latest["library"][0]["note"], "changed after warmup")
+            self.assertIsNot(hub._prepared, prepared)
+            self.assertEqual(build.call_count, 2)
+
+    async def test_failed_warmup_never_serves_an_old_prepared_library(self):
+        hub = self.f.app.hub
+        await asyncio.to_thread(hub._worker.join)
+        first = (await self.request("state", {})).json()
+        with storage.db(self.f.path) as db:
+            db.execute("UPDATE editions SET note='fresh after error'")
+        with patch("fh_web.hub.monotonic", return_value=hub._next_warmup + 1):
+            with patch.object(storage, "library", side_effect=OSError), self.assertLogs("library_state", "WARNING"):
+                hub.prime_library()
+                await asyncio.to_thread(hub._worker.join)
+        state = (await self.request("state", dict(revision=first["revision"], reuseLibrary=True))).json()
+        self.assertEqual(state["library"][0]["note"], "fresh after error")
+        self.assertNotIn("reuseLibrary", state)
 
     async def test_grants_follow_only_current_window_photos(self):
         initial = (await self.request("state", {})).json()["media"]
@@ -242,6 +372,8 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["jobs"][0]["state"], "Готово")
 
     async def test_refresh_reuses_only_accepted_window_and_current_library(self):
+        self.f.app.hub.close()
+        self.f.app.hub = Hub(self.f.path)
         with patch.object(storage, 'library', wraps=storage.library) as build:
             first = (await self.request("state", {})).json()
             request = dict(revision=first["revision"], reuseLibrary=True)
@@ -311,7 +443,6 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(current, previous, prefix)
 
     async def test_busy_and_large_state(self):
-        import gzip
         self.f.app.hub.busy.acquire()
         try:
             self.assertEqual((await self.request("state", {})).status_code, 202)
