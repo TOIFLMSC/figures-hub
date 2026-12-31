@@ -35,7 +35,7 @@ def reserve_for(name):
             + Decimal(r['output']) * OUTPUT * Decimal('1.5')) / 1000000
 
 
-def approved(raw, digest):
+def approved(raw, digest, *, catalogue=False):
     if sha256(raw).hexdigest() != digest:
         raise ValueError('Unapproved payload')
     albums = read_json(raw)
@@ -56,7 +56,10 @@ def approved(raw, digest):
             raise ValueError('Invalid candidate count')
         for code, name in a['candidates'].items():
             check(code, 'C')
-            if not re.fullmatch('[A-Za-z -]{1,48}', name):
+            if catalogue:
+                if not isinstance(name, str) or not 1 <= len(name) <= 96 or not name.strip() or not name.isprintable():
+                    raise ValueError('Invalid character label')
+            elif not re.fullmatch('[A-Za-z -]{1,48}', name):
                 raise ValueError('Unexpected candidate')
         for f in a['photos']:
             if set(f) != {'id', 'jpeg'} or len(f['jpeg']) > 750000:

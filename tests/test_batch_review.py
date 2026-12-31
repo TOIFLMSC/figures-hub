@@ -43,6 +43,29 @@ class BatchReviewTests(TestCase):
         self.assertEqual([len(g['sample']) for g in full],[200,200,7])
         self.assertEqual({cid for g in full for cid in g['sample']},{item['case_id'] for item in proposals})
 
+    def test_nightly_report_contains_only_blind_sample_cards(self):
+        folder=Path(self.enterContext(TemporaryDirectory()))
+        storage.setup(folder/'personal.sqlite')
+        (folder/'duplicate-review-live.key').write_text('test-token','ascii')
+        proposals=[dict(case_id=str(i),kind='identity',keys=[str(i),'b'],decision='same',
+                        confidence=.98,algorithm=dict(reason='Прогноз модели')) for i in range(200)]
+        specs=[dict(id=p['case_id'],kind='review',keys=p['keys'],
+                    html='<div class="cards"></div>') for p in proposals]
+        (folder/'duplicate-review-current.json').write_text(json.dumps(dict(cases=specs)),'utf-8')
+        with (patch.object(batch_review,'ROUND','night-test'),
+              patch.object(batch_review,'sample_state',return_value=dict(state='checking')),
+              patch.object(queue,'assemble') as assemble):
+            groups=batch_review.nightly_groups(proposals,123)
+            batch_review.render(folder,dict(groups=groups))
+        cards=assemble.call_args_list[0].args[1]['cases']
+        self.assertCountEqual([s['id'] for s in cards],groups[0]['sample'])
+        self.assertEqual(len(cards),15)
+        for card in cards:
+            self.assertIn('15 из 200',card['html'])
+            self.assertNotIn('98%',card['html'])
+            self.assertNotIn('Прогноз модели',card['html'])
+            self.assertNotIn(queue.IDENTITY_OPTIONS['same'],card['html'])
+
     def test_nightly_category_needs_all_four_visual_votes_and_text_agreement(self):
         required={'clip','dino','clip-max','dino-max'}
         scores={mode:{'score':.62} for mode in required};scores['text']={'score':.8}

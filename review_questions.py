@@ -191,10 +191,30 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
     family_reserved = set(family_reserved) | {rid for row in family_rows for rid in row.get('review_ids', [])}
     controls, held, reviews = _controls(c, specs, index, family_reserved)
     records = nightly.registry(c).get('manual_queue', {})
+    import category_sample
+    independent = category_sample.questions(c, specs, held, reviews, records)
+    controls.update(independent)
     manual = manual_review.current(c, specs, held, reviews, answered=saved, priorities=priorities)
     ordinary = manual_review.ordinary(c, specs, held | saved.keys() | records.keys(), reviews, priorities)
     projection = photo_clarification.Projection(c, {key for cid in index.comparisons
                                                      for key in specs[cid]['keys']}, warnings=warnings)
+    # Reserve the album across pairs, including ordinary questions listed first.
+    blind_urls, blind_steps = set(), set()
+    for cid, spec in specs.items():
+        if cid in saved or cid in index.archived:
+            continue
+        if cid not in controls and not (spec.get('signed_pilot') or spec.get('nightly_control')):
+            continue
+        if spec.get('review_id') is not None:
+            row = storage.get(c, 'nsfw_reviews', spec['review_id']) or {}
+            blind_urls.update(i.get('url') for i in row.get('items') or [row.get('item') or {}])
+        else:
+            blind_urls.update(a.item['url'] for k in spec.get('keys', ()) for a in projection.by_key[k])
+            if cid in controls and spec.get('media_ready') is not False:
+                blind = photo_clarification.project(projection, controls[cid][0] or spec)
+                if blind and blind['step'] == 'photos':
+                    blind_steps.update(a.journal_key for side in blind['sides'] for a in side
+                                       if a.mixed and a.choices and not a.answer and not a.assigned)
     for cid, spec in specs.items():
         if cid in saved:
             continue
@@ -211,6 +231,8 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
         if cid in controls:
             card, control = controls[cid]
             route = 'control'
+            if cid in independent:
+                question['independent_sample'] = True
         elif cid in held or rid in reviews:
             _status(question, 'blocked', 'family' if rid in family_reserved else 'worker',
                     'Сравнение входит в сверку семейства или контрольный пакет.', 'Обработчик',
@@ -238,8 +260,14 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
             continue
         source = card or spec
         allow_suggestions = route != 'control' and not source.get('nightly_control') and not source.get('signed_pilot')
-        photos = (photo_clarification.project(projection, source, allow_suggestions=allow_suggestions)
+        photos = (photo_clarification.project(projection, source, allow_suggestions=allow_suggestions,
+                                               blind_urls=blind_urls)
                   if rid is None else None)
+        if (route != 'control' and photos and photos['step'] == 'photos'
+                and photos['album'].journal_key in blind_steps):
+            _status(question, 'blocked', 'worker', 'Этот альбом уже в контрольной сверке.',
+                    'Обработчик', 'Дождаться разметки фотографий в контрольной сверке.')
+            continue
         if not spec.get('html') and (not photos or photos['basis']):
             _status(question, 'recovery', 'worker', 'Карточка ещё не подготовлена.', 'Обработчик',
                     'Получить источник и собрать карточку сравнения.')

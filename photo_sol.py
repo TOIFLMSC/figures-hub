@@ -139,7 +139,7 @@ def disable(data: Path):
 def _request(album):
     raw = _json([album]).encode()
     digest = sha256(raw).hexdigest()
-    [checked] = photo_api.approved(raw, digest)
+    [checked] = photo_api.approved(raw, digest, catalogue=True)
     for photo in checked['photos']:
         image = base64.b64decode(photo['jpeg'], validate=True)
         # Only the standard, thumbnail-free JFIF header emitted by the sanitizer.

@@ -1,4 +1,4 @@
-"""Prospective comparison of two pinned gallery ensembles on signed owner controls."""
+"""Prospective comparison of pinned gallery ensembles on signed owner controls."""
 from collections import defaultdict
 from datetime import datetime
 import hashlib
@@ -6,9 +6,9 @@ import json
 import logging
 import math
 from pathlib import Path
-import subprocess
 import tempfile
 
+import category_contenders as pool
 import mlhub_release as rel
 import nsfw_visual_learning as visual
 
@@ -50,51 +50,91 @@ def stamp(root):
     return [st.st_ino, st.st_mtime_ns]
 
 
+def _start(info, active, revision, started):
+    return dict(previous=active, candidate=info['key'], revision=revision,
+                created=info['created'], started=started, entries={})
+
+
+def _previous_progress(root, trial):
+    """Import the old public summary for display only. A decision always uses fresh owner checks."""
+    if not trial['entries'] or not (root / STATUS).exists():
+        return None
+    try:
+        report = rel.read(root / STATUS)
+        if (report['state'] != 'collecting' or report['incumbent'] != trial['previous']
+                or report['challenger'] != trial['candidate']):
+            return None
+        m = report['metrics']
+        counts = ('samples', 'adult', 'ordinary', 'minimum', 'predicted', 'pending',
+                  'eligible', 'individual', 'families', 'members')
+        if not all(type(m[key]) is int and m[key] >= 0 for key in counts):
+            return None
+        if (m['minimum'] != MINIMUM or m['samples'] != m['adult'] + m['ordinary']
+                or not m['samples'] <= m['predicted'] <= len(trial['entries'])
+                or min(m['adult'], m['ordinary']) >= MINIMUM):
+            return None
+        progress = {key: m[key] for key in counts}
+        for side in ('previous', 'candidate'):
+            for label in ('adult', 'ordinary'):
+                if m[label]:
+                    key = side + '_' + label
+                    if type(m[key]) not in (int, float) or not 0 <= m[key] <= 1:
+                        return None
+                    progress[key] = m[key]
+            if m['adult']:
+                key = side + '_misses'
+                if type(m[key]) is not int or not 0 <= m[key] <= m['adult']:
+                    return None
+                progress[key] = m[key]
+        return dict(progress, first_answer=None, last_answer=None, answer_days={})
+    except (OSError, TypeError, KeyError, ValueError):
+        return None
+
+
 def begin(root):
-    """Never repoint a running comparison or undo a manual selection."""
+    """Keep the old ledger as the first slot and fill vacancies under the release lock."""
+    from domain import MOSCOW, now
     with rel.lock(root, 'publish'):
         active = rel.active(root)
         if not active:
             return None
         revision = stamp(root)
-        if (root / STATE).exists():
-            trial = rel.read(root / STATE)
-            if trial.get('final') and (trial['candidate'] == active or trial['final']['state'] == 'rejected'):
-                persist_final(root,trial)
-            if trial['previous'] == active and trial['revision'] == revision and not trial.get('closed'):
-                return trial
-            if not trial.get('closed'):
-                trial['closed'] = 'superseded'
-                rel.save(root / STATE, trial)
-            floor = trial['created']
-        else:
-            floor = -1
-        options = []
-        for path in (root / rel.HISTORY).glob('shadow-*.json'):
-            info = rel.read(path)
-            if info['baseline'] or info['key'] == active or info['created'] <= floor:
-                continue
-            m = info['metrics']
-            if m.get('against') != active or m.get('revision') != revision:
-                if (floor != -1 or (active, info['key']) != BOOTSTRAP or
-                        revision[1] > path.stat().st_mtime_ns):
-                    continue
-            if m.get('regression_failed'):
-                continue
-            options.append(info)
-        if not options:
-            return None
-        info = max(options, key=lambda r: r['created'])
-        trial = dict(previous=active, candidate=info['key'], revision=revision,
-                     created=info['created'], entries={})
-        rel.save(root / STATE, trial)
+        trial = rel.read(root / STATE) if (root / STATE).exists() else None
+        changed = False
+        if trial:
+            final = trial.get('final')
+            if final and (final['challenger'] == active or final['state'] == 'rejected'):
+                persist_final(root, trial)
+            if trial['previous'] != active or trial['revision'] != revision or trial.get('closed'):
+                if not trial.get('closed'):
+                    trial['closed'] = 'superseded'
+                    rel.save(root / STATE, trial)
+                trial = None
+            else:
+                # A failed roster write leaves a proposal, never permission to replay it.
+                changed = trial.pop('final', None) is not None
+                if 'last_metrics' not in trial:
+                    previous = _previous_progress(root, trial)
+                    if previous is not None:
+                        trial['last_metrics'] = previous
+                        changed = True
+                if 'started' not in trial:
+                    changed = True
+                    trial['started'] = datetime.fromtimestamp(trial['created'], MOSCOW).isoformat()
+        choices = pool.options(root, active, revision, trial, BOOTSTRAP)
+        if not trial:
+            if not choices:
+                return None
+            trial = _start(choices.pop(0), active, revision, now())
+            changed = True
+        if choices:
+            trial.setdefault('others', []).extend(_start(info, active, revision, now()) for info in choices)
+        if changed or choices:
+            rel.save(root / STATE, trial)
         return trial
 
 
-def ensembles(root, trial):
-    infos = [rel.read(root / rel.HISTORY / (trial[s] + '.json')) for s in ('previous', 'candidate')]
-    models = [info['roster']['models'] for info in infos]
-    names = set().union(*models)
+def _catalog(root, names):
     # Separate slice to avoid evicting the live prediction cache.
     catalog = root / rel.MANIFEST
     stat = catalog.stat()
@@ -102,19 +142,61 @@ def ensembles(root, trial):
     path = root / 'comparison-index.json'
     cached = rel.read(path) if path.exists() else {}
     if cached.get('stamp') == key:
-        records = cached['records']
-    else:
-        records = rel.selected(root, names)
-        rel.save(path, dict(stamp=key, records=records))
-    for side, info, ids in zip(('previous','candidate'), infos, models, strict=True):
-        if (len(set(ids)) != 5 or len(ids) != 5 or rel.version(ids) != trial[side] or
-                rel.heads(root, ids, records) != info['checks']):
-            raise ValueError('Invalid paired ensemble')
+        return cached['records']
+    records = rel.selected(root, names)
+    rel.save(path, dict(stamp=key, records=records))
+    return records
+
+
+def _release(root, key):
+    info = rel.read(root / rel.HISTORY / (key + '.json'))
+    ids = info['roster']['models']
+    if (info['key'] != key or len(ids) != 5 or len(set(ids)) != 5 or rel.version(ids) != key):
+        raise ValueError('Invalid paired ensemble')
+    return info
+
+
+def _pair(root, trial, infos, records):
+    models = []
     scope = {k: set() for k in ('key', 'characters', 'files', 'families')}
-    for record in records.values():
-        for k in scope:
-            scope[k].update(record['scope'][k])
+    for side in ('previous', 'candidate'):
+        info = infos[trial[side]]
+        ids = info['roster']['models']
+        if rel.heads(root, ids, records) != info['checks']:
+            raise ValueError('Invalid paired ensemble')
+        models.append(ids)
+        for name in ids:
+            for field in scope:
+                scope[field].update(records[name]['scope'][field])
+    checks = [infos[trial[side]]['checks'] for side in ('previous', 'candidate')]
+    if trial.setdefault('checks', checks) != checks:
+        raise ValueError('Changed pinned ensemble')
     return models, scope
+
+
+def ensembles(root, trial):
+    infos = {trial[side]: _release(root, trial[side]) for side in ('previous', 'candidate')}
+    names = {name for info in infos.values() for name in info['roster']['models']}
+    return _pair(root, trial, infos, _catalog(root, names))
+
+
+def _material(root, trial):
+    """Read one catalogue slice for all slots. A damaged challenger cannot veto its peers."""
+    infos = {trial['previous']: _release(root, trial['previous'])}
+    for pair in pool.members(trial):
+        try:
+            infos[pair['candidate']] = _release(root, pair['candidate'])
+        except pool.DEFERRED:
+            logging.warning('Category release unavailable')
+    names = {name for info in infos.values() for name in info['roster']['models']}
+    records = _catalog(root, names)
+    result = {}
+    for pair in pool.members(trial):
+        try:
+            result[pair['candidate']] = _pair(root, pair, infos, records)
+        except pool.DEFERRED:
+            logging.warning('Category release validation deferred')
+    return result
 
 
 def evidence(row):
@@ -126,16 +208,13 @@ def token(row):
     return hashlib.sha256(json.dumps(evidence(row), sort_keys=True).encode()).hexdigest()
 
 
-def independent(data, rows, scope, reviews):
-    """Keep relatives, shared sources and near duplicates together, including training neighbours."""
+def _connected(data, rows, reviews):
+    """Build the same graph for every pair, including rows frozen by just one challenger."""
     import albums
     import nsfw_review_learning as learning
-    if not rows:
-        return {}
     raw_groups = learning.groups(list(reviews.values()))
-    blocked = {raw_groups[rid] for rid, r in reviews.items() if r['key'] in scope['key']}
-    blocked.update(raw_groups[rid] for rid, r in reviews.items() if 'F-'+str(r.get('family_category')) in scope['key'])
     linked = []
+    links = {}
     unsafe = set()
     for key, r in rows.items():
         ids = r.get('review_ids', [r['id']])
@@ -143,26 +222,41 @@ def independent(data, rows, scope, reviews):
         keys = {r['key'], *r.get('member_keys', []), *(reviews[i]['key'] for i in ids if i in reviews)}
         families = set(r['families']) | {reviews[i]['family_category'] for i in ids
                                          if i in reviews and reviews[i].get('family_category')}
-        if (not ids or not set(ids) <= reviews.keys() or groups & blocked or keys & scope['key']
-                or families & scope['families'] or visual.is_familiar(r, scope)):
+        if not ids or not set(ids) <= reviews.keys():
             unsafe.add(key)
-        links = [*('r:'+str(i) for i in groups), *('k:'+str(k) for k in keys)]
-        linked.append(dict(r, id=key, families=[*families, *links]))
-    # Compare each distinct candidate frame against the union of both training scopes.
+        links[key] = groups, keys, families
+        aliases = [*('r:'+str(i) for i in groups), *('k:'+str(k) for k in keys)]
+        linked.append(dict(r, id=key, families=[*families, *aliases]))
+    prints = {}
+    for name in {f for r in linked for f in r['files']}:
+        payload = albums.cached(data, name)
+        prints[name] = (albums.stored_fingerprint(data, name) or albums.fingerprint(payload)) if payload else None
+    components = visual.connected_groups(linked, {k:k for k in rows}, prints, albums.same_fingerprint)
+    return raw_groups, links, unsafe, prints, components
+
+
+def independent(data, rows, scope, reviews, graph=None):
+    """Exclude entire components touching either training set, separately for each pair."""
+    import albums
+    if not rows:
+        return {}
+    if graph is None:
+        graph = {}
+    if 'connected' not in graph:
+        graph['connected'] = _connected(data, rows, reviews)
+    raw_groups, links, unsafe, prints, components = graph['connected']
+    blocked = {raw_groups[rid] for rid, r in reviews.items() if r['key'] in scope['key']
+               or 'F-'+str(r.get('family_category')) in scope['key']}
     old = [albums.stored_fingerprint(data, f) or albums.file_fingerprint(data, f) for f in scope['files']]
     if not all(old):
         raise ValueError('Unable to verify the training gallery')
-    prints = {}
-    seen = set()
-    for name in {f for r in linked for f in r['files']}:
-        payload = albums.cached(data, name)
-        fp = (albums.stored_fingerprint(data, name) or albums.fingerprint(payload)) if payload else None
-        if not fp or any(albums.same_fingerprint(fp, other) for other in old):
-            seen.add(name)
-        prints[name] = fp
-    unsafe.update(r['id'] for r in linked if seen.intersection(r['files']))
-    components = visual.connected_groups(linked, {k:k for k in rows}, prints, albums.same_fingerprint)
+    seen = {name for name, fp in prints.items() if not fp or any(albums.same_fingerprint(fp, other) for other in old)}
     prohibited = {components[k] for k in unsafe}
+    for key, (groups, keys, families) in links.items():
+        row = rows[key]
+        if (groups & blocked or keys & scope['key'] or families & scope['families']
+                or seen.intersection(row['files']) or visual.is_familiar(row, scope)):
+            prohibited.add(components[key])
     return {k:g for k,g in components.items() if g not in prohibited}
 
 
@@ -230,7 +324,7 @@ def later(answer, entry):
                 datetime.fromisoformat(answer['updated']) > datetime.fromisoformat(entry['at']))
 
 
-def votes(c, data, trial, selected, reviews):
+def votes(c, data, trial, selected, reviews, dates=None):
     import batch_review as batch
     import calibrated_review
     import nsfw_policy
@@ -287,16 +381,18 @@ def votes(c, data, trial, selected, reviews):
                     or sorted({nsfw_policy.model_signature(c,d) for d in row.get('items',[row['item']])})
                         != item['source_signatures']):
                 continue
+            if item.get('independent_sample'):
+                import category_sample
+                if not category_sample.confirmed(c, data, item, trial['entries'][k], row, ans):
+                    continue
         results[k] = visual.LABELS[ans['decision']]
+        if dates is not None:
+            dates[k] = ans['updated']
     return results
 
 
 def tally(entries, groups, labels):
-    # Choose the earliest frozen forecast without inspecting its outcome.
-    first = {}
-    for k in sorted(labels, key=lambda key: (entries[key]['at'], key)):
-        if k in groups:
-            first.setdefault(groups[k], k)
+    first = pool.first(entries, groups, labels)
     return metrics([(labels[k], *entries[k]['scores']) for k in first.values()])
 
 
@@ -313,92 +409,234 @@ def pending_rows(root, selected):
                                     families=len(combined), members=len({rid for r in combined for rid in r['review_ids']}))
 
 
+def _archive(root, status):
+    for report in status.get('contenders', [status]):
+        if report['state'] in ('passed', 'rejected'):
+            path = root / rel.HISTORY / ('trial-' + report['challenger'] + '.json')
+            if not path.exists():
+                rel.save(path, report)
+
+
 def persist_final(root, trial):
     status = trial['final']
     if not trial.get('closed'):
         trial['closed'] = status['state']
-        rel.save(root / STATE,trial)
-    archive = root / rel.HISTORY / ('trial-'+trial['candidate']+'.json')
-    if not archive.exists():
-        rel.save(archive,status)
+        rel.save(root / STATE, trial)
+    _archive(root, status)
     if not (root / STATUS).exists() or rel.read(root / STATUS) != status:
-        rel.save(root / STATUS,status)
+        rel.save(root / STATUS, status)
 
 
-def finish(data, trial, models, status, reviews, labels):
-    """Pin the release under the same lock as manual rollback, before taking a short DB barrier."""
+def _controls(c, pair, models):
+    import category_sample
+    selected = controls(c, pair, models)
+    for cid, item in category_sample.controls(c, pair, models).items():
+        if cid in selected or not item.get('independent_sample'):
+            raise ValueError('Conflicting category controls')
+        selected[cid] = item
+    return selected
+
+
+def _prepare(data, root, trial, material):
+    import nightly_review as nightly
     import storage
-    root = data/'nsfw-vision'
+    runs = [pool.Run(pair) for pair in pool.members(trial)]
+    selected = {}
+    with nightly.reader(data) as c:
+        c.execute('BEGIN')
+        reviews = {r['id']: r for r in storage.rows(c, 'nsfw_reviews')}
+        for run in runs:
+            if run.pair['candidate'] in material:
+                run.models = material[run.pair['candidate']][0]
+                selected.update(_controls(c, run.pair, run.models))
+    rows, coverage = pending_rows(root, selected)
+    queue = {token(r): r for r in rows}
+    all_rows = {k: v['row'] for run in runs for k, v in run.entries.items()}
+    all_rows.update(queue)
+    pending = {k: r for k, r in queue.items()
+               if all(rid in reviews and reviews[rid]['state'] == 'pending'
+                      for rid in r.get('review_ids', [r['id']]))}
+    graph = {}
+    review_ids = {k: r.get('review_ids', [r['id']]) for k, r in all_rows.items() if 'id' in r}
+    for run in runs:
+        run.review_ids = review_ids
+        if not run.models:
+            run.reason = 'validation_deferred'
+            continue
+        try:
+            scope = material[run.pair['candidate']][1]
+            run.groups = independent(data, all_rows, scope, reviews, graph)
+        except pool.DEFERRED:
+            run.reason = 'validation_deferred'
+            logging.warning('Category training scope unavailable')
+            continue
+        run.fresh = {k: r for k, r in pending.items() if k in run.groups and k not in run.entries}
+    return runs, reviews, coverage, pending.keys()
+
+
+def _reports(runs, coverage, pending, updated):
+    shared = pool.shared_metrics(runs, metrics)
+    reports = []
+    for run in runs:
+        pair = run.pair
+        voted = pool.first(run.entries, run.groups, run.labels)
+        eligible = {run.groups[k] for k in pending if k in run.groups} - voted.keys()
+        m = tally(run.entries, run.groups, run.labels)
+        m.update(coverage, predicted=len(run.entries), eligible=len(eligible))
+        m.update(pool.answer_dates(voted.values(), run.labels, run.dates))
+        m['common'] = shared[pair['candidate']]
+        state = verdict(m)
+        if run.reason == 'validation_deferred' and 'last_metrics' in pair:
+            # Preserve the last verified progress while the weights or gallery are unavailable.
+            m = dict(pair['last_metrics'], common=metrics([]))
+            state = 'collecting'
+        else:
+            pair['last_metrics'] = m
+        report = dict(incumbent=pair['previous'], challenger=pair['candidate'], state=state,
+                      metrics=m, started=pair['started'], updated=updated)
+        if run.reason:
+            report['reason'] = run.reason
+        reports.append(report)
+    return reports
+
+
+def _sample(c, data, runs, reports, selected, live):
+    import category_sample
+    waiting = [run for run, report in zip(runs, reports, strict=True) if report['state'] == 'collecting']
+    if not waiting:
+        category_sample.clear(c)
+        return
+    reserved = {rid for rid, row in live.items() if row['state'] != 'pending'}
+    for item in selected.values():
+        if item.get('independent_sample'):
+            continue
+        if item['kind'] == 'family':
+            reserved.update(item['row']['review_ids'])
+        else:
+            reserved.add(item['review_id'])
+    _, open_ids = category_sample.reserved(c)
+    available = []
+    keep = set()
+    priority = []
+    for run in waiting:
+        if run.reason == 'validation_deferred':
+            continue
+        voted = pool.first(run.entries, run.groups, run.labels)
+        free = set()
+        held = set()
+        for k in run.entries.keys() & run.groups.keys():
+            row = run.entries[k]['row']
+            rid = row['id']
+            if (run.groups[k] in voted or row.get('review_ids') or rid in reserved
+                    or rid not in live or live[rid]['state'] != 'pending'):
+                continue
+            keep.add(k)
+            if rid in open_ids:
+                held.add(run.groups[k])
+            else:
+                free.add(k)
+        available.append(free)
+        m = run.pair['last_metrics']
+        deficit = (MINIMUM - min(MINIMUM, m['ordinary'])) + (MINIMUM - min(MINIMUM, m['adult']))
+        if free or held:
+            priority.append((bool(free) and len(held) < deficit, run))
+    if not any(run.reason == 'validation_deferred' for run in waiting):
+        category_sample.prune(c, keep)
+    if not priority:
+        return
+    # A slot may have no suitable cards after the class, manual queue and gallery checks.
+    preferred = set.intersection(*available)
+    for _, run in sorted(priority, key=lambda item: item[0], reverse=True):
+        category_sample.sync(c, data, run.pair, run.groups, run.labels, minimum=MINIMUM,
+                             preferred=preferred, models=run.models, reserved=reserved,
+                             review_ids=run.review_ids)
+        if len(category_sample.reserved(c)[0]) >= category_sample.MAX_OPEN:
+            break
+
+
+def _commit(root, trial, runs, reports, winner):
+    """One durable decision before changing the roster. Recover a missing summary on restart."""
+    if winner:
+        for report in reports:
+            if report is not winner and report['state'] == 'collecting':
+                report['state'] = 'superseded'
+        current = winner
+    else:
+        current = next((report for report in reports if report['state'] == 'collecting'), reports[0])
+    status = dict(current, contenders=reports)
+    if current['state'] == 'collecting':
+        survivors = [run.pair for run, report in zip(runs, reports, strict=True)
+                     if report['state'] == 'collecting']
+        active = dict(survivors[0], others=survivors[1:])
+        _archive(root, status)
+        rel.save(root / STATE, active)
+        rel.save(root / STATUS, status)
+    else:
+        trial['final'] = status
+        rel.save(root / STATE, trial)
+        if winner:
+            target = _release(root, winner['challenger'])['roster']
+            rel.save(root / rel.ROSTER, target)
+        persist_final(root, trial)
+    return status
+
+
+def finish(data, trial, runs, material, reviews, coverage, pending):
+    """Validate the pinned release outside the short SQLite write barrier."""
+    import category_sample
+    import storage
+    from domain import now
+    root = data / 'nsfw-vision'
     with rel.lock(root, 'publish'):
         if stamp(root) != trial['revision'] or rel.active(root) != trial['previous']:
-            return False
-        # Recheck all weights and the catalogue stamp outside the SQLite transaction.
-        if ensembles(root,trial)[0] != models:
-            return False
-        target = rel.read(root / rel.HISTORY / (trial['candidate']+'.json'))['roster']
-        if target['models'] != models[1]:
-            return False
-        with storage.db(data/'personal.sqlite') as c:
-            live = {r['id']:r for r in storage.rows(c,'nsfw_reviews')}
-            if live != reviews or votes(c,data,trial,controls(c,trial,models),live) != labels:
-                return False
-            trial['final'] = status
-            rel.save(root / STATE, trial)
-            if status['state'] == 'passed':
-                rel.save(root / rel.ROSTER, target)
-            persist_final(root, trial)
-        return True
+            return
+        current = _material(root, trial)
+        for run in runs:
+            key = run.pair['candidate']
+            if material.get(key) != current.get(key):
+                # A changed head after inference invalidates only its own new forecasts.
+                for token_key in run.fresh:
+                    run.entries.pop(token_key, None)
+                run.reason = 'validation_deferred'
+                run.groups = {}
+        # Forecasts are useful even when a concurrent owner answer invalidates this pass.
+        rel.save(root / STATE, trial)
+        with storage.db(data / 'personal.sqlite') as c:
+            live = {r['id']: r for r in storage.rows(c, 'nsfw_reviews')}
+            if live != reviews:
+                return
+            selected = {}
+            for run in runs:
+                if run.reason == 'validation_deferred':
+                    continue
+                controls_for_pair = _controls(c, run.pair, run.models)
+                selected.update(controls_for_pair)
+                run.labels = votes(c, data, run.pair, controls_for_pair, live, run.dates)
+            reports = _reports(runs, coverage, pending, now())
+            winner = pool.winner(runs, reports, metrics)
+            if winner:
+                category_sample.clear(c)
+            else:
+                _sample(c, data, runs, reports, selected, live)
+            return _commit(root, trial, runs, reports, winner)
 
 
 def check(data):
     """Run in the application worker without consuming the owner queue."""
+    import category_sample
     import storage
-    import nightly_review as nightly
     from domain import now
-    root = data/'nsfw-vision'
+    root = data / 'nsfw-vision'
     with rel.lock(root, 'comparison'):
         trial = begin(root)
         if not trial:
+            with storage.db(data / 'personal.sqlite') as c:
+                category_sample.clear(c)
             return
-        models,scope = ensembles(root,trial)
-        with nightly.reader(data) as c:
-            c.execute('BEGIN')
-            reviews = {r['id']:r for r in storage.rows(c,'nsfw_reviews')}
-            selected = controls(c,trial,models)
-        rows,coverage = pending_rows(root, selected)
-        entries = trial['entries']
-        queue = {token(r):r for r in rows}
-        all_rows = {**{k:v['row'] for k,v in entries.items()}, **queue}
-        groups = independent(data, all_rows, scope, reviews)
-        fresh = {k:r for k,r in queue.items() if k in groups and k not in entries and
-                 all(reviews[rid]['state']=='pending' for rid in r.get('review_ids',[r['id']]))}
-        if fresh:
-            try:
-                forecasts = forecast(data, list(fresh.values()), models)
-            except (OSError, subprocess.CalledProcessError, ValueError):
-                logging.exception('New paired forecasts deferred')
-            else:
-                at = now()
-                for k,r in fresh.items():
-                    entries[k] = dict(row=evidence(r), scores=forecasts[r['id']], at=at)
-                rel.save(root / STATE, trial)
-        with nightly.reader(data) as c:
-            c.execute('BEGIN')
-            live = {r['id']:r for r in storage.rows(c,'nsfw_reviews')}
-            if live != reviews:
-                return  # Next pass rebuilds groups after a concurrent answer or merge.
-            labels = votes(c,data,trial,controls(c,trial,models),live)
-            m = tally(entries, groups, labels)
-        m.update(coverage, eligible=len({groups[k] for k in queue if k in groups}), predicted=len(entries))
-        outcome = verdict(m)
-        status = dict(incumbent=trial['previous'], challenger=trial['candidate'], state=outcome,
-                      metrics=m, updated=now())
-        if outcome != 'collecting':
-            if not finish(data, trial, models, status, reviews, labels):
-                return
-        elif stamp(root) == trial['revision']:
-            rel.save(root / STATUS,status)
-        return status
+        material = _material(root, trial)
+        runs, reviews, coverage, pending = _prepare(data, root, trial, material)
+        pool.freeze(data, runs, forecast, evidence, now)
+        return finish(data, trial, runs, material, reviews, coverage, pending)
 
 
 if __name__ == '__main__':

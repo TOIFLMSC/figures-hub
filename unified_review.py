@@ -43,12 +43,18 @@ def live_controls(c, audit, specs, known, *, versioned=False, warnings=None):
                        if cid+'#'+rev not in known and
                        (cid in index.photos or any(key.startswith(cid+'#') for key in known)))
     banners = {cid: index.cards[cid]['html'].split('<div class="pilot-proposal">',1)[1].split('</div>',1)[0]
-               for cid in controls if cid in known and '<div class="pilot-proposal">' in index.cards[cid]['html']}
+               for cid in controls if '<div class="pilot-proposal">' in index.cards[cid]['html']}
     visible = known | set(available)
+    archived = index.archived
+    if versioned:
+        # A shared album can move from an ordinary comparison to a blind control.
+        # Retire its old card even if it was never part of the manual or control queue.
+        archived = archived | {cid for cid, q in index.questions.items()
+                               if q['state'] in ('blocked', 'recovery', 'stale') and cid not in index.photos}
     return dict(controls=controls, control_banners=banners, manual=manual,
                 priorities={cid:index.questions[cid]['priority'] for cid in visible if cid in specs},
                 manual_revisions=revisions, question_revisions=question_revisions,
-                archived=sorted(index.archived & visible),
+                archived=sorted(archived & visible),
                 cases=queue.live_offer_rows(c,[index.cards[cid] for cid in available
                                               if cid not in known or cid in refresh]))
 
@@ -62,10 +68,12 @@ def current_cases(data, controls, c, audit, pilots):
         WHERE d.kind IS NULL OR d.kind!='transitive' OR a.status='applied' ''')}
     families, family_offset = open_families(audit)
     reserved = {number for row in families for number in row.get('review_ids', [])}
+    index = review_questions.build(c, manifest, family_reserved=reserved)
     cases = {}
     for item in controls:
-        if item['id'] not in archived | answered and item.get('review_id') not in reserved:
-            cases[item['id']] = dict(item,nightly_control=True)
+        cid = item['id']
+        if cid in index.cards and index.questions[cid]['route'] == 'control':
+            cases[cid] = dict(index.cards[cid],nightly_control=True)
     for report in pilots:
         pilot.require_frozen_pilot(c, report['id'], report['proposals'])
         for row in report['proposals']:
@@ -75,20 +83,23 @@ def current_cases(data, controls, c, audit, pilots):
             spec = dict(specs[cid])
             if sorted(spec['keys']) != sorted(row['keys']):
                 raise ValueError('Состав сравнения изменился')
-            if cid in cases:
-                cases[cid]['signed_pilot'] = True
+            if index.questions[cid]['route'] == 'control':
+                if cid in index.cards:
+                    cases[cid] = dict(index.cards[cid],nightly_control=True)
                 continue
             proposal = row['algorithm']
             label = queue.IDENTITY_OPTIONS[proposal['decision']]
             banner = f'<div class="pilot-proposal"><strong>{queue.esc(label)}</strong><br>{queue.esc(proposal["reason"])}</div>'
             spec['html'] = spec['html'].replace('<div class="cards">', banner + '<div class="cards">', 1)
             cases[cid] = dict(spec,signed_pilot=True)
-    index = review_questions.build(c, manifest, family_reserved=reserved)
     for cid, item in cases.items():
         if cid in index.photos:
             item['html'] = index.cards[cid]['html']
     priorities=queue.ReviewPriorities(c)
-    for row, spec in zip(families, family_live_review.FamilyReview.render_specs(families, family_offset,data), strict=True):
+    import calibrated_review
+    family_cards = family_live_review.FamilyReview.render_specs(
+        families, family_offset, data, blind_ids=calibrated_review.family_controls(c))
+    for row, spec in zip(families, family_cards, strict=True):
         if row['id'] in cases:
             raise ValueError('Совпали идентификаторы разных журналов')
         if storage.meta(c, 'pending-family-application:' + row['id']):

@@ -181,7 +181,7 @@ class Sol(TestCase):
 
     def test_reject_unsanitized_or_out_of_scope_albums(self):
         self.init()
-        for item in (dict(album(), url='private'), dict(album(), candidates={'C00000001': 'Éva'}),
+        for item in (dict(album(), url='private'), dict(album(), candidates={'C00000001': '  '}),
                      dict(album(), photos=album()['photos'] * 13),
                      dict(album(), photos=[dict(id='F00000001', jpeg=jpeg(comment=b'text'))]),
                      dict(album(), photos=[dict(id='F00000001', jpeg=jpeg(exif=b'Exif\0\0private'))])):

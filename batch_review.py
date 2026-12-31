@@ -712,6 +712,10 @@ def render(folder,plan):
         c.row_factory=sqlite3.Row;status=[];sample_sections=[];repair_sections=[];identity_index=nsfw_shadow.source_identities(c)
         for batch in plan['groups']:
             state=storage.meta(c,'review-batch-result:'+batch['id'],{}) or sample_state(c,batch,folder,specs,identity_index);status.append(dict(number=batch['number'],**state));failed=state['state'] in ('failed','stale') and not ROUND.startswith('night-')
+            if ROUND.startswith('night-'):
+                import nightly_review
+                sample_sections.extend(nightly_review.sample_cards(batch, specs, f'{batch["number"]}/{len(plan["groups"])}'))
+                continue
             for index,item in enumerate(batch['proposals'],1):
                 cid=item['case_id'];spec=specs.get(cid)
                 if spec is None:continue

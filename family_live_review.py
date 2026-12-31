@@ -120,13 +120,21 @@ class FamilyReview:
             return {cid:priorities.family(row) for cid,row in self.cases.items()}
 
     @staticmethod
-    def render_specs(rows,total,folder=None):
+    def render_specs(rows,total,folder=None,*,blind_ids=None):
         cases = []
+        if blind_ids is None:
+            blind_ids = set()
+            if folder is not None and (Path(folder)/'personal.sqlite').is_file():
+                import calibrated_review
+                with storage.db(Path(folder)/'personal.sqlite',read_only=True) as c:
+                    blind_ids = calibrated_review.family_controls(c)
         labels = {'adult':'Взрослая категория','excluded':'Обычная категория','uncertain':'Нужна дополнительная проверка',
                   'pending':'Ожидает классификации'}
         for row in rows:
-            predicted=row.get('actual_decision',row['decision'])
-            if row.get('scope')=='existing-family':
+            blind = row.get('blind_control') or row['id'] in blind_ids
+            if blind:
+                reason='Контрольная выборка по общей галерее.'
+            elif row.get('scope')=='existing-family':
                 reason='Проверь категорию по общей галерее всех продавцов.'
             elif row['previous']=='pending' and row['decision']=='uncertain':
                 reason='Модели не дали уверенного ответа. Выбери категорию для всего семейства.'
@@ -138,10 +146,14 @@ class FamilyReview:
             title = queue.esc(row.get('title',''))
             package=(f'Пакет {row["pilot_group"]} · Карточка {row["pilot_position"]} из {row["pilot_total"]}<br>'
                      if row.get('pilot_group') else '')
-            previous='Взрослая версия отмечена при разборе объявления' if row.get('provisional_adult') else labels[row['previous']]
+            detail = ''
+            if not blind:
+                predicted=row.get('actual_decision',row['decision'])
+                previous='Взрослая версия отмечена при разборе объявления' if row.get('provisional_adult') else labels[row['previous']]
+                detail = f'Ранее: {previous}. Новый прогноз: {labels[predicted]}. '
             banner = (f'<div class="pilot-proposal"><strong>Семейство {row["number"]} из {total} · '
-                      f'{row["variants"]} комплектаций</strong><br>{package}{title}<br>Ранее: {previous}. '
-                      f'Новый прогноз: {labels[predicted]}. Оцени все комплектации вместе.</div>')
+                      f'{row["variants"]} комплектаций</strong><br>{package}{title}<br>'
+                      f'{detail}Оцени все комплектации вместе.</div>')
             html=queue.distinct_galleries(row['card_html'],folder) if folder is not None else row['card_html']
             spec['html'] = queue.section(spec,[html]).replace(
                 '<div class="cards">',banner+'<div class="cards">',1).replace(

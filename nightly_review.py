@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import json
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -116,7 +117,7 @@ def active_plans(c):
             yield frozen['plan']
 
 
-def reserved(c,skip_batch=None):
+def reserved(c,skip_batch=None,*,include_sample=True):
     cases=set();reviews=set();pairs=set()
     for plan in active_plans(c):
         for group in plan['groups']:
@@ -126,6 +127,11 @@ def reserved(c,skip_batch=None):
             reviews.update(p['review_id'] for p in group['proposals'] if p['kind']=='nsfw')
             reviews.update(rid for p in group['proposals'] if p['kind']=='family' for rid in p['row']['review_ids'])
             pairs.update(tuple(p['keys']) for p in group['proposals'] if p['kind']=='identity')
+    if include_sample:
+        import category_sample
+        sample_cases,sample_reviews=category_sample.reserved(c)
+        cases.update(sample_cases)
+        reviews.update(sample_reviews)
     return cases,reviews,pairs
 
 
@@ -332,6 +338,9 @@ def prepare(data,previous=None,refresh=True,min_candidates=1):
         state.setdefault('anchors',owner_anchors(c))
         if manual_queue is not None:
             specs={spec['id']:spec for spec in manifest['cases']}
+            # An independent question can be frozen between the read and write phases.
+            manual_queue={cid:item for cid,item in manual_queue.items()
+                          if cid not in r_cases and item.get('review_id') not in r_reviews}
             state['manual_queue']=dict(sorted(manual_queue.items(),
                 key=lambda pair:(priorities.case(specs[pair[0]]),-pair[1]['priority'])))
         if plan['groups']:
@@ -378,6 +387,16 @@ def retry_ready(c,data,plan,group,result):
     return set(roster)!=set(plan['models']) and state.get('nsfw_trained_at','')>=latest
 
 
+def blind_card(spec, banner=''):
+    """Keep the source evidence and the owner's choices, replacing previous advice."""
+    reason = 'Контрольная выборка.'
+    html = re.sub(r'<p class="reason">.*?</p>', f'<p class="reason">{reason}</p>', spec['html'],
+                  count=1, flags=re.S)
+    html = re.sub(r'<div class="pilot-proposal">.*?</div>|<p class="photo-advice"[^>]*>.*?</p>',
+                  '', html, flags=re.S)
+    return dict(spec, reason=reason, html=html.replace('<div class="cards">',banner+'<div class="cards">',1))
+
+
 def sample_cards(group,specs,number):
     sample=set(group['sample'])
     for index,item in enumerate(group['proposals'],1):
@@ -389,12 +408,11 @@ def sample_cards(group,specs,number):
                     ('review_id','review_id'),('review_key','key'),('cycle','cycle'),
                     ('evidence_revision','evidence'),('media_revision','media'))):continue
         elif spec.get('kind')=='nsfw' or sorted(spec.get('keys',[]))!=sorted(item['keys']):continue
-        labels=queue.CATEGORY_OPTIONS if item['kind']=='nsfw' else queue.IDENTITY_OPTIONS
         name='Категория' if item['kind']=='nsfw' else 'Сравнение фигурок'
-        detail = 'Оценка моделей' if group.get('policy')==batch.CALIBRATED_POLICY else 'Уверенность модели'
         label = 'Проверка всех карточек' if len(sample)==len(group['proposals']) else 'Случайная контрольная выборка'
-        banner=f'<div class="pilot-proposal"><strong>{queue.esc(name)} · пакет {number} · позиция {index}/{len(group["proposals"])} · {queue.esc(labels[item["decision"]])}</strong><br>{label}: {len(sample)} из {len(group["proposals"])}. {detail} {item["confidence"]:.0%}.</div>'
-        yield dict(spec,html=spec['html'].replace('<div class="cards">',banner+'<div class="cards">',1))
+        banner=(f'<div class="pilot-proposal"><strong>{name} · пакет {number} · позиция '
+                f'{index}/{len(group["proposals"])}</strong><br>{label}: {len(sample)} из {len(group["proposals"])}.</div>')
+        yield blind_card(spec, banner)
 
 
 def control_sections(data):

@@ -150,6 +150,7 @@ class Album:
     conflict: bool = False
     legacy: bool = False
     version_conflict: bool = False
+    cast: tuple = ()
 
     @property
     def lot(self):
@@ -261,6 +262,9 @@ class Projection:
                 self.by_lot[lot] = album
                 self.by_key[album.key].append(album)
                 siblings.append(album)
+            cast = tuple(sorted({str(a.item.get('character') or '') for a in siblings}))
+            for album in siblings:
+                album.cast = cast
             self._assign(siblings)
 
     @staticmethod
@@ -424,7 +428,7 @@ def _suggestions(c, album):
             if isinstance(label := labels.get(name), str) and label in ADVICE}
 
 
-def project(projection, spec, *, allow_suggestions=False):
+def project(projection, spec, *, allow_suggestions=False, blind_urls=()):
     """Return a display step and evidence. The signed proposal and its ID stay intact."""
     sides = [projection.by_key[key] for key in spec.get('keys', [])]
     sources = [album for side in sides for album in side]
@@ -447,6 +451,7 @@ def project(projection, spec, *, allow_suggestions=False):
         return result
     for album in mixed:
         if album.choices and not album.answer and not album.assigned and album.lot not in references:
+            allow_suggestions = allow_suggestions and album.item['url'] not in blind_urls
             suggestions = _suggestions(projection.connection, album) if allow_suggestions else {}
             return dict(result, step='photos', album=album, suggestions=suggestions, advice_allowed=allow_suggestions)
     if any(not a.shown for a in sources):
