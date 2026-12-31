@@ -254,6 +254,69 @@ class ReviewLearningTests(TestCase):
             self.assertEqual(captured[old],'same')
             self.assertEqual(captured[replacement['id']],'different')
 
+    def test_route_pair_refresh_only_replaces_changed_evidence(self):
+        import json
+        from io import BytesIO
+        from PIL import Image
+        import albums
+
+        with storage.db(self.path) as c:
+            interest=dict(Settings(query='Hero',kind='Персонаж').model_dump(),revision='test',paused=False)
+            interest['id']=storage.save(c,'interests',interest)
+            source='https://t.me/sugoitoysuncensored'
+            shop=storage.save(c,'shops',dict(name='Sugoi Toys',sources=[dict(url=source,role='Все данные')]))
+            common=dict(character='Hero',franchise='Story',maker='Studio',scale='1/6',height_cm=25,
+                        vendor='Sugoi Toys',shop_id=shop,source_url=source,url=source+'/100',
+                        source_fingerprint='original',source_photo_count=2,status='preorder',date=now()[:10])
+            offers=[dict(common,name='Hero 1/6 — поставка из Китая',variant='Возможна цензура',price=100),
+                    dict(common,name='Hero 1/6 — версия 18+',variant='Версия 18+ из Тайваня',price=150)]
+            listings=storage.transfer(c,'interests',interest,offers)[0]
+            keys=sorted(d['key'] for d in listings)
+            self.assertEqual(len(set(keys)),2)
+            files=[]
+            for color in ('red','blue'):
+                image=BytesIO()
+                Image.new('RGB',(32,32),color).save(image,'PNG')
+                files.append(albums.cache(self.path.parent,image.getvalue()))
+            for listing in listings:
+                albums.attach(c,listing['lot'],files)
+
+        report=self.path.parent/'review.html'
+
+        def refresh(manifest):
+            return queue.refresh(self.path,report,manifest,'token',8792)
+
+        manifest=refresh(Review(self.path,dict(cases=[])).manifest)
+        original,=manifest['cases']
+        with storage.db(self.path) as c:
+            saved=json.loads(c.execute('SELECT features FROM duplicate_review_features').fetchone()[0])
+            self.assertTrue(saved['dispatch_pair'])
+            self.assertEqual(saved['photos'],2)
+        for _ in range(2):
+            manifest=refresh(manifest)
+            self.assertEqual([case['id'] for case in manifest['cases']],[original['id']])
+            self.assertFalse(manifest['cases'][0].get('superseded'))
+        html=report.read_text('utf-8')
+        self.assertIn('Китай · возможна цензура</a> · 100 RUB',html)
+        self.assertIn('Тайвань</a> · 150 RUB',html)
+        for name in files:
+            self.assertIn('media/'+name,html)
+
+        with storage.db(self.path) as c:
+            row=c.execute('SELECT lot,value FROM listings WHERE edition=?',(keys[1],)).fetchone()
+            changed=dict(json.loads(row['value']),source_fingerprint='new-post')
+            c.execute('UPDATE listings SET value=? WHERE lot=?',(storage.dump(changed),row['lot']))
+        manifest=refresh(manifest)
+        old,replacement=manifest['cases']
+        self.assertTrue(old['superseded'])
+        self.assertEqual(replacement['supersedes'],original['id'])
+        self.assertTrue(replacement['id'].startswith('R-'))
+        self.assertEqual(refresh(manifest)['cases'],manifest['cases'])
+        with storage.db(self.path) as c:
+            snapshots={row['case_id']:json.loads(row['features']) for row in c.execute('SELECT case_id,features FROM duplicate_review_features')}
+            self.assertEqual(snapshots[original['id']],saved)
+            self.assertNotIn('dispatch_pair',snapshots[replacement['id']])
+
     def test_identity_revision_does_not_publish_if_source_changes_during_refresh(self):
         import json
         from unittest.mock import patch

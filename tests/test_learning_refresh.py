@@ -4,6 +4,34 @@ from learning_refresh import retain_owner_rows
 
 
 class LearningRefreshTests(TestCase):
+    def test_assigned_photos_invalidate_only_the_owner_category_dataset(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import storage, learning_refresh, nsfw_policy
+        with TemporaryDirectory() as tmp:
+            db=Path(tmp)/'personal.sqlite'
+            storage.setup(db)
+            item=dict(name='Hero',character='Hero',maker='Studio',franchise='Series',
+                      url='https://example.org/1',photo_scope='shared')
+            files=['a'*64+'.jpg','b'*64+'.jpg']
+            with storage.db(db) as c:
+                storage.remember(c,'nsfw:feedback:'+nsfw_policy.identity(item),dict(decision='adult'))
+                for lot,title in [('x','Hero'),('y','Other')]:
+                    c.execute('INSERT INTO listings VALUES(?,?,?,?)',(lot,lot,json.dumps(dict(item,name=title)),'now'))
+                    c.execute('INSERT INTO albums(lot,files) VALUES(?,?)',(lot,json.dumps(files)))
+            def choose(lot,selected):
+                with storage.db(db) as c:
+                    storage.remember(c,'photo-assignment:'+lot,['/api/media/'+files[i] for i in selected])
+                return learning_refresh.owner_signatures(db)
+            before=learning_refresh.owner_signatures(db)
+            self.assertEqual(before,choose('y',[0]))
+            first=choose('x',[0])
+            self.assertEqual(before[0],first[0])
+            self.assertNotEqual(before[1],first[1])
+            self.assertNotEqual(first,choose('x',[1]))
+            self.assertEqual(before,choose('x',[]))
+
     def test_family_evidence_revision_invalidates_only_category_scope(self):
         from unittest.mock import patch
         from tempfile import TemporaryDirectory

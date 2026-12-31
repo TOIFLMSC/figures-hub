@@ -347,9 +347,10 @@ def store_item(c,d):
               and d.get('evidence')==old.get('evidence'))
     d=dict(d,**price_fields(d,verified))
     checked=now()
-    if old and old.get('url','').startswith('https://t.me/sugoitoys'):
+    if old:
         import dispatch_routes
-        dispatch_routes.revalidate(c,old,d)
+        if dispatch_routes.trusted_post(old.get('url','')):
+            dispatch_routes.revalidate(c,old,d)
     if changed:
         _event(c,d,checked)
         if previous:

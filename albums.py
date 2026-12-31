@@ -447,8 +447,8 @@ def attach(c,lot,files,caption=''):
     row=c.execute('SELECT value FROM listings WHERE lot=?',(lot,)).fetchone()
     if row:
         item=json.loads(row[0])
-        if item.get('url','').startswith('https://t.me/sugoitoys'):
-            import dispatch_routes
+        import dispatch_routes
+        if dispatch_routes.trusted_post(item.get('url','')):
             import nsfw_policy
             import storage as s
             dispatch_routes.revalidate(c,item,item,files=sorted(unique))

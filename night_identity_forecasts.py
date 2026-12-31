@@ -89,9 +89,7 @@ def capture(data, output, *, groups=None):
             for left, right in combinations(keys, 2):
                 pair = [left, right]
                 a, b = (groups[key] for key in pair)
-                scope, features = learning.pair_features(a, b)
-                if frozen.get((spec['id'],left,right),('',{}))[1].get('dispatch_pair') and pilot.dispatch_pair(a.offers,b.offers):
-                    features['dispatch_pair']=True
+                scope, features = learning.review_pair_features(a, b)
                 membership_matches = all(members[group.key] == (group.family, group.variant) for group in (a, b))
                 families = [members[key][0] for key in pair]
                 mixed = any(len({sku for item in group.offers if (sku := pilot.catalog_offer(item))}) > 1 for group in (a, b))

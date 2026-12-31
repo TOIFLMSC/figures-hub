@@ -95,6 +95,114 @@ class BatchReviewTests(TestCase):
             self.assertFalse(eligible());groups['a'].offers[0]['price']=100
             db.execute("INSERT INTO family_members VALUES('hidden','fb','other')")
             self.assertFalse(eligible())
+            db.execute("DELETE FROM family_members WHERE edition='hidden'")
+            for key,route in zip(keys,('Поставка из Китая','Поставка из Тайваня')):
+                groups[key].offers[0].update(url='https://t.me/shop/1',shop_id=1,vendor='Shop',
+                                             source_fingerprint='post',evidence=route,source_photo_count=2)
+                groups[key].photos['file:second']=None
+                files=['photo','second']
+                groups[key].media_state[key]=(files,[],{})
+            for variant in ('','Hero'):
+                for key in keys:
+                    offer=groups[key].offers[0]
+                    offer['variant']=variant
+                    storage.remember(db,'dispatch-album:'+key,dict(files=files,revision=nsfw_policy.model_signature(db,offer)))
+                for label,expected in (('',True),(', DLC',False)):
+                    with self.subTest(variant=variant,label=label):
+                        groups['b'].offers[0]['evidence']='Поставка из Тайваня'+label
+                        scope,features=identity.review_pair_features(groups['a'],groups['b'])
+                        self.assertEqual(features['option'],'same' if variant else 'missing')
+                        proposal.update(source_features=features,revision=batch_review.identity_revision(groups,keys))
+                        db.execute('UPDATE duplicate_review_features SET scope=?,features=?',(scope,json.dumps(features)))
+                        self.assertEqual(eligible(),expected)
+                        self.assertEqual(pilot.propose(groups['a'],groups['b'],groups)['decision']=='same',expected)
+            # Different shop IDs must not turn a conflicting route into a cross-seller match.
+            for key in keys:
+                group=groups[key]
+                group.trusted=dict(group.photos)
+                group.trusted['file:third']=group.photos['file:third']=None
+            groups['b'].offers[0]['shop_id']=2
+            self.assertEqual(pilot.propose(groups['a'],groups['b'],groups)['decision'],'uncertain')
+
+    def test_changed_feed_blocks_frozen_dispatch_batches(self):
+        import albums
+        import discovery
+        import duplicate_review_learning as learning
+        import feed_queue
+        import identity_merge
+        for nightly in (False,True):
+            round_id='night-fixture' if nightly else 'batch-round3-v3'
+            with self.subTest(nightly=nightly), patch.object(batch_review,'ROUND',round_id), \
+                    patch.object(queue,'valid_files',return_value=True), patch('albums.usable',return_value=True):
+                folder=Path(self.enterContext(TemporaryDirectory()))
+                database=folder/'personal.sqlite'
+                storage.setup(database)
+                source='https://t.me/sugoitoysuncensored'
+                post=dict(url=source+'/100',source=source,text='Hero',photo_ids=[1,2])
+                latest=feed_queue.latest_key(post)
+                files=['a'*64+'.jpg','b'*64+'.jpg']
+                with storage.db(database) as c:
+                    interest=dict(Settings(query='Hero',kind='Персонаж').model_dump(),revision='r')
+                    interest['id']=storage.save(c,'interests',interest)
+                    shop=storage.save(c,'shops',dict(name='Sugoi Toys',sources=[dict(url=source,role='Все данные')]))
+                    common=dict(character='Hero',franchise='Story',maker='Studio',scale='1/6',height_cm=25,
+                                vendor='Sugoi Toys',shop_id=shop,source_url=source,url=post['url'],
+                                source_fingerprint=storage.digest(post['text']),source_photo_count=2,
+                                status='preorder',date=now()[:10])
+                    offers=[dict(common,name='Hero 1/6 — поставка из Китая',variant='Возможна цензура',price=100),
+                            dict(common,name='Hero 1/6 — версия 18+',variant='Версия 18+ из Тайваня',price=150)]
+                    listings=storage.transfer(c,'interests',interest,offers)[0]
+                    storage.remember(c,latest,discovery.fingerprint(post))
+                    for d in listings:albums.attach(c,d['lot'],files)
+                groups,_=identity_merge.read_snapshot(database)
+                keys=sorted(groups)
+                manifest=dict(cases=[dict(id='route',kind='identity',keys=keys)])
+                (folder/'duplicate-review-current.json').write_text(json.dumps(manifest),'utf-8')
+                Review(database,manifest)
+                a,b=(groups[key] for key in keys)
+                algorithm=pilot.propose(a,b,groups)
+                self.assertEqual(algorithm['rule'],'seller-dispatch')
+                item=dict(case_id='route',kind='identity',keys=keys,decision='same',algorithm=algorithm,
+                          revision=batch_review.identity_revision(groups,keys))
+                sample=[f'owner-{i}' for i in range(15)]
+                controls=[dict(case_id=cid,kind='identity',decision='same',keys=[]) for cid in sample]
+                batch=dict(id='fixture',number=1,proposals=[*controls,item],sample=sample)
+                plan=dict(groups=[batch],identity_scope='model-scope')
+                with storage.db(database) as c:
+                    if nightly:
+                        scope,features=learning.review_pair_features(a,b)
+                        c.execute('INSERT INTO duplicate_review_features(case_id,left_key,right_key,scope,features,captured) VALUES(?,?,?,?,?,?)',
+                                  ('route',*keys,scope,json.dumps(features),now()))
+                        item.update(method='night-consensus',source_features=features,model_scope='model-scope',
+                                    predictions=[dict(model=name,decision='same',confidence=.9) for name in ('logistic','forest')])
+                        item['support']=batch_review.identity_support(item,groups,c)
+                        self.assertTrue(item['support'])
+                        self.assertTrue(batch_review.night_identity_eligible(c,manifest,groups,item,plan))
+                        workspace=folder/'nsfw-vision'
+                        workspace.mkdir()
+                        (workspace/'auto-identity-learning-report.json').write_text(json.dumps(dict(scope='model-scope')),'utf-8')
+                    else:
+                        with patch.object(pilot,'validated_proposals',return_value=[item]):
+                            frozen,=batch_review.independent_identity(c,manifest,groups,[])
+                        item.update(frozen)
+                    storage.remember(c,'review-batch-plan:'+round_id,dict(plan=plan,authorized=True,signature=pilot.pilot_signature(plan)))
+                    c.executemany("INSERT INTO duplicate_review_answers VALUES(?,'[]','same','','applied','','now')",
+                                  [(cid,) for cid in sample])
+                    storage.remember(c,latest,discovery.fingerprint(dict(post,photo_ids=[3,4])))
+                    self.assertTrue(identity_merge.snapshot_unchanged(c,groups,[a,b]))
+                    self.assertIsNone(batch_review.identity_support(item,groups,c))
+                    if nightly:self.assertFalse(batch_review.night_identity_eligible(c,manifest,groups,item,plan))
+                with patch.object(batch_review,'sample_state',return_value=dict(state='passed',stale=[])), \
+                        patch.object(identity_merge,'merge') as merge:
+                    result=apply_group(folder,batch)
+                    self.assertEqual((result['state'],result['stale']),('stale',['route']))
+                    merge.assert_not_called()
+                    with storage.db(database) as c:
+                        for d in listings:albums.attach(c,d['lot'],files)
+                        c.execute('DELETE FROM metadata WHERE key=?',('review-batch-result:'+batch['id'],))
+                    result=apply_group(folder,batch)
+                    self.assertEqual((result['state'],result['stale']),('stale',['route']))
+                    merge.assert_not_called()
 
     def test_nightly_archived_owner_sample_is_stale_even_if_answered(self):
         db=sqlite3.connect(':memory:');db.row_factory=sqlite3.Row

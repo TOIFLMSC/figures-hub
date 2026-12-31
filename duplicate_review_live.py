@@ -33,6 +33,19 @@ SCHEMA = '''CREATE TABLE IF NOT EXISTS duplicate_review_answers(
     note TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, updated TEXT NOT NULL)'''
 
 
+def shadow_summary(predictions, choice):
+    """Historical benchmarks can contain many versions of the same classifier."""
+    if not predictions:return ''
+    text=[p for p in predictions if p['model'].startswith('text-')]
+    visual=[p for p in predictions if not p['model'].startswith('text-')]
+    def count(rows):
+        return f"{sum(p['prediction']==choice for p in rows)} из {len(rows)}"
+    parts=[]
+    if text:parts.append('по тексту совпало '+count(text))
+    parts.append('с учётом фото совпало '+count(visual) if visual else 'прогнозов по фото нет')
+    return ' Сравнение с прошлыми версиями моделей — '+', '.join(parts)+'.'
+
+
 class Review:
     def __init__(self, database, manifest):
         self.database = database
@@ -142,9 +155,7 @@ class Review:
         finally:
             c.execute('RELEASE category_review')
         detail='Категория подтверждена.' if choice=='adult' else 'Исключено из категории.'
-        if result.get('shadow'):
-            predictions=result['shadow'];correct=sum(p['prediction']==choice for p in predictions)
-            detail+=f' Модели NSFW: совпало {correct} из {len(predictions)} прогнозов.'
+        detail+=shadow_summary(result.get('shadow'),choice)
         return 'applied',detail
 
     def submit(self, decisions, acknowledge=False):
