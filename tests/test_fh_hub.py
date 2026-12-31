@@ -110,9 +110,24 @@ class HubTests(unittest.IsolatedAsyncioTestCase):
                                 FH_WEB_PERMISSIONS=permissions), self.assertRaises(SystemExit):
                     cli.main()
             run.assert_not_called()
+            # The mocked listener returns immediately. Finish this CLI's real
+            # warmup before the temporary database and its WAL are removed.
+            warmups = []
+
+            def track_warmup(*args, **kwargs):
+                thread = threading.Thread(*args, **kwargs)
+                warmups.append(thread)
+                return thread
+
             with patch.dict(os.environ, FH_WEB_PRIVATE=str(self.f.folder), TIRAZH_DATA=str(self.f.folder),
-                            FH_WEB_PERMISSIONS=profile):
-                cli.main()
+                            FH_WEB_PERMISSIONS=profile), patch("library_state.Thread", side_effect=track_warmup):
+                try:
+                    cli.main()
+                finally:
+                    for thread in warmups:
+                        thread.join(timeout=10)
+                        self.assertFalse(thread.is_alive())
+            self.assertEqual(len(warmups), 1)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0].hub.permissions, set(profile.split()))
             self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")
