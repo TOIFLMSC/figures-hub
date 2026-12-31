@@ -161,6 +161,20 @@ def identity_revision(groups,keys):
     return pilot.pilot_signature(values)
 
 
+def dispatch_revision(c,a,b):
+    """Require both current album bindings and freeze the exact source revision."""
+    import dispatch_routes
+    if not pilot.dispatch_pair(a.offers,b.offers):return None
+    entries=[]
+    for group in (a,b):
+        item=group.offers[0]
+        media=group.media_state.get(item['lot'])
+        if not media:return None
+        entries.append(dict(item=item,files=media[0]))
+    if not dispatch_routes._same_album(c,entries):return None
+    return digest(*(nsfw_policy.model_signature(c,e['item']) for e in entries))
+
+
 def group_batches(proposals,seed,groups=GROUPS,size=None,sample=None):
     size=SIZE if size is None else size;sample=SAMPLE if sample is None else sample
     if len(proposals)!=groups*size or len({p['case_id'] for p in proposals})!=len(proposals):raise ValueError('Unexpected batch size or duplicate case')
@@ -215,6 +229,10 @@ def identity_support(item,groups,c):
     if not frozen or any(storage.meta(c,prefix+nsfw_policy.identity(d)) for g in (a,b) for d in g.offers
                          for prefix in ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):return None
     if len({d.get('nsfw_status') for g in (a,b) for d in g.offers})!=1:return None
+    if proof['rule']=='seller-dispatch':
+        revision=dispatch_revision(c,a,b)
+        if not revision:return None
+        proof['dispatch_revision']=revision
     return dict(proof,offers=frozen)
 
 
@@ -250,7 +268,9 @@ def night_identity_eligible(c,manifest,groups,item,plan,answered=None,archived=N
     capture=c.execute('SELECT scope,features FROM duplicate_review_features WHERE case_id=? AND left_key=? AND right_key=? AND reconstructed=0',(item['case_id'],*keys)).fetchone()
     if not capture or (capture[0],json.loads(capture[1]))!=(scope,features):return False
     if item['decision']=='same' and any(features[field]=='different' for field in ('jan','scale')):return False
-    if item['decision']=='same' and features['option']=='different' and not (features['photos']>=2 and pilot.dispatch_pair(a.offers,b.offers)):return False
+    if item['decision']=='same' and (features['option']=='different' or
+            features['same_url'] and pilot.parallel_routes(a.offers,b.offers)):
+        if features['photos']<2 or not dispatch_revision(c,a,b):return False
     folder=Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
     if not all(queue.valid_files(folder,g.photos) for g in (a,b)):return False
     members={r[0]:(r[1],r[2]) for r in c.execute('SELECT edition,family,variant FROM family_members')}
@@ -286,6 +306,10 @@ def independent_identity(c,manifest,groups,old):
         if len(items)!=1 or sum(g.family in component for g in groups.values())!=2:continue
         item=items[0];keys=item['keys'];a,b=(groups[key] for key in keys)
         if not all(queue.valid_files(Path(c.execute('PRAGMA database_list').fetchone()[2]).parent,g.photos) for g in (a,b)):continue
+        if item['algorithm']['rule']=='seller-dispatch':
+            revision=dispatch_revision(c,a,b)
+            if not revision:continue
+            item=dict(item,dispatch_revision=revision)
         result.append(dict(item,kind='identity',decision=item['algorithm']['decision'],revision=identity_revision(groups,keys)))
     return result
 
@@ -354,6 +378,8 @@ def prepare(folder):
                 raise ValueError('Evidence changed during batch preparation')
         for item in identity:
             if item['case_id'] in answered or not identity_merge.snapshot_unchanged(c,groups,[groups[k] for k in item['keys']]):raise ValueError('Identity changed during batch preparation')
+            if item.get('dispatch_revision') and dispatch_revision(c,*(groups[k] for k in item['keys']))!=item['dispatch_revision']:
+                raise ValueError('Dispatch album changed during batch preparation')
         forecasts=[forecast for item in selected for forecast in item['forecasts']]
         nsfw_shadow.record_predictions(c,forecasts,folder)
         for f in forecasts:
@@ -596,6 +622,8 @@ def apply_group(folder,batch,*,revalidated=False):
                 else:
                     families={g.family for g in affected};feedback=c.execute('SELECT decision FROM duplicate_feedback WHERE left_key=? AND right_key=?',sorted(keys)).fetchone()
                     if sum(g.family in families for g in groups.values())!=2 or feedback and feedback[0]!=item['decision'] or any(pilot.protected_model(c,g) for g in affected) or pilot.propose(*affected,groups)!=item['algorithm']:stale.append(cid);continue
+                    if item['algorithm']['rule']=='seller-dispatch' and (not item.get('dispatch_revision') or
+                            dispatch_revision(c,*affected)!=item['dispatch_revision']):stale.append(cid);continue
             pending.append(item)
         if nightly and not active_versions_match(folder,plan,pending):
             stale.extend(item['case_id'] for item in pending)

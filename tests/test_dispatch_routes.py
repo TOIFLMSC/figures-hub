@@ -6,10 +6,14 @@ from unittest.mock import patch
 import json
 
 import albums
+import discovery
 import dispatch_routes
 import duplicate_review_live
+import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
+import feed_queue
 import nsfw_policy
+import review_media
 import storage as s
 from domain import Item, Settings, digest, dispatch_origin, now
 
@@ -102,6 +106,94 @@ class RouteTests(TestCase):
                 with self.subTest(changes=changes):
                     self.assertFalse(dispatch_routes._commercial_pair(c,a,dict(b,**changes),shops))
 
+    def test_route_labels_do_not_hide_distinct_products(self):
+        with s.db(self.database) as c, patch('albums.usable',return_value=True):
+            a,b=self.route_pair(c,vk=True)
+            a['evidence']='Поставка из Китая, стандартная версия'
+            b['evidence']='Поставка из Тайваня, DLC'
+            pair=self.save(c,[a,b])
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            self.assertFalse(s.meta(c,'verified-dispatch:'+digest(a['url'])))
+            self.assertEqual(c.execute('SELECT count(distinct variant) FROM family_members').fetchone()[0],2)
+            self.assertFalse(pilot.dispatch_pair(pair[:1],pair[1:]))
+
+    def test_product_details_in_evidence_or_tags_block_dispatch(self):
+        with s.db(self.database) as c:
+            a,b=self.route_pair(c,vk=True)
+            for one,two in (('Версия А','Версия B'),('A+','A'),('обычная','эксклюзивная'),
+                            ('Standard','DLC'),('соло','комплект'),('с мечом','без меча'),
+                            ('с крыльями','с плащом'),('2 фигурки','1 фигурка'),('A+B','A/B')):
+                with self.subTest(one=one,two=two):
+                    for field in ('evidence','tags'):
+                        def details(offer,label):
+                            value=offer['evidence']+', '+label if field=='evidence' else [label]
+                            return dict(offer,**{field:value})
+                        self.assertFalse(pilot.dispatch_pair([details(a,one)],[details(b,two)]),field)
+            self.assertFalse(pilot.dispatch_pair([a],[dict(b,tags=['DLC'])]))
+            self.assertFalse(pilot.dispatch_pair([dict(a,tags=['DLC'])],[dict(b,tags=['DLC'])]))
+
+    def test_route_words_do_not_erase_symbols_in_product_codes(self):
+        with s.db(self.database) as c:
+            a,b=self.route_pair(c,vk=True)
+            for field in ('name','variant'):
+                for one,two in (('A+','A'),('A+B','A/B'),('A-B','A B'),('A&B','A B')):
+                    with self.subTest(field=field,one=one,two=two):
+                        prefix='Hero 1/6 — ' if field=='name' else ''
+                        left=dict(a,**{field:prefix+'Поставка из Китая, '+one})
+                        right=dict(b,**{field:prefix+'Поставка из Тайваня, '+two})
+                        self.assertFalse(pilot.dispatch_pair([left],[right]))
+                        right[field]=prefix+'Поставка из Тайваня, '+one
+                        self.assertTrue(pilot.dispatch_pair([left],[right]))
+
+    def test_route_wording_and_confirmed_prices_are_commercial_terms(self):
+        with s.db(self.database) as c:
+            a,b=self.route_pair(c,vk=True)
+            a.update(evidence='Поставка из Китая — 100 ₽, депозит 30 руб.',tags=['Китай','Hero'])
+            b.update(evidence='Доставка из Тайваня — 150 RUB',tags=['Hero','Тайвань'])
+            self.assertTrue(pilot.dispatch_pair([a],[b]))
+            self.assertFalse(pilot.dispatch_pair([a],[dict(b,evidence='Доставка из Тайваня — 150 RUB + плащ')]))
+            self.assertFalse(pilot.dispatch_pair([a],[dict(b,evidence='Доставка из Тайваня — 150 RUB, 2 шт.')]))
+            self.assertFalse(pilot.dispatch_pair([a],[dict(b,evidence='Доставка из Тайваня — 100 RUB')]))
+
+    def test_payment_and_delivery_notes_keep_verified_route_on_reimport(self):
+        with s.db(self.database) as c, patch('albums.usable',return_value=True):
+            a,b=self.route_pair(c,vk=True,maker='Test Studio')
+            common=('Открыт предзаказ. Доставка в РФ и по РФ оплачивается отдельно. '
+                    'В поле производителя указана Test Studio.')
+            a['evidence']=('Цена и депозит указаны для поставки из Китая. Депозит включён в стоимость. '
+                           'Доплата по курсу на момент релиза. '+common)
+            b['evidence']=('Для поставки из Тайваня указана полная стоимость 150 рублей. '+common+
+                           ' Ниже в посте повторно указана доставка из Китая.')
+            pair=self.save(c,[a,b])
+            url=a['url']
+            self.assertEqual(dispatch_routes.reconcile(c,self.folder),[url])
+            for d in pair:
+                s.store_item(c,d)
+                self.assertTrue(s.meta(c,'verified-dispatch:'+digest(url)))
+            self.assertEqual(c.execute('SELECT count(distinct variant) FROM family_members').fetchone()[0],1)
+            for old,new in (('150 рублей','100 рублей'),('из Тайваня','из Китая'),
+                            ('Test Studio','Different Studio'),('из Китая.','из Китая, с плащом.'),
+                            ('полная стоимость','полная стоимость версии A+')):
+                with self.subTest(old=old,new=new):
+                    changed=dict(b,evidence=b['evidence'].replace(old,new))
+                    self.assertFalse(pilot.dispatch_pair([a],[changed]))
+            s.store_item(c,dict(pair[1],evidence=b['evidence']+' DLC.'))
+            self.assertFalse(s.meta(c,'verified-dispatch:'+digest(url)))
+            self.assertEqual(c.execute('SELECT count(distinct variant) FROM family_members').fetchone()[0],2)
+
+    def test_new_version_reopens_only_automatic_dispatch(self):
+        with s.db(self.database) as c, patch('albums.usable',return_value=True):
+            pair=self.save(c,self.route_pair(c,vk=True))
+            url=pair[0]['url']
+            for changes in (dict(evidence='Поставка из Китая, версия A'),dict(tags=['Эксклюзивная версия'])):
+                with self.subTest(changes=changes):
+                    self.assertEqual(dispatch_routes.reconcile(c,self.folder),[url])
+                    s.store_item(c,dict(pair[0],**changes))
+                    self.assertFalse(s.meta(c,'verified-dispatch:'+digest(url)))
+                    self.assertEqual(c.execute('SELECT count(distinct variant) FROM family_members').fetchone()[0],2)
+                    self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+                    s.store_item(c,pair[0])
+
     def test_old_vk_album_requires_complete_file_binding(self):
         urls=['https://a.vkuserphoto.ru/'+name for name in ('one.jpg','two.jpg')]
         with s.db(self.database) as c, patch('albums.usable',return_value=True):
@@ -121,7 +213,37 @@ class RouteTests(TestCase):
             self.assertFalse(dispatch_routes.reconcile(c,self.folder))
             pair[0]['gallery_cache']=pair[1]['gallery_cache']
             c.execute('UPDATE listings SET value=? WHERE lot=?',(s.dump(pair[0]),pair[0]['lot']))
+            self.assertTrue(dispatch_routes._album_current(c,pair[0],self.files))
+            post=dict(url=pair[0]['url'],source=pair[0]['source_url'],text='Новая публикация')
+            s.remember(c,feed_queue.latest_key(post),discovery.fingerprint(post))
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            for d in pair:albums.attach(c,d['lot'],self.files)
             self.assertEqual(dispatch_routes.reconcile(c,self.folder),[pair[0]['url']])
+
+    def test_feed_revision_requires_current_album_or_versioned_review_media(self):
+        with s.db(self.database) as c, patch('albums.usable',return_value=True):
+            pair=self.save(c,self.route_pair(c))
+            post=dict(url=pair[0]['url'],source=pair[0]['source_url'],text='Hero',photo_ids=[1,2])
+            latest=feed_queue.latest_key(post)
+            initial=discovery.fingerprint(post)
+            s.remember(c,latest,initial)
+            for d in pair:albums.attach(c,d['lot'],self.files)
+            changed=discovery.fingerprint(dict(post,photo_ids=[3,4]))
+            s.remember(c,latest,changed)
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            for d in pair:
+                c.execute('DELETE FROM metadata WHERE key=?',('dispatch-album:'+d['lot'],))
+            for version in (initial,''):
+                s.remember(c,review_media.key(pair[0]),dict(files=self.files,feed_version=version))
+                self.assertFalse(dispatch_routes.reconcile(c,self.folder))
+            s.remember(c,review_media.key(pair[0]),dict(files=self.files,feed_version=changed))
+            self.assertEqual(dispatch_routes.reconcile(c,self.folder),[post['url']])
+            s.store_item(c,dict(pair[0],price=102))
+            self.assertTrue(s.meta(c,'verified-dispatch:'+digest(post['url'])))
+            s.remember(c,latest,discovery.fingerprint(dict(post,edited='2026-12-01')))
+            s.store_item(c,dict(pair[0],price=103))
+            self.assertFalse(s.meta(c,'verified-dispatch:'+digest(post['url'])))
+            self.assertFalse(dispatch_routes.reconcile(c,self.folder))
 
     def test_reserved_and_superseded_owner_answer_block_automatic_link(self):
         duplicate_review_live.Review(self.database,{'cases':[]})

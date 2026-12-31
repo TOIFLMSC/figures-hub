@@ -1,6 +1,7 @@
 """Review-only suggestions for seller cross-post duplicates; activation requires owner feedback."""
 import json
 import re
+import unicodedata
 from collections import defaultdict
 from hashlib import sha256
 from html import unescape
@@ -10,7 +11,7 @@ from urllib.parse import urlsplit
 import edition_checks
 import families
 import identity_merge as im
-from domain import canonical_scale, compatible_title, norm, dispatch_origin
+from domain import canonical_scale, compatible_title, norm, dispatch_label, dispatch_origin
 
 
 def pilot_signature(proposals):
@@ -361,16 +362,73 @@ def bundle_contains_single(bundle,single):
     return not (all(articles) and articles[0]!=articles[1])
 
 
-def _dispatch_label(value):
+def _without_dispatch(value):
     """Strip only route wording, keeping every product and accessory qualifier."""
-    text=(value or '').casefold()
+    text=unicodedata.normalize('NFKC',value or '').casefold().replace('ё','е').replace('э','е')
     text=re.sub(r'\b(?:китайская|тайваньская)\s+поставка\b','',text)
     text=re.sub(r'\b(?:поставка|доставка|отправка|версия)\s+из\s+(?:китая|тайваня)\b','',text)
     text=re.sub(r'\b(?:поставка|версия)\s+с\s+маркировкой\s+18\+','',text)
     text=re.sub(r'\b(?:поставка|версия)\s+с\s+возможной\s+цензурой\b','',text)
     text=re.sub(r'\b(?:с\s+)?возможн\w*\s+цензур\w*\b','',text)
-    text=re.sub(r'\b(?:версия\s+)?18\+(?:\s+(?:ver\.?|version))?(?:\s+из\s+тайваня)?|с элементами 18\+','',text)
-    return norm(text)
+    return re.sub(r'\b(?:версия\s+)?18\+(?:\s+(?:ver\.?|version))?(?:\s+из\s+тайваня)?','',text)
+
+
+def _dispatch_tokens(text):
+    """Keep symbols that can distinguish editions, including A+ and A/B."""
+    return tuple(re.findall(r'\w+|[+&/]|(?<=\w)-(?=\w)',text))
+
+
+def _dispatch_label(value):
+    return ' '.join(_dispatch_tokens(_without_dispatch(value)))
+
+
+def _dispatch_evidence(offer):
+    """Remove only complete payment notes that agree with this quote and route."""
+    from local_extract import _money
+
+    route=dispatch_origin(offer)
+    country='китая' if route=='Китай' else 'тайваня'
+    prefix=f'для поставки из {country} указана полная стоимость '
+    retained=[]
+    for sentence in re.split(r'(?<=[.!?])\s+|[\r\n]+',offer.get('evidence') or ''):
+        note=sentence.strip().removesuffix('.').casefold().replace('ё','е')
+        if note=='доплата по курсу на момент релиза':continue
+        if offer.get('deposit') and note in ('депозит включен в стоимость',
+                                              f'цена и депозит указаны для поставки из {country}'):continue
+        if route=='Тайвань' and note=='ниже в посте повторно указана доставка из китая':continue
+        if note.startswith(prefix):
+            amount=note[len(prefix):]
+            if len(amount)<=32 and _money(amount)==(offer.get('price'),offer.get('currency')):continue
+        retained.append(sentence)
+    return ' '.join(retained)
+
+
+def _dispatch_details(offer):
+    """Compare all residual evidence, including symbols in codes such as A+ and A/B."""
+    from local_extract import _money
+
+    def quote(match):
+        amount,currency=_money(match['amount'])
+        field='deposit' if match['deposit'] else 'price'
+        if (amount,currency)==(offer.get(field),offer.get('currency')):return ''
+        return match[0]
+
+    details=[]
+    for value in (_dispatch_evidence(offer),*(offer.get('tags') or [])):
+        text=_without_dispatch(value)
+        text=re.sub(r'\b(?:из\s+(?:китая|тайваня)|китай|тайвань)\b','',text)
+        text=re.sub(r'(?:(?:(?P<deposit>\bдепозит)|\bцена)\s{0,3}[:=]?\s{0,3})?'
+                    r'(?P<amount>\b\d[\d \u00a0\u202f]{0,14}(?:[.,]\d{1,2})?\s{0,3}(?:руб(?:лей|ля|ль)?\b|₽|rub\b))',
+                    quote,text)
+        words=_dispatch_tokens(text)
+        if words:details.append(words)
+    return sorted(details)
+
+
+def parallel_routes(left,right):
+    """A common publication quotes distinct known routes, even if the option labels match."""
+    return any(a['url']==b['url'] and dispatch_origin(a) and dispatch_origin(b)
+               and dispatch_origin(a)!=dispatch_origin(b) for a in left for b in right)
 
 
 def dispatch_pair(left,right):
@@ -387,17 +445,22 @@ def dispatch_pair(left,right):
     if post_article(a)!=post_article(b) or catalog_offer(a)!=catalog_offer(b):return False
     codes=set()
     for offer in (a,b):
-        text=' '.join([offer.get('evidence') or '',offer.get('name') or '',offer.get('variant') or '',*offer.get('tags',[])])
+        details=' '.join([offer.get('evidence') or '',offer.get('variant') or '',*(offer.get('tags') or [])])
+        text=' '.join([offer.get('name') or '',details])
         codes.update(re.findall(r'(?i)\b(?:артикул|арт\.?|sku)\s*[:№#-]?\s*([a-zа-я0-9]+(?:[-/][a-zа-я0-9]+)*)',text.casefold()))
         if len(codes)>1:return False
         if re.search(r'(?i)\b(?:сменн\w*|дополнительн\w*|комплект\w*|набор\w*|deluxe|exclusive|bundle|bonus|extra|alternate|swappable)\b',text):return False
-        details=' '.join([offer.get('evidence') or '',offer.get('variant') or '',*offer.get('tags',[])])
+        if re.search(r'(?i)\b(?:с элементами 18\+|без цензуры|цензурирован\w*|цензурн\w*|нецензурн\w*)',text):return False
+        if re.search(r'(?i)цензур',text) and dispatch_label(offer)!='Китай · возможна цензура':return False
         if re.search(r'(?i)\b(?:подставк\w*|плать\w*|одежд\w*|голов\w*|аксессуар\w*|цвет\w*|поз[аы]|outfit|dress|base|head|body|accessor\w*|color|colour)\b',details):return False
+        # A shared post can mention several versions in both quotes.
+        if re.search(r'(?i)\b(?:dlc|стандартн\w*|обычн\w*|эксклюзив\w*|делюкс\w*|расширен\w*|standard|regular|extended|верси[яи]|вариант\w*|edition|version|ver|type)\b',_without_dispatch(details)):return False
+    if _dispatch_details(a)!=_dispatch_details(b):return False
     if any(d.get('identity_ambiguous') or d.get('source_superseded') for d in (a,b)):return False
     name=_dispatch_label(a.get('name'))
     models={_dispatch_label(d['model_family']) for d in (a,b) if d.get('model_family')}
     if len(models)>1 or (models and not all(d.get('model_family') for d in (a,b)) and models!={name}):return False
-    return bool(name and name==_dispatch_label(b.get('name')) and _dispatch_label(a.get('variant'))==_dispatch_label(b.get('variant')))
+    return bool(norm(name) and name==_dispatch_label(b.get('name')) and _dispatch_label(a.get('variant'))==_dispatch_label(b.get('variant')))
 
 
 def named_dispatch_release(item):
@@ -408,7 +471,7 @@ def named_dispatch_release(item):
     scale_markers=re.findall(r'(?<!\d)1\s*[/∶:⁄：]\s*\d+',item.get('name') or '')
     if any(canonical_scale(value)!=scale for value in scale_markers):return False
     def title(value):
-        return _dispatch_label(re.sub(r'(?<!\d)1\s*[/∶:⁄：]\s*\d+','',value or ''))
+        return norm(_dispatch_label(re.sub(r'(?<!\d)1\s*[/∶:⁄：]\s*\d+','',value or '')))
     name=title(item.get('name'))
     model=title(item.get('model_family'))
     if model and model!=name:return False
@@ -422,6 +485,8 @@ def propose(a,b,groups):
     left,right=a.offers,b.offers
     if evidence['photos']>=2 and dispatch_pair(left,right):
         return dict(decision='same',rule='seller-dispatch',reason='Общая публикация и модель. Продавец указал разные цены для отправки из Китая и Тайваня.')
+    if evidence['same_url'] and parallel_routes(left,right):
+        return dict(decision='uncertain',rule='dispatch-review',reason='Для разных маршрутов одной публикации нужно подтвердить одинаковую комплектацию.')
     sku_sets=[{sku for d in offers if (sku:=catalog_offer(d))} for offers in (left,right)]
     if any(len(skus)>1 for skus in sku_sets):
         return dict(decision='uncertain',rule='mixed-card',reason='В одной карточке несколько артикулов сайта.')

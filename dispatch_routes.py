@@ -12,7 +12,7 @@ import family_category
 import identity_merge
 import nsfw_policy
 import storage as s
-from domain import digest, dispatch_label, dispatch_origin, norm, now
+from domain import digest, dispatch_origin, norm, now
 
 DECISION='Одна комплектация. Разные цены отправки из Китая и Тайваня.'
 VK_SOURCE='https://vk.ru/sugoitoys'
@@ -54,10 +54,6 @@ def _commercial_pair(c,a,b,shops):
            or nsfw_policy.explicit_age_conflict(d) for d in (a,b)):return False
     if any(a.get(field)!=b.get(field) for field in ('status','nsfw_status','nsfw','date','expected_by','deadline','released_on')):return False
     if a.get('nsfw_status') in ('review','excluded'):return False
-    for d in (a,b):
-        text=' '.join([d.get(k) or '' for k in ('name','variant','evidence')]+(d.get('tags') or []))
-        if re.search(r'(?i)\b(?:с элементами 18\+|без цензуры|цензурирован\w*|цензурн\w*|нецензурн\w*)',text):return False
-        if re.search(r'(?i)цензур',text) and dispatch_label(d)!='Китай · возможна цензура':return False
     return True
 
 
@@ -83,7 +79,7 @@ def _same_album(c,entries):
         mapping=d.get('gallery_cache') or {}
         if not set(mapping)<=set(urls) or not set(mapping.values())<=files:return False
         if any(cache.get(u,name)!=name for u,name in mapping.items()):return False
-        if not _album_current(c,r):return False
+        if not _album_current(c,d,r['files']):return False
     return True
 
 
@@ -107,12 +103,16 @@ def _eligible(c,folder,entries,shops,blocked,inventory):
     return True
 
 
-def _album_current(c,entry):
-    item=entry['item']
-    files=entry['files']
+def _album_current(c,item,files):
     proof=s.meta(c,'dispatch-album:'+item['lot'],{})
     if proof:
         return proof==dict(revision=nsfw_policy.model_signature(c,item),files=sorted(files))
+    # A legacy URL-to-file cache has no binding to a known feed revision.
+    version=review_media.feed_version(c,item)
+    if version:
+        media=s.meta(c,review_media.key(item),{})
+        if media.get('feed_version')!=version:return False
+        return set(files)==set(media.get('files',[]))
     if VK_POST.fullmatch(item['url']):
         cache=item.get('gallery_cache') or {}
         if cache and set(cache)==set(item.get('gallery_urls') or []) and set(cache.values())==set(files):return True
@@ -137,7 +137,8 @@ def revalidate(c,previous,candidate,*,files=None):
             and _commercial_pair(c,candidate,other,s.rows(c,'shops'))
             and all(candidate.get(field)==previous.get(field) for field in
                     ('source_photo_count','source_fingerprint','gallery_urls','gallery_source','gallery_cache','photo_scope'))
-            and (files is None or files==record.get('files'))):return
+            and (files is None or files==record.get('files'))
+            and all(_album_current(c,d,record['files']) for d in (candidate,other))):return
     if any(families.membership(c,key)['manual'] for key in keys):return
     if s.meta(c,'family-category-owner:'+record['family'],{}).get('catalog_snapshot'):return
     if c.execute("SELECT 1 FROM sqlite_master WHERE name='duplicate_review_answers'").fetchone():
