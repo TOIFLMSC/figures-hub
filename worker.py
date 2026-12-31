@@ -25,6 +25,7 @@ import vk_bridge
 import exchange
 import feed_queue
 import feed_composition
+import initial_search
 import catalog_bridge
 import collection_sources
 import sale_policy
@@ -431,13 +432,16 @@ def retry_busy_job(path,job):
 
 
 def run_job(path,demo=False,feed=None):
+    first_search=None
     with s.db(path) as c:
         prune_feed(c)
         prefs=schedule.read(c)
         if feed:
             pending=s.get(c,'jobs',feed[0]['id'])
         else:
-            runnable=[j for j in reversed(s.rows(c,'jobs')) if j['state']=='В очереди'
+            jobs=s.rows(c,'jobs')
+            initial_search.recover(c,jobs)
+            runnable=[j for j in reversed(jobs) if j['state']=='В очереди'
                 and j.get('retry',0)<=time.time() and (j['mode']!='feed' or j.get('historical') or prefs['active'] and prefs['monitor'])
                 and (j['mode']!='feed' or not j.get('needs_model') or (ai.enabled() and budget.remaining(c)>0))]
             pending=next(iter(review_priority.job_order(c,runnable)),None)
@@ -454,7 +458,10 @@ def run_job(path,demo=False,feed=None):
             except LookupError:
                 q=None
         if kind!='feed' and (not q or q['revision']!=job['revision'] or q.get('paused')):
-            s.save(c,'jobs',dict(job,state='Отменено'))
+            if initial_search.applies(job):
+                initial_search.cancel(c,job)
+            else:
+                s.save(c,'jobs',dict(job,state='Отменено'))
             return True
         rule=collection_sources.policy(c)
         shops=collection_sources.shops(c)
@@ -464,8 +471,13 @@ def run_job(path,demo=False,feed=None):
                 s.save(c,'jobs',dict(job,state='Отменено',gaps=['Нет разрешённых источников.']))
                 return True
             q=selected[0]
-        job['state']='В работе'
-        s.save(c,'jobs',job)
+        if initial_search.applies(job):
+            first_search=initial_search.Search(c,job,q,jobs)
+            if job['state']!='В работе':
+                return True
+        else:
+            job['state']='В работе'
+            s.save(c,'jobs',job)
     if kind=='feed':
         try:
             return run_shared_feed(path,job,shops,demo,direct=feed is not None)
@@ -480,7 +492,6 @@ def run_job(path,demo=False,feed=None):
     processed=[]
     missing=[]
     attachments={}
-    cfg=config(demo)
     mode=job['mode']
     thread=q.get('thread_id')
 
@@ -492,19 +503,30 @@ def run_job(path,demo=False,feed=None):
             current=s.get(c,kind,q['id'])
             if current['revision']!=q['revision'] or current.get('paused'):
                 raise LookupError()
-        try:
-            reply=budget.invoke(path,job,task,body,thread)
-        except RuntimeError as e:
-            job["failed"]=True
-            gaps.append(str(e))
-            return {}
+        if first_search:
+            reply=first_search.invoke(path,task,body,thread)
+        else:
+            try:
+                reply=budget.invoke(path,job,task,body,thread)
+            except RuntimeError as e:
+                job["failed"]=True
+                gaps.append(str(e))
+                return {}
         thread=reply.get("thread_id")
         updates["thread_id"]=thread
-        gaps.extend(reply.get("gaps",[]))
+        if first_search and reply.get('gaps'):
+            gaps.append('Внешний поиск сообщил о неполных данных.')
+        else:
+            gaps.extend(reply.get("gaps",[]))
         return reply
 
     try:
-        if kind=="shops":
+        result=first_search.snapshot.get('result') if first_search else None
+        cfg=config(demo) if result is None else result['config']
+        if result is not None:
+            gaps,updates,items,posts,processed,missing,attachments=(
+                result[key] for key in ('gaps','updates','items','posts','processed','missing','attachments'))
+        elif kind=="shops":
             samples=[]
             for url in tg_only(q['sources']):
                 if cfg['telegram']:
@@ -654,8 +676,11 @@ def run_job(path,demo=False,feed=None):
                             item['image']=post['images'][0]
                 if job.get('failed'):
                     updates.pop('offsets',None)
+        if first_search and result is None:
+            first_search.checkpoint(path,dict(config=cfg, gaps=gaps, updates=updates, items=items,
+                posts=posts, processed=processed, missing=missing, attachments=attachments))
         with s.db(path) as c:
-            latest=s.get(c,kind,q["id"])
+            latest=first_search.guard(c) if first_search else s.get(c,kind,q["id"])
             if latest["revision"]!=q["revision"] or latest.get("paused"):
                 raise LookupError()
             if kind=='interests' and posts:
@@ -777,9 +802,15 @@ def run_job(path,demo=False,feed=None):
                 if unfinished:
                     job.update(needs_model=True,retry=time.time()+300)
             retry=bool(mode=='feed' and job.get('posts'))
-            s.save(c,'jobs',dict(job,state='В очереди' if retry else 'Частично' if gaps else 'Готово',
-                   gaps=latest['gaps'],count=len(hits),ended=now()))
+            if first_search:
+                first_search.complete(c,'Частично' if gaps else 'Готово',len(hits))
+            else:
+                s.save(c,'jobs',dict(job,state='В очереди' if retry else 'Частично' if gaps else 'Готово',
+                       gaps=latest['gaps'],count=len(hits),ended=now()))
     except Exception as exc:
+        if first_search:
+            first_search.fail(path,exc)
+            return True
         if isinstance(exc,sqlite3.OperationalError) and any(word in str(exc).lower() for word in ('locked','busy')):
             retry_busy_job(path,job)
             return True
@@ -798,7 +829,8 @@ def daily(path):
         if not preferences['active'] or budget.remaining(c)<=0:
             return
         prune_feed(c)
-        active={(j['kind'],j['target']) for j in s.rows(c,'jobs') if j['state'] in ('В очереди','В работе')
+        jobs=s.rows(c,'jobs')
+        active={(j['kind'],j['target']) for j in jobs if j['state'] in ('В очереди','В работе')
                 and (j['mode']!='feed' or preferences['monitor'] and j.get('retry',0)<=time.time())}
         if preferences['store_days']:
             for shop in collection_sources.shops(c):
@@ -811,7 +843,7 @@ def daily(path):
         if active:
             return
         for q in sorted(s.rows(c,'interests'),key=lambda q:(q.get('last_day',''),q['id'])):
-            if q.get('paused') or ('interests',q['id']) in active:
+            if q.get('paused') or ('interests',q['id']) in active or initial_search.blocked(c,q,jobs):
                 continue
             if datetime.now(MOSCOW).hour>=preferences['hour'] and q.get("last_day")!=now()[:10] and q.get('daily_attempt')!=now()[:10]:
                 s.enqueue(c,'interests',q['id'],'daily')

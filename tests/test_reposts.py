@@ -25,16 +25,18 @@ class RepostTests(TestCase):
         self.item=dict(name='Forest Hero',character='Hero',franchise='Forest',maker='Studio',
                        scale='1/6',variant='Standard',url=self.url,vendor='Shop',price=12000,
                        status='preorder',date='2026-05-01')
+        self.text='Предзаказ открыт\nСтандартная версия\nПолная стоимость: 12 000 ₽'
         s.setup(self.path)
         with s.db(self.path) as c:
             s.remember(c,'forum:config',dict(chat='-100111',inbox='-100222',cursor=10))
+            self.shop=s.save(c,'shops',dict(name='Shop',sources=[dict(url='https://t.me/figures',role='Товары')]))
         self.inbox_page=forum_inbox.transport.inbox_page
         self.page=self.enterContext(patch.object(forum_inbox.transport,'inbox_page'))
         self.recheck=self.enterContext(patch.object(forum_inbox.tg,'recheck'))
         self.album=self.enterContext(patch.object(forum_inbox.tg,'album',return_value=[]))
         self.extract=self.enterContext(patch.object(forum_inbox.local_extract,'extract',return_value=(self.item,'')))
         self.enterContext(patch.object(forum_inbox.budget,'invoke',side_effect=AssertionError('Model call')))
-        self.recheck.return_value=([dict(url=self.url,text='Publication',date='2026-05-01')],[])
+        self.recheck.return_value=([dict(url=self.url,text=self.text,date='2026-05-01')],[])
 
     def poll(self,number=11,url=None):
         self.page.return_value=([dict(id=number,group=str(number),url=self.url if url is None else url)],number)
@@ -43,7 +45,9 @@ class RepostTests(TestCase):
         self.assertTrue(forum_inbox.poll(self.path))
 
     def store(self,c,**values):
-        d=Item.model_validate(dict(self.item,**values)).normalized()
+        defaults=dict(self.item,shop_id=self.shop,source_url='https://t.me/figures',
+                      source_fingerprint=s.digest(self.text))
+        d=Item.model_validate(dict(defaults,**values)).normalized()
         s.store_item(c,d)
         return d
 
@@ -52,10 +56,11 @@ class RepostTests(TestCase):
         Image.new('RGB',(48,60),'blue').save(buffer,format='JPEG')
         return buffer.getvalue()
 
-    def test_known_favorite_before_processing_and_no_resurrection(self):
+    def test_known_favorite_after_verification_and_no_resurrection(self):
         with s.db(self.path) as c:
-            d=self.store(c,url='https://t.me/Figures/123')
+            d=self.store(c)
         self.poll()
+        self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             self.assertFalse(reposts.pending(c))
             self.assertEqual(reposts.priority_keys(c),{d['key']})
@@ -68,6 +73,7 @@ class RepostTests(TestCase):
             self.assertFalse(c.execute('SELECT favorite FROM editions').fetchone()[0])
         self.assertFalse(forum_inbox.process(self.path))
         self.poll(12)
+        self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             self.assertEqual(reposts.priority_keys(c),{d['key']})
             self.assertEqual(c.execute('SELECT count(*) FROM forum_inbox').fetchone()[0],2)
@@ -103,6 +109,7 @@ class RepostTests(TestCase):
             self.assertEqual(reposts.priority_urls(c),{self.url})
             self.assertFalse(s.rows(c,'interests'))
             d=self.store(c)
+        self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             self.assertFalse(reposts.pending(c))
             self.assertEqual(reposts.priority_keys(c),{d['key']})
@@ -113,7 +120,7 @@ class RepostTests(TestCase):
 
     def test_verified_source_reuses_saved_edition_without_rerunning_extraction(self):
         with s.db(self.path) as c:
-            d=self.store(c,source_fingerprint=s.digest('Publication'))
+            d=self.store(c)
         self.poll()
         self.assertTrue(forum_inbox.process(self.path))
         self.extract.assert_not_called()
@@ -123,55 +130,54 @@ class RepostTests(TestCase):
             self.assertEqual(c.execute('SELECT count(*) FROM listings').fetchone()[0],1)
 
     def test_ambiguous_batch_and_manual_choice(self):
-        self.poll()
+        from test_repost_composition import prepare_pair
         with s.db(self.path) as c:
-            a=self.store(c)
-            b=self.store(c,name='Forest Hero Deluxe',variant='Deluxe')
+            a,b=prepare_pair(c,11)
+            self.url=a['url']
         with s.db(self.path) as c:
             self.assertEqual(reposts.pending(c)[0]['state'],'Нужна проверка')
             self.assertFalse(reposts.priority_keys(c))
             self.assertEqual(set(reposts.choices(c,self.url)),{a['key'],b['key']})
             self.assertFalse(reposts.bind_choice(c,11,'unrelated'))
-            self.assertTrue(reposts.bind_choice(c,11,b['key']))
+            self.assertFalse(reposts.bind_choice(c,11,b['key']))
+            key=next(k for k,v in reposts.choice_labels(c,11,self.url).items() if 'DLC' in v)
+            self.assertTrue(reposts.bind_choice(c,11,key))
             self.assertFalse(reposts.bind_choice(c,11,a['key']))
             self.assertFalse(reposts.pending(c))
             self.assertEqual([r[0] for r in c.execute('SELECT key FROM editions WHERE favorite=1')],[b['key']])
 
-    def test_unlisted_variants_can_be_chosen_once_after_restart(self):
-        self.poll()
-        self.extract.return_value=(None,'')
-        self.enterContext(patch.object(forum_inbox.ai,'enabled',return_value=True))
-        self.enterContext(patch.object(forum_inbox.budget,'invoke',return_value=dict(
-            items=[self.item,dict(self.item,price=15000,character='Other')])))
-        self.album.return_value=[self.photo()]
-        self.assertTrue(forum_inbox.process(self.path))
+    def test_stored_variants_can_be_chosen_once_after_restart(self):
+        from test_repost_composition import prepare_pair
+        with s.db(self.path) as c:
+            self.url=prepare_pair(c,11)[0]['url']
         s.setup(self.path)
         with s.db(self.path) as c:
             choices=reposts.choice_labels(c,11,self.url)
             self.assertEqual(len(set(choices.values())),2)
-            self.assertFalse(s.rows(c,'interests'))
-            self.assertFalse(c.execute('SELECT 1 FROM listings').fetchone())
-            key=next(k for k,label in choices.items() if 'Other' in label)
+            self.assertEqual(reposts.pending(c)[0]['interest']['status'],'local')
+            self.assertTrue(s.rows(c,'interests')[0]['paused'])
+            self.assertFalse(s.rows(c,'jobs'))
+            self.assertEqual(c.execute('SELECT count(*) FROM listings').fetchone()[0],2)
+            key=next(k for k,label in choices.items() if 'DLC' in label)
             self.assertTrue(reposts.bind_choice(c,11,key))
             self.assertFalse(reposts.bind_choice(c,11,key))
             self.assertFalse(reposts.pending(c))
-            self.assertEqual(s.rows(c,'interests')[0]['query'],'Other')
-            self.assertEqual(c.execute('SELECT count(*) FROM listings').fetchone()[0],1)
+            self.assertEqual(s.rows(c,'interests')[0]['query'],'Hero')
+            self.assertEqual(c.execute('SELECT count(*) FROM listings').fetchone()[0],2)
             self.assertEqual(c.execute("SELECT json_extract(value,'$.photo_scope') FROM listings").fetchone()[0],'shared')
-            self.assertNotEqual(c.execute('SELECT files FROM albums').fetchone()[0],'[]')
 
     def test_shared_choice_revalidates_category_and_source(self):
-        self.poll()
-        self.extract.return_value=(dict(self.item,photo_scope='shared'),'')
-        self.assertTrue(forum_inbox.process(self.path))
+        from test_repost_composition import prepare_pair
         with s.db(self.path) as c:
+            a,b=prepare_pair(c,11)
+            self.url=a['url']
             key=next(iter(reposts.choice_labels(c,11,self.url)))
-            s.remember(c,'nsfw:veto:'+nsfw_policy.identity(self.item),'Вето')
+            s.remember(c,'nsfw:veto:'+nsfw_policy.identity(a),'Вето')
             self.assertFalse(reposts.bind_choice(c,11,key))
-            s.remember(c,'nsfw:veto:'+nsfw_policy.identity(self.item),'')
+            s.remember(c,'nsfw:veto:'+nsfw_policy.identity(a),'')
             s.remember(c,'sources:collection',dict(sources={},walls={}))
             self.assertFalse(reposts.bind_choice(c,11,key))
-            self.assertFalse(c.execute('SELECT 1 FROM listings').fetchone())
+            self.assertFalse(c.execute('SELECT 1 FROM editions WHERE favorite=1').fetchone())
             self.assertTrue(reposts.dismiss(c,11))
             self.assertFalse(reposts.bind_choice(c,11,key))
 
@@ -221,12 +227,11 @@ class RepostTests(TestCase):
             self.assertEqual(c.execute('SELECT count(*) FROM forum_events').fetchone()[0],1)
 
     def test_stale_candidate_after_a_newer_source_revision(self):
-        self.poll()
-        self.extract.return_value=(dict(self.item,photo_scope='shared'),'')
-        self.assertTrue(forum_inbox.process(self.path))
+        from test_repost_composition import prepare_pair
         with s.db(self.path) as c:
+            self.url=prepare_pair(c,11)[0]['url']
             key=next(iter(reposts.choice_labels(c,11,self.url)))
-            self.store(c,name='Another listing',source_fingerprint='newer')
+            self.store(c,url=self.url,name='Another listing',source_fingerprint='newer')
         with s.db(self.path) as c:
             self.assertNotIn(key,reposts.choice_labels(c,11,self.url))
             self.assertFalse(reposts.bind_choice(c,11,key))
@@ -241,13 +246,13 @@ class RepostTests(TestCase):
                     old=self.store(c,source_fingerprint='before')
                     if manual:my_collection.favorite(c,old['key'],True,edition=True)
                 self.poll(11+manual)
-                self.recheck.return_value=([dict(url=self.url,text='Changed')],[])
+                self.recheck.return_value=([dict(url=self.url,text=self.text+'\nChanged')],[])
                 self.extract.return_value=(dict(self.item,name='Changed',character='New Hero'),'')
                 self.assertTrue(forum_inbox.process(self.path))
                 with s.db(self.path) as c:
                     self.assertEqual(c.execute('SELECT favorite FROM editions WHERE key=?',(old['key'],)).fetchone()[0],manual)
                     choices=reposts.choice_labels(c,11+manual,self.url)
-                    self.assertTrue(any('Changed' in value for value in choices.values()))
+                    self.assertFalse(choices)
                     self.assertFalse(reposts.priority_keys(c))
 
     def test_repost_stars_a_specific_edition_in_favorite_family(self):
@@ -255,10 +260,15 @@ class RepostTests(TestCase):
         with s.db(self.path) as c:
             a=self.store(c,url='https://t.me/figures/39')
             b=self.store(c,name='Forest Hero Deluxe',variant='Deluxe')
+            self.recheck.return_value=([dict(url=self.url,text=self.text.replace('Стандартная версия','Deluxe'))],[])
+            self.extract.return_value=(dict(self.item,name='Forest Hero Deluxe',variant='Deluxe'),'')
+            c.execute('UPDATE listings SET value=json_set(value,"$.source_fingerprint",?) WHERE lot=?',
+                      (s.digest(self.recheck.return_value[0][0]['text']),b['lot']))
             family=families.membership(c,a['key'])['family']
             families.move(c,b['key'],family,single_edition=True)
             my_collection.favorite(c,a['key'],True,edition=True)
         self.poll()
+        self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             self.assertEqual(c.execute('SELECT favorite FROM editions WHERE key=?',(b['key'],)).fetchone()[0],1)
             families.move(c,b['key'],single_edition=True)
@@ -278,14 +288,13 @@ class RepostTests(TestCase):
             self.assertFalse(reposts.eligible(c,dict(item,source_fingerprint='other')))
 
     def test_model_or_owner_review_must_precede_shared_selection(self):
-        self.poll()
-        self.extract.return_value=(dict(self.item,nsfw_status='review',photo_scope='shared'),'')
-        self.assertTrue(forum_inbox.process(self.path))
+        from test_repost_composition import prepare_pair
         with s.db(self.path) as c:
+            self.url=prepare_pair(c,11,review=True)[0]['url']
             self.assertFalse(reposts.choice_labels(c,11,self.url))
             review=s.rows(c,nsfw_policy.REVIEW_KIND)[0]
             nsfw_policy.decide(c,review['id'],'adult','Подтверждено')
-            self.assertFalse(c.execute('SELECT 1 FROM listings').fetchone())
+            self.assertFalse(c.execute('SELECT 1 FROM editions WHERE favorite=1').fetchone())
             key=next(iter(reposts.choice_labels(c,11,self.url)))
             self.assertTrue(reposts.bind_choice(c,11,key))
             self.assertFalse(reposts.pending(c))
@@ -368,6 +377,7 @@ class RepostTests(TestCase):
             first=self.store(c)
             other=self.store(c,name='Other model',variant='Other',url='https://t.me/figures/321')
         self.poll()
+        self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             s.move_listing(c,first['lot'],other['key'])
             self.assertEqual(reposts.priority_keys(c),{other['key']})
@@ -392,6 +402,7 @@ class RepostTests(TestCase):
         with s.db(self.path) as c:
             d=self.store(c,nsfw_status='review')
         self.poll()
+        self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             self.assertFalse(reposts.priority_keys(c))
             review=nsfw_policy.pending(c)['items'][0]
@@ -465,13 +476,15 @@ class RepostTests(TestCase):
             self.assertFalse(c.execute("SELECT favorite FROM editions WHERE key=?",(saved['key'],)).fetchone()[0])
         for number in (125,126):
             url=f'https://t.me/figures/{number}'
-            self.recheck.return_value=([dict(url=url,text='Publication')],[])
+            self.recheck.return_value=([dict(url=url,text=self.text)],[])
             self.extract.return_value=(dict(self.item,url=url),'')
             self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             self.assertEqual([p['id'] for p in reposts.pending(c)],[12])
         self.assertFalse(forum_inbox.process(self.path))
         self.poll(17,removed['url'])
+        self.recheck.return_value=([dict(url=removed['url'],text=self.text)],[])
+        self.assertTrue(forum_inbox.process(self.path))
         with s.db(self.path) as c:
             self.assertIn(removed['key'],reposts.priority_keys(c))
             c.execute("CREATE UNIQUE INDEX forum_inbox_source ON forum_inbox(url) WHERE url<>''")
@@ -494,7 +507,7 @@ class RepostTests(TestCase):
                     self.assertFalse(reposts.pending(c))
                 else:
                     self.assertEqual(tuple(row),(1,'',self.url))
-                    self.assertEqual([(x['id'],x['state']) for x in reposts.pending(c)],[(13,'Нужна проверка')])
+                    self.assertEqual([(x['id'],x['state']) for x in reposts.pending(c)],[(13,'Ожидает')])
                 self.assertFalse(reposts.priority_keys(c))
                 self.assertEqual([r[0] for r in c.execute('SELECT key FROM editions WHERE favorite=1')],[old['key']])
                 self.assertFalse(s.rows(c,'jobs'))

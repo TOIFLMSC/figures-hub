@@ -10,7 +10,7 @@ import edition_checks
 import families
 import sale_policy
 
-from domain import now, accepts, score, Item, digest, since, edition_key, norm, price_fields, preorder_bonus
+from domain import now, accepts, score, Item, digest, since, edition_key, norm, price_fields, preorder_bonus, dispatch_origin
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -288,7 +288,6 @@ def source_quote(c,d):
     """Apply a checked quote only to the same seller post revision and edition."""
     fingerprint=d.get('source_fingerprint')
     if not fingerprint:return d
-    from domain import dispatch_origin
     country=dispatch_origin(d)
     fields=(d['url'],fingerprint,norm(d.get('variant') or ''))
     quote=meta(c,'source-quote:'+digest(*fields,country)) if country else None
@@ -305,7 +304,208 @@ def source_quote(c,d):
     return dict(result,**price_fields(result))
 
 
+def post_identity_reviews(c):
+    """Pending conflicts are kept outside the visible offer inventory."""
+    return [json.loads(row[0]) for row in c.execute(
+        "SELECT value FROM metadata WHERE key GLOB 'post-identity-review:*' ORDER BY key")]
+
+
+def _post_identity_review(c, d):
+    key = 'post-identity-review:' + digest(d['url'], d.get('source_fingerprint'))
+    pending = meta(c, key, {})
+    candidates = pending.get('candidates', [])
+    if d not in candidates:
+        candidates.append(d)
+    existing = [r[0] for r in c.execute(
+        "SELECT lot FROM listings WHERE json_extract(value,'$.url')=? ORDER BY lot", (d['url'],))]
+    remember(c, key, dict(url=d['url'], source_fingerprint=d.get('source_fingerprint'),
+                          reason=d['identity_issue'], candidates=candidates, existing_lots=existing))
+
+
+def _preserve_post_observation(d, old):
+    """Fill only missing observations of the same seller position and revision."""
+    if (not d.get('source_fingerprint') or not d.get('shop_id')
+            or any(d.get(k) != old.get(k) for k in ('url', 'shop_id', 'variant'))
+            or dispatch_origin(d) != dispatch_origin(old)):
+        return
+    if not d.get('source_url') and old.get('source_url'):
+        d['source_url'] = old['source_url']
+    if d['source_fingerprint'] != old.get('source_fingerprint'):
+        return
+    if not d.get('date') and old.get('date'):
+        d['date'] = old['date']
+    urls = d.get('gallery_urls') or []
+    count = d.get('source_photo_count') or 0
+    if not count or len(urls) < count:
+        previous = old.get('gallery_urls') or []
+        if previous:
+            d['gallery_urls'] = list(dict.fromkeys([*previous, *urls]))
+            d['gallery_source'] = old.get('gallery_source', '')
+            d['image'] = old.get('image', '') or d.get('image', '')
+        if not count:
+            d['source_photo_count'] = old.get('source_photo_count') or 0
+
+
+def _registered_vendor(c, d):
+    """Only a current shop name on its active source can replace a seller label."""
+    from tariffs import item_sources
+    try:
+        shop = get(c, 'shops', d['shop_id'])
+    except LookupError:
+        return False
+    sources = item_sources(d)
+    return (norm(shop['name']) == norm(d.get('vendor', ''))
+            and any(source['role'] not in ('Правила', 'Отзывы') and source['url'].lower() in sources
+                    for source in shop['sources']))
+
+
+def _raw_route_conflict(d):
+    raw = d.get('raw_costs') or {}
+    if not raw:
+        return False
+    if raw.keys() - {'rate', 'fee', 'shipping', 'evidence'}:
+        return True
+    evidence = raw.get('evidence') or ''
+    if not isinstance(evidence, str):
+        return True
+    origin = dispatch_origin(dict(evidence=evidence))
+    return bool(origin and origin != dispatch_origin(d))
+
+
+def _observed_quote(c, d, old):
+    """Only an exact repeat of a system-archived publication may restore its status."""
+    if old.get('status') != 'archive' or d.get('status') == 'archive':
+        return old
+    marker = meta(c, 'unavailable-post:' + old['lot'], {})
+    if marker.get('archive') != digest(dump(old)):
+        return old
+    original = dict(old, status=marker['status'], evidence=marker['evidence'])
+    fields = ('url', 'source_url', 'source_fingerprint', 'shop_id', 'vendor', 'name', 'character',
+              'franchise', 'maker', 'scale', 'height_cm', 'variant', 'model_family', 'jan', 'date',
+              'price', 'currency', 'deposit', 'status', 'condition', 'production', 'evidence', 'tags',
+              'source_photo_count', 'gallery_urls', 'raw_costs', 'rate', 'fee', 'shipping', 'defects',
+              'expected_by', 'deadline', 'released_on', 'preorder_bonus', 'nsfw', 'nsfw_status', 'nsfw_reason')
+    if all(d.get(k) == original.get(k) for k in fields):
+        return original
+    return old
+
+
+def _route_conflict(c, d, old):
+    """Check the actual destination lot, including incomplete seller readings."""
+    import nsfw_policy
+    if not old or not (dispatch_origin(d) or dispatch_origin(old)):
+        return False
+    if (not d.get('shop_id') or not d.get('source_fingerprint') or not dispatch_origin(d)
+            or any(d.get(k) != old.get(k) for k in ('url', 'shop_id', 'variant'))
+            or dispatch_origin(d) != dispatch_origin(old)
+            or nsfw_policy.identity(d) != nsfw_policy.identity(old)):
+        return True
+    if norm(d.get('vendor', '')) != norm(old.get('vendor', '')) and not _registered_vendor(c, d):
+        return True
+    if d.get('source_url') and old.get('source_url') and d['source_url'] != old['source_url']:
+        return True
+    if old.get('status') == 'archive' and d.get('status') != 'archive':
+        return True
+    return (d.get('price') is None and old.get('price') is not None
+            or edition_checks.single_post_disagreement(d, old))
+
+
+def _prepare_offer(c, d, hits):
+    """Select a route once, then check its resolved lot before any overwrite."""
+    import nsfw_policy
+    if _raw_route_conflict(d):
+        d.update(identity_ambiguous=True, identity_issue='Исходные условия доставки противоречат предложению.')
+        return
+    if d.get('source_replaced') or d.get('source_superseded'):
+        previous = c.execute('SELECT value FROM listings WHERE lot=?', (d['lot'],)).fetchone()
+        return json.loads(previous[0]) if previous else {}
+    route = dispatch_origin(d)
+    if route or (not d.get('variant') and sale_policy.social(d)):
+        rows = [json.loads(row[0]) for row in c.execute(
+            """SELECT value FROM listings WHERE json_extract(value,'$.url')=?
+               AND NOT coalesce(json_extract(value,'$.source_replaced'),0)
+               AND NOT coalesce(json_extract(value,'$.source_disabled'),0)
+               AND NOT coalesce(json_extract(value,'$.source_superseded'),0)""", (d['url'],))]
+        if d.get('source_fingerprint') and d.get('shop_id'):
+            edition_checks.resolve_single_post(c, d, [_observed_quote(c, d, old) for old in rows])
+            if d.get('identity_issue'):
+                return
+        # A bare name is not enough to reuse a quote when a route or paid
+        # variant was omitted, even if the nominal lot is still available.
+        base = nsfw_policy.identity(dict(d, variant=''))
+        peers = [old for old in rows if dispatch_origin(old)
+                 and nsfw_policy.identity(dict(old, variant='')) == base]
+        if peers:
+            if (not route or not d.get('source_fingerprint') or not d.get('shop_id')
+                    or any(old.get('shop_id') != d['shop_id'] for old in peers)
+                    or (not d.get('variant') and any(old.get('variant') for old in peers))):
+                d.update(identity_ambiguous=True, identity_issue='Не подтверждены продавец, редакция или маршрут поставки.')
+                return
+            matches = [old for old in peers if old.get('variant') == d.get('variant')
+                       and dispatch_origin(old) == route]
+            if len(matches) > 1:
+                d.update(identity_ambiguous=True, identity_issue='Для маршрута найдено несколько предложений.')
+                return
+            if matches:
+                d.update(key=matches[0]['key'], lot=matches[0]['lot'])
+            elif d.get('variant') and any(old['lot'] == d['lot'] for old in peers):
+                edition_checks.resolve(c, d)
+    retain_route_lot(c, d, hits)
+    previous = c.execute('SELECT value FROM listings WHERE lot=?', (d['lot'],)).fetchone()
+    old = json.loads(previous[0]) if previous else hits.get(d['lot'], {})
+    if _route_conflict(c, d, _observed_quote(c, d, old)):
+        d.update(identity_ambiguous=True, identity_issue='Условия или привязка маршрута отличаются от сохранённого предложения.')
+        return
+    _preserve_post_observation(d, old)
+    return old
+
+
 def store_item(c,d):
+    old = _prepare_offer(c, d, {})
+    if d.get('identity_issue'):
+        raise ValueError(d['identity_issue'])
+    _write_listing(c, source_quote(c,d), old)
+
+
+def _current_listing(c, old):
+    row = c.execute('SELECT edition,value FROM listings WHERE lot=?', (old['lot'],)).fetchone()
+    if not row or row['edition'] != old['key'] or json.loads(row['value']) != old:
+        raise ValueError('Сохранённое предложение изменилось. Обновите карточку.')
+
+
+def store_repriced(c, old, revised, *, parcel=False):
+    """Apply only tariff and parcel changes to the exact saved quote."""
+    _current_listing(c, old)
+    allowed = {'rate', 'fee', 'shipping', 'raw_costs', 'total', 'total_range',
+               'price_confidence', 'missing_costs', 'evidence'}
+    if parcel:
+        allowed.update(('weight_kg', 'volume_weight_kg', 'dimensions_cm', 'parcel_evidence', 'parcel_locked'))
+    else:
+        import stores
+        expected = stores.prepare(dict(old, shop_id=None), rows(c, 'shops')).get('shop_id')
+        if revised.get('shop_id') != expected:
+            raise ValueError('Изменилось соответствие предложения магазину.')
+        allowed.add('shop_id')
+    if any(old.get(k) != revised.get(k) for k in old.keys() - allowed):
+        raise ValueError('При пересчёте изменились условия предложения.')
+    d = dict(old, **{k: revised[k] for k in allowed if k in revised})
+    if dispatch_origin(d) != dispatch_origin(old) or _raw_route_conflict(old) or _raw_route_conflict(d):
+        raise ValueError('При пересчёте изменился маршрут доставки.')
+    _write_listing(c, d, old)
+
+
+def archive_unavailable(c, old):
+    """A confirmed missing publication only changes availability and its reason."""
+    _current_listing(c, old)
+    d = dict(old, status='archive', evidence='Публикация больше недоступна при повторной проверке. ' + old['evidence'])
+    _write_listing(c, d, old)
+    archived = c.execute('SELECT value FROM listings WHERE lot=?', (old['lot'],)).fetchone()[0]
+    remember(c, 'unavailable-post:' + old['lot'], dict(archive=digest(archived), status=old['status'],
+                                                        evidence=old['evidence']))
+    return d
+
+
+def _write_listing(c, d, old):
     if sale_policy.source_disabled(c,d.get('url')):
         raise ValueError('Сайт YumeGram отключён как источник предложений.')
     if sale_policy.replaced_heading(c,d):
@@ -314,9 +514,6 @@ def store_item(c,d):
         raise ValueError('Публикация с живыми фото Bookari исключена из каталога.')
     if not d.get('source_superseded') and sale_policy.bulk_excluded_item(c,d):
         raise ValueError('Сборная публикация исключена из каталога.')
-    d=source_quote(c,d)
-    previous=c.execute("SELECT value FROM listings WHERE lot=?",(d['lot'],)).fetchone()
-    old=json.loads(previous[0]) if previous else {}
     bonus=offer_bonus(c,d)
     unchanged_source=old.get('url')==d['url'] and old.get('date')==d.get('date') and bool(old.get('source_fingerprint')) and old['source_fingerprint']==d.get('source_fingerprint')
     if not bonus and unchanged_source:
@@ -328,10 +525,10 @@ def store_item(c,d):
     if old.get('image') and not d.get('image'):
         d=dict(d,image=old['image'])
     if old.get('gallery_urls') and not d.get('gallery_urls'):
-        d=dict(d,gallery_urls=old['gallery_urls'],source_photo_count=old.get('source_photo_count',0),gallery_source=old.get('gallery_source',''))
+        d=dict(d,gallery_urls=old['gallery_urls'],source_photo_count=d.get('source_photo_count') or old.get('source_photo_count',0),gallery_source=old.get('gallery_source',''))
     if old.get('gallery_cache'):
-        cache={**old['gallery_cache'],**d.get('gallery_cache',{})}
-        d=dict(d,gallery_cache={u:cache[u] for u in d.get('gallery_urls',[]) if u in cache})
+        cache = {**old['gallery_cache'], **d.get('gallery_cache', {})}
+        d['gallery_cache'] = {url: cache[url] for url in d.get('gallery_urls', []) if url in cache}
     d=owner_gallery_order(c,d)
     if old.get('model_family') and not d.get('model_family'):
         d=dict(d,model_family=old['model_family'])
@@ -353,7 +550,7 @@ def store_item(c,d):
             dispatch_routes.revalidate(c,old,d)
     if changed:
         _event(c,d,checked)
-        if previous:
+        if old:
             c.execute("UPDATE notices SET status='Устарело' WHERE lot=? AND status='Ожидает'",(d['lot'],))
             # Another interest can update a shared lot while its former price
             # still passes the budget of an unrelated, stricter subscription.
@@ -366,6 +563,8 @@ def store_item(c,d):
         _update_confidence(c,d['lot'],d['price_confidence'])
     c.execute("INSERT OR IGNORE INTO editions(key,created) VALUES(?,?)",(d['key'],checked))
     c.execute("INSERT OR REPLACE INTO listings VALUES(?,?,?,?)",(d['lot'],d['key'],dump(d),checked))
+    if old.get('status') == 'archive' and d.get('status') != 'archive':
+        c.execute('DELETE FROM metadata WHERE key=?', ('unavailable-post:' + d['lot'],))
     families.assign(c,d)
     if old.get('key') and old['key']!=d['key']:
         import reposts
@@ -767,7 +966,6 @@ def reconcile_post_duplicates(c, urls=None):
 
 def retain_route_lot(c,d,hits):
     """Keep quote IDs stable when both prices use the same product name and URL."""
-    from domain import dispatch_origin
     country=dispatch_origin(d)
     if not d.get('source_fingerprint'):return
     related=[json.loads(row[0]) for row in c.execute('SELECT value FROM listings WHERE edition=?',(d['key'],))]
@@ -882,13 +1080,20 @@ def transfer(c,kind,query,items,*,semantic=False,live=False,update_tracked=False
                 hits[replay['lot']]=dict(replay,rank=rank)
                 remember_interest(c,query,replay,rank,local=True)
             continue
-        old=nsfw_policy.existing_offer(c,d) if d.get('nsfw_status') else None
-        if old:
+        old=nsfw_policy.existing_offer(c,d) if d.get('nsfw_status') or dispatch_origin(d) else None
+        if (old and nsfw_policy.identity(old) == nsfw_policy.identity(d)
+                and not edition_checks.single_post_disagreement(d, _observed_quote(c, d, old))):
             d.update(key=old['key'],lot=old['lot'])
         else:edition_checks.resolve(c,d, list(hits.values())+query.get('results',[]) if kind=='searches' else ())
+        if not d.get('identity_issue'):
+            _prepare_offer(c, d, hits)
+        if d.get('identity_issue'):
+            if kind == 'interests':
+                _post_identity_review(c, d)
+            rejected += 1
+            continue
         reused=(d.get('matched_by')=='Повторное предложение из того же поста'
                 or d.get('matched_by')=='Повторный разбор одного объявления' and edition_checks.post_heading(item))
-        retain_route_lot(c,d,hits)
         d=owner_gallery_order(c,d)
         d=preserve_parcel(c,d)
         use_semantic=semantic and (semantic!='feed' or query['id'] in item.get('interest_ids',[]))

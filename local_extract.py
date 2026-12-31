@@ -63,6 +63,7 @@ _VARIANT = re.compile(
 _ROUTE = re.compile(r'\b(?:доставк\w*|отправк\w*|из китая|из тайваня|из японии)\b', re.I)
 _DISPATCH = re.compile(r'доставка из (?:китая|тайваня)(?: \(возможно попадание под цензуру\))?', re.I)
 _SUGOI = re.compile(r'https://t\.me/sugoitoys(?:uncensored)?/[1-9][0-9]*')
+_YUME = re.compile(r'https://t\.me/yumegram/[1-9][0-9]*', re.I)
 _BUST_EDITION = 'эксклюзивная версия (+ сменный бюст без одежды)'
 _ACCESSORY = re.compile(r'^(?:аксессуар\w*|набор аксессуаров|дополнени\w*|'
                         r'(?:сменная |дополнительная )?(?:голова|подставка|деталь)|'
@@ -86,8 +87,8 @@ def _kind(title):
     return 'variant' if _VARIANT.fullmatch(base) else 'unknown'
 
 
-def _block(title, fields):
-    kind = _kind(title)
+def _block(title, fields, kind=None):
+    kind = kind or _kind(title)
     prices = fields.get('price', [])
     deposits = fields.get('deposit', [])
     contents = fields.get('contents', [])
@@ -113,8 +114,126 @@ def _sugoi_bust_pair(blocks):
             and _variant_key(blocks[1]['title']) == _BUST_EDITION)
 
 
+_YUME_TITLES = {
+    'обычная версия': 'standard', 'стандартная версия': 'standard', 'версия обычная': 'standard',
+    'основная версия': 'standard', 'обычная версия (sfw)': 'standard', 'стандартная версия (sfw)': 'standard',
+    'обычная версия + dlc': 'dlc', 'обычная версия + dlc (nsfw)': 'dlc',
+    'версия с dlc (nsfw)': 'dlc', 'обычная версия с dlc (nsfw)': 'dlc',
+    'версия 18+': '18+', '18+ версия': '18+', 'версия +18': '18+',
+    'ex версия': 'ex', 'расширенная версия (18+)': 'extended',
+    'одетая версия': 'clothed', 'обнаженная версия': 'unclothed',
+    'в купальнике': 'swimsuit', 'без купальника': 'without swimsuit',
+    'версия в платье': 'dress', 'версия с ленточкой': 'ribbon',
+    'коллекционное издание': 'collector', 'премиум издание': 'premium',
+}
+_YUME_PAIRS = {
+    frozenset(pair) for pair in (('standard', 'dlc'), ('standard', '18+'), ('standard', 'ex'),
+                               ('standard', 'extended'), ('clothed', 'unclothed'),
+                               ('swimsuit', 'without swimsuit'), ('dress', 'ribbon'),
+                               ('collector', 'premium'), ('a', 'b'))
+}
+_YUME_LETTER = re.compile(
+    r'версия ([aаbв])(?:\s*:\s*([^:]+)| \(([^()]+)\))')
+_YUME_DETAILS = {'комплектация': 'contents', 'депозит': 'deposit', 'полная стоимость': 'price'}
+_YUME_FOOTER = re.compile(
+    r'(?:Депозит входит в полную стоимость|Доставка оплачивается отдельно|'
+    r'Цена указана на день публикации|По заказам пишите сюда или в ЛС Сообщества|'
+    r'Артикул: \d{4,}|Исполним вашу мечту, привезём желаемую фигурку|'
+    r'#\w+(?: +#\w+)*)', re.I)
+
+
+def _yume_title(title):
+    label = title.casefold().replace('ё', 'е')
+    letter = _YUME_LETTER.fullmatch(label)
+    if letter and (letter[2] or letter[3]) in (
+            'обычная одежда', 'нижнее белье', 'обычное лицо', 'высунутый язык'):
+        return letter[1].translate(str.maketrans('ав', 'ab'))
+    return _YUME_TITLES.get(label)
+
+
+def _yume_contents(block):
+    """A paid add-on must include the figure or explicitly include its base edition."""
+    contents = block['contents'].casefold().replace('ё', 'е')
+    key = block['seller_edition']
+    if not contents:
+        return key not in ('ex', 'extended', 'collector', 'premium', 'swimsuit', 'without swimsuit')
+    parts = re.split(r'\s+\+\s+(?![^()]*\))', contents)
+    if key in ('swimsuit', 'without swimsuit'):
+        return parts == ['статуя', 'подставка']
+    if key in ('dlc', 'extended') and parts[0] in ('обычная версия', 'стандартная версия'):
+        return len(parts) > 1 and all(re.fullmatch(
+            r'(?:сменн(?:ое тело|ые обнаженные части тела|ая грудь)(?: \(18\+\))?|'
+            r'обнаженное тело|галстук|руки|сменная голова)', part) for part in parts[1:])
+    if not re.fullmatch(r'статуя(?: с персонажем| персонажа)?|тело (?:персонажа )?в (?:одежде|платье)', parts[0]):
+        return False
+    if key in ('ex', 'extended', 'dlc', 'collector', 'premium') and len(parts) < 2:
+        return False
+    return all(re.fullmatch(
+        r'подставка|платформа|база|табличка с именем|голова|бутылка|бокал|'
+        r'сменная голова|сменное (?:обнаженное )?тело(?: 18\+)?|сменная нижняя часть тела 18\+|'
+        r'тело персонажа 18\+|голова с застенчивым выражением лица|'
+        r'2 сменные головы \(застенчивое выражение лица \+ томное выражение лица\)',
+        part) for part in parts[1:])
+
+
+def _yume_blocks(text):
+    """Read only a single statue with exactly two self-contained, fully priced editions."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines or not lines[0].startswith('Статуя ') or ' от ' not in lines[0]:
+        return []
+    blocks = []
+    details = {}
+    for line in lines[1:]:
+        key = _yume_title(line)
+        if key:
+            if len(blocks) == 2 or blocks and 'price' not in details:
+                return []
+            blocks.append(_block(line, {}, 'variant'))
+            blocks[-1]['seller_edition'] = key
+            details = {}
+            continue
+        field = _TERM.fullmatch(line)
+        if field and blocks and field[1].casefold() in _YUME_DETAILS:
+            name = _YUME_DETAILS[field[1].casefold()]
+            if not field[2] or name in details or 'price' in details:
+                return []
+            details[name] = [field[2].strip()]
+            if name == 'price':
+                blocks[-1].update(_block(blocks[-1]['title'], details, 'variant'))
+        elif re.fullmatch(r'(?:Тираж: (?:\d+ экз|не установлен)|Размер: не установлен)', line, re.I):
+            continue
+        elif not blocks and (re.fullmatch(r'(?:Персонаж|Источник|Производитель|Масштаб|Размер|Высота|'
+                                           r'Релиз|Примерная дата релиза)\s*:\s*.+', line, re.I)
+                             or re.fullmatch(r'Предзаказ(?: открыт)?', line, re.I)):
+            continue
+        elif len(blocks) == 2 and 'price' in details and _YUME_FOOTER.fullmatch(line):
+            continue
+        else:
+            return []
+    if len(blocks) != 2 or frozenset(b['seller_edition'] for b in blocks) not in _YUME_PAIRS:
+        return []
+    if {b['seller_edition'] for b in blocks} == {'a', 'b'}:
+        notes = {re.split(r'[:(]', b['title'].casefold().replace('ё', 'е'), maxsplit=1)[1].rstrip(')').strip()
+                 for b in blocks}
+        if notes not in ({'обычная одежда', 'нижнее белье'}, {'обычное лицо', 'высунутый язык'}):
+            return []
+    if not all(b['status'] == 'missing' and b['deposit'] and _yume_contents(b) for b in blocks):
+        return []
+    return blocks
+
+
 def _seller_blocks(text, url=''):
     """Keep each paid heading, including equal quotes. Only exact repeats are redundant."""
+    rejected_pair = False
+    if _YUME.fullmatch(url):
+        pair = _yume_blocks(text)
+        if pair:
+            return pair
+        # A rejected two-edition caption must not regain proof via the generic
+        # parser, which tolerates free text and cannot establish the contents.
+        headings = {_yume_title(line.strip()) for line in text.splitlines()}
+        rejected_pair = ' от ' in text.strip().partition('\n')[0] and any(
+            pair <= headings for pair in _YUME_PAIRS)
     blocks = []
     title = ''
     fields = {}
@@ -171,6 +290,10 @@ def _seller_blocks(text, url=''):
         elif _kind(title) == 'unknown' and _UNPARSED.match(line):
             fields['unparsed'] = [line]
     finish()
+    if rejected_pair:
+        for block in blocks:
+            if block['kind'] == 'variant' and block['status'] == 'missing':
+                block.update(status='ambiguous', reason='В публикации не подтверждены границы комплектаций.')
     return blocks
 
 
@@ -260,6 +383,40 @@ def _sugoi_alias(text, item):
             or norm(supplied) == norm(f'{original} / {translated} ({name})'))
 
 
+def _yume_variant(block, variant):
+    title = block['title'].casefold().replace('ё', 'е')
+    value = variant.casefold().replace('ё', 'е')
+    if title == value:
+        return True
+    key = block['seller_edition']
+    contents = block['contents'].casefold().replace('ё', 'е')
+    if key in ('a', 'b'):
+        note = re.split(r'[:(]', title, maxsplit=1)[1].rstrip(')').strip()
+        alias = 'лицо с высунутым языком' if note == 'высунутый язык' else note
+        return value in (f'версия {key} — {alias}', f'версия {key} — {note}')
+    if key == 'dlc':
+        if title.endswith('(nsfw)') and value == 'обычная версия с дополнительным dlc (nsfw)':
+            return True
+        if contents == 'обычная версия + сменные обнаженные части тела':
+            return value == 'обычная версия со сменными частями тела dlc'
+    if key == 'ex':
+        if contents == 'тело персонажа в одежде + тело персонажа 18+':
+            return value == 'ex — тело в одежде и дополнительное тело 18+'
+        if re.fullmatch(r'статуя с персонажем \+ сменная голова \+ сменн(?:ая нижняя часть тела|ое тело) 18\+', contents):
+            return value == 'ex — сменная голова и дополнительные детали 18+'
+    if key == '18+' and contents == 'статуя + сменное обнаженное тело + база':
+        return value == 'версия 18+ со сменным телом и базой'
+    if key == 'extended' and contents == 'стандартная версия + сменное тело (18+)':
+        return value == 'расширенная комплектация со сменным телом (18+)'
+    if key == 'premium' and contents == 'статуя + 2 сменные головы (застенчивое выражение лица + томное выражение лица)':
+        return value == 'премиум издание — две сменные головы с застенчивым и томным выражениями лица'
+    if key == 'without swimsuit':
+        return value == 'без купальника, статуя и подставка'
+    return (_yume_title(value) == key and key in ('standard', '18+', 'ex', 'dlc')
+            and ('(nsfw)' in title) == ('(nsfw)' in value)
+            and ('(sfw)' in title) == ('(sfw)' in value))
+
+
 def _matches(block, item, post):
     if item.get('url') != post.get('url') or item.get('identity_ambiguous'):
         return False
@@ -275,7 +432,8 @@ def _matches(block, item, post):
             continue
         if field == 'character':
             if not _same_character(item[field], value) and not (
-                    _SUGOI.fullmatch(post['url']) and _sugoi_alias(text, item)):
+                    _SUGOI.fullmatch(post['url']) and _sugoi_alias(text, item)) and not (
+                    block.get('seller_edition') and item[field] == value.split('/')[0].strip()):
                 return False
         elif field == 'scale':
             if canonical_scale(value) != canonical_scale(item[field]):
@@ -298,6 +456,8 @@ def _matches(block, item, post):
         return bool(route and route == dispatch_origin(item))
     if not variant:
         return False
+    if block.get('seller_edition'):
+        return _yume_variant(block, variant)
     if block['route']:
         route_text = ' '.join([item.get(key) or '' for key in ('variant', 'name', 'evidence')]
                               + (item.get('tags') or []))
@@ -350,7 +510,7 @@ def _sugoi_pair(post, items, variants):
     return True
 
 
-def _shared_height(text):
+def _shared_height(text, yume=False):
     """A unitless measurement is usable only in an explicit, complete H/W/D triple."""
     fields = re.findall(r'(?im)^[ \t]*(?:высота|размер)[ \t]*:[ \t]*([^\r\n]+)', text)
     heights = set()
@@ -361,10 +521,75 @@ def _shared_height(text):
         if not found:
             found = re.fullmatch(r'В/Ш/Г:\s*('+number+r')(?:\s*см)?'
                                  r'(?:\s*/\s*'+number+r'(?:\s*см)?){2}', value, re.I)
+        if not found and yume:
+            dimensions = re.findall(r'([ВШГ])\s*('+number+r')\s*см', value, re.I)
+            if (len(dimensions) == 3 and {k.upper() for k, _ in dimensions} == {'В', 'Ш', 'Г'}
+                    and re.fullmatch(r'[ВШГ]\s*'+number+r'\s*см(?:\s*/\s*[ВШГ]\s*'+number+r'\s*см){2}',
+                                     value, re.I)):
+                heights.add(float(next(v for k, v in dimensions if k.upper() == 'В').replace(',', '.')))
+                continue
         if not found:
             return None
         heights.add(float(found[1].replace(',', '.')))
     return heights.pop() if len(heights) == 1 else None
+
+
+def _yume_gallery(item, post):
+    """Telegram may supply only photo IDs. A populated gallery must agree with them."""
+    if item.get('gallery_source') not in (None, '', post['url']):
+        return False
+    urls = item.get('gallery_urls') or []
+    cache = item.get('gallery_cache') or {}
+    if not isinstance(urls, list) or not isinstance(cache, dict):
+        return False
+    if not urls:
+        return not cache
+    if len(urls) != len(post['photo_ids']) or any(not isinstance(url, str) or not url for url in urls):
+        return False
+    from albums import photo_url_key
+    if len({photo_url_key(url) for url in urls}) != len(urls):
+        return False
+    return set(cache) <= set(urls) and (not item.get('image') or item['image'] in urls)
+
+
+def _yume_anchor(post, items):
+    text = post['text']
+    header = text.strip().splitlines()[0]
+    name = _field(text, 'персонаж').split('/')[0].strip()
+    maker = _field(text, 'производитель')
+    franchise = _field(text, 'источник')
+    scale = canonical_scale(_field(text, 'масштаб'))
+    article = _field(text, 'артикул')
+    if (not re.fullmatch(r'1/\d+', scale)
+            or re.search(r'[,;+/&]|\s+и\s+', name, re.I)
+            or len(re.findall(r'(?im)^\s*предзаказ(?: открыт)?\s*$', text)) != 1):
+        return False
+    for field in ('размер', 'тираж', 'высота', 'релиз', 'примерная дата релиза'):
+        values = re.findall(r'(?im)^\s*'+field+r'\s*:\s*([^\r\n]+)', text)
+        if len(values) > 1 and (field not in ('размер', 'тираж') or len(values) != 2 or values[0] != values[1]):
+            return False
+    source = post['url'].rsplit('/', 1)[0]
+    ids = post.get('photo_ids') or []
+    if (post.get('source') != source or post.get('images')
+            or not isinstance(ids, list) or not ids
+            or any(type(i) != int or i <= 0 for i in ids) or len(set(ids)) != len(ids)):
+        return False
+    for item in items:
+        model = (item.get('model_family') or '').removesuffix(' '+scale)
+        if (item.get('source_url') != source or item.get('source_fingerprint') != digest(text)
+                or not item.get('franchise') or article_codes(item) != {article}
+                or header != f'Статуя {model} - {franchise} от {maker}'
+                or (model != name and not model.startswith(name+' '))
+                or re.search(r'[,;+/&]|\s+и\s+', model, re.I)
+                or item.get('photo_scope') not in (None, '', 'shared')
+                or item.get('source_photo_count') != len(ids)
+                or not _yume_gallery(item, post)
+                or item.get('source_superseded') or dispatch_origin(item)):
+            return False
+    for key in ('gallery_source', 'gallery_urls', 'gallery_cache', 'image'):
+        if any(item.get(key) != items[0].get(key) for item in items):
+            return False
+    return True
 
 
 def _verified_model(post, items, blocks):
@@ -402,10 +627,14 @@ def _verified_model(post, items, blocks):
             return False
     elif any(not b['deposit'] or b['route'] for b in variants):
         return False
-    if any(_IDENTITY_CONFLICT.search(b['title']) or
-           (_IDENTITY_CONFLICT.search(b['contents']) and not re.fullmatch(
-               r'статуя с персонажем\s*\+\s*сменное тело 18\+', b['contents'], re.I))
-           for b in variants):
+    yume = bool(variants[0].get('seller_edition'))
+    if yume:
+        if not _YUME.fullmatch(url) or not _yume_anchor(post, items):
+            return False
+    elif any(_IDENTITY_CONFLICT.search(b['title']) or
+             (_IDENTITY_CONFLICT.search(b['contents']) and not re.fullmatch(
+                 r'статуя с персонажем\s*\+\s*сменное тело 18\+', b['contents'], re.I))
+             for b in variants):
         return False
     headings = [re.sub(r'\s*\([^()]+\)$', '', b['title']) for b in variants]
     if len({_variant_key(title) for title in headings}) != len(variants):
@@ -415,7 +644,7 @@ def _verified_model(post, items, blocks):
                 or item.get('preorder_bonus') or item.get('identity_ambiguous')
                 or item.get('status') != 'preorder' or not sale_policy.supported(item, post)):
             return False
-        if item.get('height_cm') and item['height_cm'] != _shared_height(text):
+        if item.get('height_cm') and item['height_cm'] != _shared_height(text, yume):
             return False
     for key in ('model_family', 'maker', 'character', 'franchise', 'scale', 'shop_id', 'vendor', 'height_cm'):
         if len({item.get(key) for item in items}) > 1:
@@ -453,6 +682,13 @@ def offer_coverage(post, items):
 def _recover_versions(post, offers):
     report = offer_coverage(post, offers)
     blocks = report['blocks']
+    if (blocks and blocks[0].get('seller_edition') and post.get('source')
+            and isinstance(post.get('photo_ids'), list)):
+        # The feed checks prices before it stamps the source and album size.
+        # Use the exact observation only for absent fields, never to replace a conflict.
+        offers = [dict(item, source_url=item.get('source_url') or post['source'],
+                       source_photo_count=item.get('source_photo_count') or len(post['photo_ids']))
+                  for item in offers]
     if (report['complete'] is not False or not _verified_model(post, offers, blocks)
             or any(b['status'] not in ('matched', 'missing', 'ignored') for b in blocks)
             or len(offers) != sum(b['status'] == 'matched' for b in blocks)):

@@ -1,17 +1,30 @@
 """Read-only counts for the Figures Hub review heartbeat."""
 from argparse import ArgumentParser
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 import json
 import sqlite3
 
 import calibrated_review
-import manual_review
-import duplicate_review_queue as queue
+import review_questions
 import nightly_review as nightly
 import nightly_family_forecasts
 import rebuild_collection
 import storage
+
+
+def question_counts(index):
+    """Counts overlap across screens. Summarise the same IDs used by review actions."""
+    routes = Counter(index.questions[cid]['route'] for cid in index.open_ids)
+    states = Counter(index.questions[cid]['state'] for cid in index.comparisons)
+    relations = Counter(index.questions[cid]['relation'] or 'unclassified' for cid in index.comparisons)
+    if any(not q.get('actor') or not q.get('next_step') for q in
+           (index.questions[cid] for cid in index.open_ids | index.comparisons)):
+        raise ValueError('Есть сравнения без следующего действия.')
+    return dict(open=len(index.open_ids), comparisons=len(index.comparisons),
+                open_by_route=dict(routes), comparison_states=dict(states), comparison_groups=dict(relations),
+                open_comparisons=len(index.open_ids & index.comparisons))
 
 
 def status(folder, now):
@@ -32,7 +45,14 @@ def status(folder, now):
             result = json.loads(row[0])
             if result.get('state') == 'manual-review':
                 errors.extend(sorted(set(result.get('errors', {}).values())))
-        open_ids = set()
+        related = folder / 'nsfw-vision' / 'related-review-plan.json'
+        jobs = nightly.read_json(related)['groups'] if related.is_file() else ()
+        index = review_questions.build(c, manifest,
+            family_reserved=nightly_family_forecasts.reserved_family_reviews(folder)[1],
+            family_rows=frozen.values(), family_answers=family_answers, related=jobs)
+        counts = question_counts(index)
+        if counts['comparisons'] != gate['unanswered']:
+            errors.append('Проверить расхождение между очередью и ограничениями обработки.')
         for plan in nightly.active_plans(c):
             for group in plan['groups']:
                 result = storage.meta(c,'review-batch-result:'+group['id'],{})
@@ -42,7 +62,6 @@ def status(folder, now):
                     continue
                 if result.get('state') in ('failed','stale'):
                     errors.append(result['state'])
-                open_ids.update(group['sample'])
         for row in c.execute("SELECT value FROM metadata WHERE key LIKE 'pending-family-application:%'"):
             applied = json.loads(row[0])
             if applied.get('at','') < cutoff:
@@ -51,26 +70,16 @@ def status(folder, now):
                 manual += 1
             elif applied.get('source') in ('pending-family-batch','verified-model-link'):
                 automatic += 1
-        reserved_cases,reserved_reviews,_=nightly.reserved(c)
-        reserved_reviews.update(nightly_family_forecasts.reserved_family_reviews(folder)[1])
-        specs={row['id']:row for row in manifest['cases']}
-        manual_cases=manual_review.current(c,specs,reserved_cases,reserved_reviews,answered=answers)
-        open_ids.update(manual_cases.keys()-queue.archived_cases(c,manual_cases.values()))
-        records=nightly.registry(c).get('manual_queue',{})
-        open_ids.update(manual_review.ordinary(c,specs,reserved_cases | records.keys() | answers.keys(),
-                                              reserved_reviews,queue.ReviewPriorities(c)))
-        open_ids.update(key for key,row in frozen.items() if row.get('previous')=='pending')
-        open_ids.difference_update(answers)
-        open_ids.difference_update(family_answers)
         waiting = sum(not storage.meta(c,'pending-family-application:'+key) for key in family_answers
                       if key in frozen and frozen[key].get('previous')=='pending')
         heartbeat = nightly.read_json(folder / nightly.STATUS)
         if now - datetime.fromisoformat(heartbeat['updated']) > timedelta(minutes=15):
             errors.append('устарел статус обработчика')
         return dict(at=now.isoformat(timespec='seconds'),manual_30m=manual,automatic_30m=automatic,
-                    completed_samples_30m=batches,open=len(open_ids),waiting=waiting+gate['waiting']+gate['review'],
-                    comparisons=gate['unanswered'],category_positions=gate['nsfw_pending'],
+                    completed_samples_30m=batches,**counts,waiting=waiting+gate['waiting']+gate['review'],
+                    category_positions=gate['nsfw_pending'],
                     deferred_photos=gate['media_deferred'],uncovered=gate['uncovered'],ready=gate['ready'],
+                    post_identity_conflicts=len(storage.post_identity_reviews(c)),
                     owner_decisions=len(nightly.owner_anchors(c)),errors=errors)
 
 

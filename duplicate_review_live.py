@@ -104,6 +104,32 @@ class Review:
                         total=total,archived=sorted(queue.archived_cases(c,specs,priorities)),
                         replacements={spec['supersedes']:spec['id'] for spec in specs if spec.get('supersedes')},learning=learning.load(c).stats(),nsfw_benchmark=benchmark)
 
+    def questions(self, c, manifest):
+        import review_questions
+        folder=Path(self.database).resolve().parent
+        family_reserved=set()
+        if (folder/'nsfw-retrained-audit.sqlite').is_file():
+            from nightly_family_forecasts import reserved_family_reviews
+            family_reserved=reserved_family_reviews(folder)[1]
+        return review_questions.build(c,manifest,family_reserved=family_reserved)
+
+    def live_questions(self, known):
+        """Refresh ordinary and control cards using their evidence, independent of page offsets."""
+        with self.lock:
+            manifest=self.manifest
+        with self.read_only() as c:
+            c.execute('BEGIN')
+            index=self.questions(c,manifest)
+            revisions={cid:q['revision'] for cid,q in index.questions.items() if q['state']=='open'}
+            cards=[index.cards.get(spec['id'],spec) for spec in manifest['cases']
+                   if spec['id'] in revisions and spec['id']+'#'+revisions[spec['id']] not in known]
+            return dict(cases=queue.live_offer_rows(c,cards),question_revisions=revisions,
+                        priorities={cid:q['priority'] for cid,q in index.questions.items()},
+                        controls=[cid for cid in revisions if index.questions[cid]['route']=='control'],
+                        archived=sorted(index.archived | {cid for cid,q in index.questions.items()
+                                                        if q['state'] in ('blocked','recovery','stale')}),
+                        replacements={s['supersedes']:s['id'] for s in manifest['cases'] if s.get('supersedes')})
+
     def live_controls(self,known,*,versioned=False):
         import unified_review
         audit=Path(self.database).resolve().with_name('nsfw-retrained-audit.sqlite')
@@ -162,6 +188,47 @@ class Review:
         with self.lock:
             return self._submit(decisions,acknowledge)
 
+    def check_question_revisions(self,c,decisions,archived):
+        import review_questions
+        # The journal wins over an obsolete page, including a lost acknowledgement.
+        pending=decisions.keys()-review_questions.answers(c).keys()
+        if not pending:return
+        folder=Path(self.database).resolve().parent
+        path=folder/'duplicate-review-current.json'
+        latest=json.loads(path.read_text('utf-8')) if path.is_file() else self.manifest
+        index=self.questions(c,latest)
+        current={spec['id']:spec for spec in latest['cases']}
+        groups=None
+        for cid in pending:
+            question=index.questions.get(cid,{})
+            answer=decisions[cid]
+            spec=self.specs[cid]
+            legacy='question_revision' not in answer and 'manual_revision' not in answer
+            if legacy and question.get('state')=='archived' and cid in archived:
+                continue
+            # Older direct callers may supply a comparison without any rendered HTML.
+            direct=(legacy and question.get('state')=='recovery' and not spec.get('html')
+                    and not current[cid].get('html') and current[cid].get('media_ready') is not False)
+            if ((question.get('state')!='open' and not direct) or question['keys']!=self.cases[cid]
+                    or (question['route']=='control' and 'question_revision' not in answer)
+                    or ('question_revision' in answer and answer['question_revision']!=question['revision'])
+                    or ('manual_revision' in answer and answer['manual_revision']!=index.manual_revisions.get(cid))):
+                raise ValueError('Сверка изменилась. Обновите страницу и проверьте карточку ещё раз.')
+            if any(spec.get(field)!=current[cid].get(field) for field in
+                   ('identity_revision','review_id','review_key','cycle','evidence_revision','media_revision')):
+                raise ValueError('Данные карточки изменились. Обновите страницу.')
+            if question['kind']=='nsfw' and spec.get('media_revision'):
+                row=storage.get(c,nsfw_policy.REVIEW_KIND,spec['review_id'])
+                if queue.category_media(c,row,folder)[2]!=spec['media_revision']:
+                    raise ValueError('Фотографии изменились. Обновите страницу.')
+            if question['kind']=='identity' and question.get('control_revision'):
+                import batch_review
+                if groups is None:groups,_=identity_merge.read_snapshot(self.database)
+                keys=question['keys']
+                if (not set(keys)<=groups.keys() or batch_review.identity_revision(groups,keys)!=question['control_revision']
+                        or queue.current_identity_keys(c,groups,keys)!=set(keys)):
+                    raise ValueError('Состав контрольной выборки изменился. Обновите страницу.')
+
     def _submit(self, decisions, acknowledge=False):
         if not isinstance(decisions, dict) or len(decisions) > len(self.cases):
             raise ValueError('Неверный формат решений')
@@ -182,6 +249,7 @@ class Review:
             from nightly_review import registry,reserved
             import manual_review
             manual=registry(c).get('manual_queue',{})
+            self.check_question_revisions(c,decisions,archived)
             if any(cid in manual or decisions[cid].get('manual_revision') for cid,_,_ in prepared):
                 reserved_cases,reserved_reviews,_=reserved(c)
                 folder=Path(self.database).resolve().parent
@@ -193,11 +261,6 @@ class Review:
                     if c.execute('SELECT 1 FROM duplicate_review_answers WHERE case_id=?',(cid,)).fetchone():continue
                     revision=decisions[cid].get('manual_revision')
                     if isinstance(revision,str) and revision.startswith('ordinary-'):
-                        spec=self.specs[cid]
-                        if (revision!=manual_review.ordinary_revision(spec) or cid in manual or cid in archived
-                                or cid in reserved_cases or spec.get('review_id') in reserved_reviews
-                                or priorities.case(spec)>=2):
-                            raise ValueError('Сверка изменилась. Обновите страницу и проверьте карточку ещё раз.')
                         continue
                     if revision and (cid not in manual or cid in archived or cid in reserved_cases
                                      or revision!=manual_review.revision(manual[cid])):
@@ -1038,6 +1101,8 @@ def create_app(review, report, token, port):
     def queue_data(offset:int=0,controls:str='',known:str='',versioned:bool=False):
         if controls=='nightly':
             return review.live_controls(set(known.split(',')),versioned=versioned)
+        if controls=='questions':
+            return review.live_questions(set(known.split(',')))
         return review.additions(max(0,offset),background_metrics=True)
 
     @app.post('/api/decisions')

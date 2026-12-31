@@ -110,7 +110,7 @@ def current_category_forecasts(data):
 
 
 def active_plans(c):
-    for plan_id in registry(c)['plans']:
+    for plan_id in registry(c).get('plans', ()):
         frozen=storage.meta(c,'review-batch-plan:'+plan_id,{})
         if frozen.get('authorized') and frozen.get('plan') and frozen['signature']==pilot.pilot_signature(frozen['plan']):
             yield frozen['plan']
@@ -380,7 +380,7 @@ def sample_cards(group,specs,number):
     for index,item in enumerate(group['proposals'],1):
         if item['kind']=='family':continue
         spec=specs.get(item['case_id'])
-        if not spec or item['case_id'] not in sample:continue
+        if not spec or not spec.get('html') or item['case_id'] not in sample:continue
         if item['kind']=='nsfw':
             if spec.get('kind')!='nsfw' or any(spec.get(field)!=item.get(source) for field,source in (
                     ('review_id','review_id'),('review_key','key'),('cycle','cycle'),
@@ -395,9 +395,16 @@ def sample_cards(group,specs,number):
 
 
 def control_sections(data):
-    manifest=read_json(data/'duplicate-review-current.json');specs={case['id']:case for case in manifest['cases']}
-    sections=[];batches=[];archived=set()
+    import review_questions
+    manifest=read_json(data/'duplicate-review-current.json')
+    specs={case['id']:case for case in manifest['cases']}
+    batches=[]
+    family_reserved=set()
+    if (data/'nsfw-retrained-audit.sqlite').is_file():
+        import nightly_family_forecasts
+        family_reserved=nightly_family_forecasts.reserved_family_reviews(data)[1]
     with reader(data) as c:
+        c.execute('BEGIN')
         current_registry=registry(c);anchors=current_registry.get('anchors',{});current=owner_anchors(c)
         integrity=dict(original=len(anchors),preserved=sum(current.get(key)==value for key,value in anchors.items()),
                        changed=[key for key,value in anchors.items() if current.get(key)!=value])
@@ -405,12 +412,10 @@ def control_sections(data):
             for group in plan['groups']:
                 result=storage.meta(c,'review-batch-result:'+group['id'],{}) or batch.sample_state(c,group,data,specs)
                 batches.append(dict(id=group['id'],total=len(group['proposals']),sample=len(group['sample']),**result))
-                if result.get('state') in TERMINAL:continue
-                sections.extend(sample_cards(group,specs,len(batches)))
-        priorities=queue.ReviewPriorities(c)
-        sections.sort(key=priorities.case)
-        archived=queue.archived_cases(c,sections,priorities)
-    return sections,archived,batches,integrity,current_registry
+        index=review_questions.build(c,manifest,family_reserved=family_reserved)
+        sections=[card for cid,card in index.cards.items() if index.questions[cid]['route']=='control']
+        sections.sort(key=lambda card:index.questions[card['id']]['priority'])
+    return sections,set(),batches,integrity,current_registry
 
 
 def render_control(data,regression=None):

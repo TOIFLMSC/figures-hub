@@ -145,6 +145,15 @@ def _stored(c, report):
               and not _blocked(c, d)]
     expected = {_quote(item) for item in report['offers']}
     saved = [d for d in offers if _quote(d) in expected]
+    if len(offers) == len(report['offers']) == 1:
+        current, item = offers[0], report['offers'][0]
+        # The quote key alone omits the seller's article and age evidence.
+        codes = local_extract.article_codes(current) | local_extract.article_codes(item)
+        if len(codes) > 1 or any(nsfw_policy.explicit_age_conflict(d) for d in (current, item)):
+            saved = []
+        elif (not saved and edition_checks.same_single_post(current, item)
+              and not edition_checks.single_post_protected(c, current, item)):
+            saved = [current]
     lots = sorted(d['lot'] for d in saved)
     matches = {}
     for lot in lots:

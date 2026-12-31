@@ -47,6 +47,7 @@ forum_actions.py
 forum_inbox.py
 forum_transport.py
 identity_merge.py
+initial_search.py
 interest_art.py
 legacy_batch_media.py
 library_state.py
@@ -70,6 +71,7 @@ pending_family_resolution.py
 private_config.py
 public_media.py
 qr_auth.py
+repost_composition.py
 reposts.py
 requirements.txt
 review_media.py

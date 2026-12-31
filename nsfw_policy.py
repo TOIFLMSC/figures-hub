@@ -279,13 +279,22 @@ def apply_feedback(c,item,post=None):
 def existing_offer(c,item):
     """Category changes never create a second listing for an exact seller variant."""
     from domain import dispatch_origin
+    import edition_checks
     key=identity(item)
     matches=[]
+    active = 0
     for row in c.execute("SELECT value FROM listings WHERE json_extract(value,'$.url')=?",(item['url'],)):
         current=json.loads(row[0])
-        if current.get('source_replaced') or not sale_policy.supported(current):continue
+        if current.get('source_replaced') or current.get('source_superseded') or not sale_policy.supported(current):continue
+        active += 1
         if identity(current)==key and norm(current.get('vendor',''))==norm(item.get('vendor','')) and dispatch_origin(current)==dispatch_origin(item):
             matches.append(current)
+        elif (item.get('source_photo_count') and not item.get('variant')
+              and edition_checks.same_single_post(current, item)
+              and not edition_checks.single_post_protected(c, current, item)):
+            matches.append(current)
+    if len(matches) == 1 and active > 1 and identity(matches[0]) != key:
+        return None
     return matches[0] if len(matches)==1 else None
 
 
@@ -327,10 +336,45 @@ def review_candidate(item,post=None):
     return candidate
 
 
+def single_post_review(c, item):
+    """A pending review can precede the first saved listing for this revision."""
+    import edition_checks
+    if item.get('variant') or not item.get('source_photo_count') or not item.get('source_fingerprint'):
+        return None
+    index = 'nsfw:single-post:' + digest(item['url'], item['source_fingerprint'])
+    number = s.meta(c, index)
+    if not number:
+        return None
+    try:
+        row = s.get(c, REVIEW_KIND, number)
+    except LookupError:
+        return None
+    if row['state'] not in ('pending', 'adult', 'excluded'):
+        return None
+    candidates = [d for d in row.get('items', [row['item']]) if d['url'] == item['url']]
+    if (len(candidates) == 1 and edition_checks.same_single_post(item, candidates[0])
+            and not edition_checks.single_post_protected(c, item, candidates[0])):
+        return candidates[0]
+    return None
+
+
 def remember_review(c,item,post=None):
     if sale_policy.source_disabled(c,item.get('url')):return
     if sale_policy.replaced_heading(c,item,post):return
     if not sale_policy.supported(item,post) or sale_policy.bulk_excluded_item(c,item,post) or duplicate_promotion(c,item):return
+    if item.get('nsfw_status') == 'review' and not item.get('variant'):
+        try:
+            candidate = review_candidate(item, post)
+        except ValueError:
+            return
+        if candidate.get('source_photo_count') and candidate.get('source_fingerprint'):
+            saved = existing_offer(c, candidate) or single_post_review(c, candidate)
+            if saved and identity(saved) != identity(candidate):
+                if confirmed(saved) and s.meta(c, 'nsfw:feedback:' + identity(saved), {}).get('decision') == 'adult':
+                    return
+                # The decision must target the saved identity, not a second
+                # translation of the same single-product publication.
+                item = dict(saved, nsfw=False, nsfw_status='review', nsfw_reason=item.get('nsfw_reason', ''))
     item=apply_feedback(c,apply_source_prior(c,item,post),post)
     key=identity(item);existing=s.meta(c,'nsfw:review:'+key)
     feedback=s.meta(c,'nsfw:feedback:'+key,{})
@@ -394,6 +438,8 @@ def remember_review(c,item,post=None):
     if existing:row['id']=existing
     number=s.save(c,REVIEW_KIND,row)
     s.remember(c,review_key,number)
+    if not candidate.get('variant') and candidate.get('source_fingerprint') and candidate.get('source_photo_count'):
+        s.remember(c, 'nsfw:single-post:' + digest(candidate['url'], candidate['source_fingerprint']), number)
     if post and candidate.get('photo_scope')=='shared':
         import source_gallery_proof
         source_gallery_proof.remember(c,candidate,post)

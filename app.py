@@ -38,6 +38,7 @@ from tariffs import Tariff, Parcel
 import comparisons
 import watchpilot
 import forum
+import initial_search
 import my_collection
 import edition_checks
 import private_config
@@ -60,6 +61,24 @@ class Action(BaseModel):
 
 class RepostChoice(Action):
     key:str=Field(min_length=1,max_length=200)
+
+
+class InitialRetry(Action):
+    revision:str=Field(min_length=1,max_length=200)
+    version:str=Field(min_length=1,max_length=128)
+    confirm_charge:bool=Field(default=False,strict=True)
+
+
+def journal_jobs(c):
+    jobs=sorted(s.rows(c,'jobs'),key=lambda j:{'В работе':0,'В очереди':1}.get(j['state'],2))
+    visible=[]
+    for index,job in enumerate(jobs):
+        if index>=80 and not (initial_search.applies(job) and job['state'] in initial_search.FAILURES):
+            continue
+        public=initial_search.public_job(c,job)
+        if index<80 or public.get('initial_search',{}).get('manual_retry'):
+            visible.append({k:v for k,v in public.items() if k!='posts'})
+    return visible
 
 
 class NSFWListingDecision(BaseModel):
@@ -681,7 +700,7 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
                     sfwMedia=library.sfw_media,
                     shops=shops,reports=public('reports'),interests=interests,searches=searches,
                     jobCounts={r[0]:r[1] for r in c.execute("SELECT json_extract(value,'$.state'), count(*) FROM records WHERE kind='jobs' GROUP BY 1")},
-                    jobs=[{k:v for k,v in j.items() if k!='posts'} for j in sorted(s.rows(c,'jobs'),key=lambda j:{'В работе':0,'В очереди':1}.get(j['state'],2))[:80]],notices=events,library=library,
+                    jobs=journal_jobs(c),notices=events,library=library,
                     pendingFavorites=pending_favorites(c) if not demo else [],
                     familyRedirects=families.redirect_map(c),collection=my_collection.report(c))
         if remote or request is None:
@@ -744,8 +763,12 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
                 Item.model_validate(dict(item,**fields))
             except ValueError:
                 raise HTTPException(422,'Проверьте параметры упаковки.') from None
-            new=stores.reprice_item(dict(item,**fields,parcel_evidence=data.evidence,parcel_locked=True),s.rows(c,'shops'))
-            s.store_item(c,new)
+            try:
+                new=stores.reprice_item(dict(item,**fields,parcel_evidence=data.evidence,parcel_locked=True),s.rows(c,'shops'))
+                new['shop_id']=item.get('shop_id')
+                s.store_repriced(c,item,new,parcel=True)
+            except ValueError as exc:
+                raise HTTPException(409,str(exc)) from None
             s.refresh_listing_links(c,new)
         return {'ok':True}
 
@@ -894,6 +917,9 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
                 if remote and family_category.is_nsfw(previous) and 'categories' not in permissions:
                     raise HTTPException(403,'Настройка NSFW доступна на ПК.')
                 q.update(paused=previous['paused'],created=previous['created'])
+                if (previous.get('repost_pending') and previous['kind']==q['kind']
+                        and norm(previous['query'])==norm(q['query'])):
+                    q['repost_pending']=True
                 if previous['query']==q['query'] and previous['kind']==q['kind']:
                     for field in ('thread_id','canonical','franchise','sfw_only','excluded_editions','nsfw_confirmed_only','nsfw_vk_until_release','strict_character_aliases'):
                         if field in previous:
@@ -948,6 +974,24 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
             except ValueError as exc:raise HTTPException(422,str(exc)) from None
 
 
+    @app.post('/api/jobs/retry-initial')
+    def retry_initial(data:InitialRetry,demo:bool=False):
+        if not queue:
+            raise HTTPException(403,'Действие требует права запускать задания.')
+        with s.db(paths[demo]) as c:
+            if remote and 'categories' not in permissions:
+                try:
+                    job=s.get(c,'jobs',data.id)
+                    if initial_search.applies(job) and family_category.is_nsfw(s.get(c,'interests',job['target'])):
+                        raise HTTPException(403,'Действие доступно на ПК.')
+                except LookupError:
+                    raise HTTPException(409,'Задание уже недоступно.') from None
+            try:
+                number=initial_search.retry(c,data.id,data.revision,data.version,confirm_charge=data.confirm_charge)
+            except ValueError as exc:
+                raise HTTPException(409,str(exc)) from None
+            return {'id':number}
+
     @app.post("/api/interest/{action}")
     def update(action:Literal['remove','pause','refresh','more'],data:Action,demo:bool=False):
         with s.db(paths[demo]) as c:
@@ -955,9 +999,16 @@ def create_app(folder=DATA,background=True,*,remote=False,permissions=frozenset(
             if remote and ((not queue and action in ('refresh','more')) or
                            (family_category.is_nsfw(q) and 'categories' not in permissions)):
                 raise HTTPException(403,'Действие доступно на ПК.')
+            if action=='pause' and q['paused'] and q.get('repost_pending'):
+                import forum_inbox
+                if forum_inbox.awaiting_choice(c,q['id'],include_edited=True):
+                    raise HTTPException(409,'Сначала выберите версию в избранном или уберите репост.')
+                q.pop('repost_pending')
             if action in ("refresh","more"):
                 if q['paused']:
                     raise HTTPException(409,"Сначала возобновите интерес")
+                if initial_search.blocked(c,q):
+                    raise HTTPException(409,'Первый поиск не завершён. Откройте задание в журнале для восстановления.')
                 if q['kind']=='NSFW' and not demo:
                     tg_history.start(c,q,uuid4().hex)
                 else:s.enqueue(c,'interests',data.id,action)
