@@ -46,6 +46,15 @@ def published_quote(post,item,offers):
 _TERM = re.compile(
     r'^(полная стоимость|полная цена|фулл цена|цена|депозит|аванс|комплектация)'
     r'(?:\s*[:—–-]\s*|\s+(?=\d)|$)(.*)$', re.I)
+_SCOPED_PRICE = re.compile(
+    r'^(?P<title>(?:(?:полная )?(?:стоимость|цена)\s+)?за\s+'
+    r'(?:(?P<unit>одну|1|каждую)\s*(?:фигурку|статую|шт\.?|штуку)?|'
+    r'(?P<set>(?:весь )?(?:комплект|набор|сет)|обе(?: фигурки)?|две фигурки)))'
+    r'(?:\s*[:—–-]\s*|\s+(?=\d)|$)(?P<amount>.*)$', re.I)
+_CHARACTER = re.compile(r'(?im)^[ \t]*[^\w\r\n]*персонаж(?:\s*[№#]?\s*\d+)?[ \t]*:[ \t]*([^\r\n]+)')
+_ARTICLE = re.compile(r'(?im)^[ \t]*[^\w\r\n]*(?:артикул|арт\.?|sku)\s*[:№#-]?\s*([\w./-]+)')
+_QUOTE_LINE = re.compile(r'(?im)^[ \t]*[^\w\r\n]*(?:(?:полная )?(?:цена|стоимость)|'
+                         r'фулл цена|депозит|аванс|за (?:одну|1|каждую|комплект|набор))\b')
 _META = re.compile(r'^(?:артикул|производитель|студия|масштаб|персонаж|источник|тайтл|'
                    r'высота|размер|релиз|примерная дата релиза)\s*:', re.I)
 _NOTE = re.compile(r'^(?:цена указана на день публикации[.!]?$|'
@@ -75,6 +84,9 @@ _IDENTITY_CONFLICT = re.compile(r'\b(?:персонаж\w*|друг\w* фигу�
 
 
 def _kind(title):
+    scoped = _SCOPED_PRICE.fullmatch(title)
+    if scoped and not scoped['amount']:
+        return 'unit' if scoped['unit'] else 'set'
     if _ROUTE.search(title):
         return 'route'
     if _ACCESSORY.search(title):
@@ -222,7 +234,7 @@ def _yume_blocks(text):
     return blocks
 
 
-def _seller_blocks(text, url=''):
+def _seller_blocks(text, url='', *, with_spans=False):
     """Keep each paid heading, including equal quotes. Only exact repeats are redundant."""
     rejected_pair = False
     if _YUME.fullmatch(url):
@@ -238,25 +250,32 @@ def _seller_blocks(text, url=''):
     title = ''
     fields = {}
     seen = set()
+    start = end = None
 
     def finish():
-        nonlocal title, fields
-        if fields or _kind(title) in ('variant', 'discount', 'bonus', 'accessory', 'route'):
+        nonlocal title, fields, start
+        if fields or _kind(title) in ('variant', 'discount', 'bonus', 'accessory', 'route', 'unit', 'set'):
             block = _block(title, fields)
+            if with_spans:
+                block['span'] = [start, end]
             key = (title, tuple((k, tuple(v)) for k, v in fields.items()))
-            if key in seen and block['status'] == 'missing':
+            if key in seen and block['status'] == 'missing' and not with_spans:
                 block.update(kind='repeat', status='ignored', reason='Повтор того же блока продавца.')
             seen.add(key)
             blocks.append(block)
         title, fields = '', {}
+        start = None
 
-    for raw in text.splitlines():
+    offset = 0
+    for raw in text.splitlines(keepends=True):
+        line_start = offset
+        offset += len(raw)
         line = re.sub(r'^[^\w(]+', '', raw.strip()).rstrip(':').strip()
         if not line:
             if fields.get('price'):
                 finish()
             continue
-        if _META.match(line) or _NOTE.match(line):
+        if _META.match(line) or _NOTE.match(line) or (with_spans and _CHARACTER.match(line)):
             if (not fields and title.casefold() == 'доставка из китая'
                     and re.match(r'(?i)^(?:высота|размер|масштаб)\s*:', line)
                     and _SUGOI.fullmatch(url) and _sugoi_bust_pair(blocks)):
@@ -266,8 +285,22 @@ def _seller_blocks(text, url=''):
                 title = ''
             finish()
             continue
+        scoped = _SCOPED_PRICE.fullmatch(line)
+        if scoped:
+            if fields.get('price') or title and _kind(title) != 'unknown':
+                finish()
+            if not fields:
+                start = line_start
+            end = offset
+            title = scoped['title']
+            if scoped['amount']:
+                fields['price'] = [scoped['amount'].strip()]
+            continue
         found = _TERM.fullmatch(line)
         if found:
+            if start is None:
+                start = line_start
+            end = offset
             label, value = found.groups()
             key = {'депозит': 'deposit', 'аванс': 'deposit', 'комплектация': 'contents'}.get(
                 label.casefold(), 'price')
@@ -276,10 +309,12 @@ def _seller_blocks(text, url=''):
         if not fields and _DISPATCH.fullmatch(title) and _kind(line) == 'variant':
             fields['route'] = [title]
             title = line
+            end = offset
             continue
         if fields or _kind(title) != 'unknown':
             finish()
         title = line
+        start, end = line_start, offset
         if _kind(title) in ('discount', 'bonus') and ':' in line:
             finish()
         elif sale_policy.PRICE.search(line):
@@ -653,10 +688,209 @@ def _verified_model(post, items, blocks):
     return len({item.get('jan') or '' for item in items}) <= 1
 
 
-def offer_coverage(post, items):
+_PRODUCT_FIELDS = (('maker', 'производитель|студия', norm),
+                   ('franchise', 'источник|тайтл', norm),
+                   ('scale', 'масштаб', canonical_scale))
+
+
+def _product_fields(body, header):
+    """Prefer the local label. A shared label is usable only if it is unambiguous."""
+    fields = {}
+    for key, label, normalize in _PRODUCT_FIELDS:
+        pattern = r'(?im)^[ \t]*[^\w\r\n]*(?:' + label + r')[ \t]*:[ \t]*([^\r\n]+)'
+        values = re.findall(pattern, body) or re.findall(pattern, header)
+        if len({normalize(value) for value in values}) > 1:
+            fields['ambiguous_metadata'] = True
+        elif values:
+            fields[key] = values[0].strip()
+    return fields
+
+
+def publication_products(text):
+    """Find source boundaries before applying any interest or category restrictions.
+
+    Offsets refer to the original Python string. Names and articles in this
+    intermediate result are only for matching, never for direct display.
+    """
+    markers = list(_CHARACTER.finditer(text))
+    if len(markers) < 2:
+        return []
+    header = text[:markers[0].start()]
+    products = []
+    for index, marker in enumerate(markers):
+        start = marker.start()
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+        section = text[start:end]
+        price = _QUOTE_LINE.search(section)
+        if price:
+            end = start + price.start()
+        body = text[start:end]
+        codes = _ARTICLE.findall(body)
+        products.append(dict(span=[start, end], character=marker[1].strip(),
+                             article=codes[0] if len(codes) == 1 else '',
+                             height_cm=_shared_height(body, yume=True), **_product_fields(body, header)))
+    return products
+
+
+def _product_match(product, item, post):
+    """Match a person independently of the order of the seller's price rows."""
+    if item.get('url') != post.get('url') or item.get('identity_ambiguous'):
+        return False
+    if item.get('source_fingerprint') and item['source_fingerprint'] != digest(post['text']):
+        return False
+    if not _same_character(product['character'], item.get('character') or ''):
+        return False
+    if article_codes(item) - {product['article']}:
+        return False
+    if item.get('height_cm') and product['height_cm'] and product['height_cm'] != item['height_cm']:
+        return False
+    if product.get('ambiguous_metadata'):
+        return False
+    for key, _, normalize in _PRODUCT_FIELDS:
+        if product.get(key) and item.get(key) and normalize(product[key]) != normalize(item[key]):
+            return False
+    return True
+
+
+def _product_quotes(products, blocks):
+    """A shared price must explicitly be per unit. Otherwise use only local quotes."""
+    unit = [i for i, b in enumerate(blocks) if b['kind'] == 'unit']
+    plain = [i for i, b in enumerate(blocks) if b['kind'] == 'unknown' and not b['title']]
+    if len(unit) == 1 and not plain:
+        start = blocks[unit[0]]['span'][0]
+        if start < products[0]['span'][0] or start >= products[-1]['span'][1]:
+            return [unit.copy() for _ in products]
+    indices = []
+    for n, product in enumerate(products):
+        end = products[n+1]['span'][0] if n+1 < len(products) else float('inf')
+        local = [i for i in unit + plain if product['span'][1] <= blocks[i]['span'][0] < end]
+        indices.append(local if len(local) == 1 else [])
+    return indices if all(indices) else [[] for _ in products]
+
+
+def _set_match(post, products, quote, item):
+    names = re.split(r'\s*,\s*|\s+(?:и|&|and)\s+', item.get('character') or '', flags=re.I)
+    if len(names) != len(products) or not all(
+            sum(_same_character(p['character'], name) for name in names) == 1 for p in products):
+        return False
+    return (item.get('url') == post['url'] and not item.get('identity_ambiguous')
+            and item.get('source_fingerprint') in (None, '', digest(post['text']))
+            and not article_codes(item) - {p['article'] for p in products}
+            and all(quote[k] == item.get(k) for k in ('price', 'deposit', 'currency')))
+
+
+def _mentions(product, text):
+    """A sibling's name or SKU in a free-text field is not safe evidence for this row."""
+    names = [norm(name) for name in re.split(r'[/()]', product['character']) if norm(name)]
+    value = ' ' + norm(text) + ' '
+    return any(' ' + name + ' ' in value for name in names) or bool(
+        product['article'] and re.search(r'(?<!\w)' + re.escape(product['article']) + r'(?!\w)', text))
+
+
+def _restricted_products(post, products, offers, rejected, restricted_spans):
+    import nsfw_policy
+
+    blocked = [*rejected, *(item for item in offers if nsfw_policy.explicit_age_conflict(item))]
+    result = []
+    for product in products:
+        start, end = product['span']
+        if (product['span'] in restricted_spans
+                or nsfw_policy.explicit_age_conflict(dict(evidence=post['text'][start:end]))
+                or any(_same_character(product['character'], item.get('character') or '')
+                       or product['article'] in article_codes(item) for item in blocked)):
+            result.append(product)
+    return result
+
+
+def _safe_product_offer(item, restricted):
+    text = ' '.join([item.get(k) or '' for k in
+                     ('name', 'evidence', 'nsfw_reason', 'preorder_bonus', 'variant', 'model_family')]
+                    + (item.get('tags') or []))
+    return not any(_mentions(p, text) for p in restricted)
+
+
+def _product_coverage(post, products, blocks, offers, rejected, restricted_spans):
+    import nsfw_policy
+
+    scopes = {b['kind'] for b in blocks if b['kind'] in ('unit', 'set')}
+    scope = 'mixed' if len(scopes) > 1 else next(iter(scopes), 'unknown')
+    indices = _product_quotes(products, blocks)
+    if all(indices) and scope == 'unknown':
+        scope = 'unit'
+    articles = {p['article'] for p in products if p['article']}
+    distinct = (len(articles) == len(products) and not any(p.get('ambiguous_metadata') for p in products) and
+                len({norm(p['character']) for p in products}) == len(products))
+    restricted = _restricted_products(post, products, offers, rejected, restricted_spans)
+    for block in blocks:
+        for field in ('title', 'contents', 'route_note'):
+            if any(_mentions(p, block[field]) for p in restricted):
+                block[field] = ''
+    if restricted:
+        offers = [item for item in offers if _safe_product_offer(item, restricted)]
+    rows = []
+    for product, quotes in zip(products, indices):
+        row = dict(span=product['span'], quote_indices=quotes, state='unresolved')
+        quote = blocks[quotes[0]] if quotes else None
+        matches = [item for item in offers if _product_match(product, item, post)]
+        if product in restricted:
+            row['state'] = 'restricted'
+        elif (distinct and len(matches) == 1 and quote and quote['status'] in ('missing', 'ambiguous')
+              and all(quote[k] == matches[0].get(k) for k in ('price', 'deposit', 'currency'))):
+            row.update(product, state='matched')
+        rows.append(row)
+    for i in {i for quotes in indices for i in quotes}:
+        quote = blocks[i]
+        if quote['status'] not in ('missing', 'ambiguous'):
+            continue
+        matched = all(p['state'] == 'matched' for p in rows if i in p['quote_indices'])
+        quote.update(status='matched' if matched else 'ambiguous',
+                     reason='Цена за одну позицию. Сопоставление проверяется отдельно для каждого товара.')
+    sets = [i for i, b in enumerate(blocks) if b['kind'] == 'set']
+    bundle = False
+    if (distinct and len(sets) == 1 and blocks[sets[0]]['status'] == 'missing'
+            and not any(p['state'] == 'restricted' for p in rows)):
+        quote = blocks[sets[0]]
+        candidates = [item for item in offers if not nsfw_policy.explicit_age_conflict(item)
+                      and _set_match(post, products, quote, item)]
+        if len(candidates) == 1:
+            bundle = True
+            quote.update(status='matched', reason='Совпали состав и отдельная цена комплекта.')
+            for row, product in zip(rows, products):
+                row['quote_indices'].extend(sets)
+                if row['state'] != 'matched':
+                    row.update(product, state='set_member')
+    count = sum(p['state'] == 'matched' for p in rows) + int(bundle)
+    complete = (count > 0 and len(offers) == count
+                and all(p['state'] in ('matched', 'set_member') for p in rows)
+                and all(b['status'] in ('matched', 'ignored') for b in blocks))
+    return dict(complete=complete, verified_variants=False, blocks=blocks, products=rows,
+                mixed_reason='' if complete and bundle and count == 1 else 'multiple_products',
+                price_scope=scope,
+                reason='Подтверждены товары и условия продажи.' if complete else
+                       'В публикации несколько товаров. Требуется сверка состава.')
+
+
+def matched_products(post, report, offers):
+    """Pass through only real rows whose source boundary and price were established."""
+    products = report['products']
+    matched = [p for p in products if p['state'] == 'matched']
+    blocked = [p['span'] for p in products if p['state'] == 'restricted']
+    if blocked:
+        restricted = [p for p in publication_products(post['text']) if p['span'] in blocked]
+        offers = [item for item in offers if _safe_product_offer(item, restricted)]
+    bundle = next((b for b in report['blocks'] if b['kind'] == 'set' and b['status'] == 'matched'), None)
+    return [item for item in offers if any(_product_match(p, item, post) for p in matched)
+            or (bundle and _set_match(post, products, bundle, item))]
+
+
+def offer_coverage(post, items, *, products=None, rejected=(), restricted_spans=()):
     """Explain seller blocks without changing the source or the extracted items."""
-    blocks = _seller_blocks(post.get('text') or '', post.get('url') or '')
     offers = [item for item in items if item.get('url') == post.get('url')]
+    if products is None:
+        products = publication_products(post.get('text') or '')
+    blocks = _seller_blocks(post.get('text') or '', post.get('url') or '', with_spans=bool(products))
+    if products:
+        return _product_coverage(post, products, blocks, offers, rejected, restricted_spans)
     used = set()
     for block in blocks:
         if block['status'] != 'missing':
@@ -681,6 +915,8 @@ def offer_coverage(post, items):
 
 def _recover_versions(post, offers):
     report = offer_coverage(post, offers)
+    if report.get('products'):
+        return []
     blocks = report['blocks']
     if (blocks and blocks[0].get('seller_edition') and post.get('source')
             and isinstance(post.get('photo_ids'), list)):
@@ -759,6 +995,8 @@ def extract(post,shop):
     franchise=_field(text,'источник|тайтл')
     maker=_field(text,'производитель|студия')
     # A single explicit product with a single full price is required. Never guess variants.
+    if publication_products(text):
+        return None,'Несколько товаров: нужна сверка состава'
     prices=re.findall(r'(?im)^\s*(?:полная стоимость|полная цена|фулл цена)\s*:\s*([^\r\n]+)',text)
     if len(prices)>1 or re.search(r'(?im)^\s*(?:версия|комплектация|вариант)\s+[ABАБВ12](?:\W|$)',text):
         return None,'Несколько комплектаций: нужна сверка'

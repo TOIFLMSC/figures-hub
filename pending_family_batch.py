@@ -133,6 +133,10 @@ def tick(review):
                                 or any(original.get(field)!=cases[cid][field] for field in ('input','text_input'))):
                             raise ValueError('Контрольная галерея или подтверждение владельца изменились.')
                     remaining={cid:dict(input=row['input'],decision=row['decision']) for cid,row in cases.items() if cid not in applied}
+                    import nsfw_shadow
+                    if any(not nsfw_shadow.frame_guard(folder,cases[cid].get('forecasts',()),
+                                cases[cid]['decision'],cases[cid]['files']) for cid in remaining):
+                        raise ValueError('Нужна сверка независимых ракурсов галереи.')
                     s.remember(c,'pending-family-batch-approved:'+batch,dict(sample=group['sample'],cases=remaining,approved_at=now()))
                     for cid in remaining:pending.materialize(c,folder,cases[cid],dict(decision=group['decision'],note='Все контрольные решения по пакету совпали.'),model_batch=batch)
                     result=dict(state='applied',checked=len(group['sample']),automatic=len(remaining),manual=len(applied),total=len(cases),completed=now())

@@ -150,6 +150,27 @@ class InitialSearchTests(TestCase):
         self.assertFalse(worker.run_job(self.path))
         self.run.assert_called_once()
 
+    def test_legacy_repost_failure_with_successful_call_requires_owner_confirmation(self):
+        with s.db(self.path) as c:
+            job = s.get(c, 'jobs', self.job_id)
+            s.save(c, 'jobs', dict(job, state='Ошибка', repost=True, retry=1,
+                                   gaps=['Не удалось выполнить поиск. Повторите позже.']))
+            c.execute("INSERT INTO calls(job,kind,state) VALUES(?, 'extract', 'Готово')", (self.job_id,))
+        s.setup(self.path)
+        worker.daily(self.path)
+        self.assertFalse(worker.run_job(self.path))
+        job = self.job()
+        info = job['initial_search']
+        self.assertEqual((job['state'], job['retry'], info['code']), ('Ошибка', 0, 'missing_result'))
+        self.assertTrue(info['external_success'] and info['manual_retry'] and info['may_charge'])
+        self.assertEqual(job['gaps'], [search.MESSAGES['missing_result']])
+        with self.assertRaises(ValueError):
+            self.retry(info)
+        self.run.assert_not_called()
+        with s.db(self.path) as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM calls').fetchone()[0], 1)
+            self.assertFalse(s.get(c, 'interests', self.target).get('checked'))
+
     def test_legacy_failure_behind_journal_page_and_ordinary_duplicate(self):
         with s.db(self.path) as c:
             job = s.get(c, 'jobs', self.job_id)

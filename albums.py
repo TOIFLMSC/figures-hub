@@ -457,15 +457,18 @@ def attach(c,lot,files,caption=''):
 
 def for_delivery(path,lot,*,include_promotional=False):
     """Only this offer's imported media, never another seller's gallery."""
+    import photo_attribution
     import storage as s
     with s.db(path) as c:
-        row=c.execute('SELECT files FROM albums WHERE lot=?',(lot,)).fetchone()
-    if not row:
-        return []
+        row=c.execute('SELECT a.files,l.value FROM albums a JOIN listings l USING(lot) WHERE a.lot=?',(lot,)).fetchone()
+        if not row:
+            return []
+        item=json.loads(row['value'])
+        files=photo_attribution.scoped(c,[item],delivery=True).get(lot,json.loads(row['files']))
     base=Path(path).parent.resolve()/'media'
     excluded=set() if include_promotional else promotional_frames(base.parent)
     pictures=[]
-    for name in json.loads(row[0]):
+    for name in files:
         if not FILE.fullmatch(name) or name in excluded:
             continue
         f=base/name
@@ -481,6 +484,7 @@ def for_delivery(path,lot,*,include_promotional=False):
 
 def process(path):
     """Handle one pending album outside the SQLite transaction."""
+    import feed_composition
     import review_priority
     import storage as s
     with s.db(path) as c:
@@ -499,21 +503,40 @@ def process(path):
             c.execute('UPDATE albums SET retry=? WHERE lot=?',(time.time()+86400,lot))
             return False
         source=match[1] if match[1].lower() in allowed else url
+        item=json.loads(value)
+        mixed=feed_composition.mixed_media(c,item)
+        if mixed:
+            revision=feed_composition.source_album_revision(c,item)
+            if not revision:
+                c.execute('UPDATE albums SET retry=NULL WHERE lot=?',(lot,))
+                return False
+            originals=feed_composition.source_album(c,url,source_fingerprint=item.get('source_fingerprint'))
+            if originals and all(usable(Path(path).parent,name) for name in originals):
+                c.execute('UPDATE albums SET retry=NULL WHERE lot=?',(lot,))
+                return True
         if url.startswith('https://t.me/sugoitoys'):
             import review_media
-            item=json.loads(value)
             version=review_media.feed_version(c,item)
     import review_media
-    if review_media.reuse_listing_cache(path,lot)['complete']:
+    if not mixed and review_media.reuse_listing_cache(path,lot)['complete']:
         with s.db(path) as c:s.reconcile_post_duplicates(c,{url})
         return True
     try:
-        if url.startswith('https://t.me/sugoitoys') and item.get('source_fingerprint'):
+        if (mixed or url.startswith('https://t.me/sugoitoys')) and item.get('source_fingerprint'):
             photos=tg.album(source,int(match[2]),expected_fingerprint=item['source_fingerprint'])
         else:
             photos=tg.album(source,int(match[2]))
         names=[cache(Path(path).parent,b) for b in photos]
         with s.db(path) as c:
+            if mixed or feed_composition.mixed_media(c,item):
+                current=c.execute('SELECT value FROM listings WHERE lot=?',(lot,)).fetchone()
+                if not current or current[0]!=value:return True
+                if not mixed or revision!=feed_composition.source_album_revision(c,item):
+                    # Leave the new observation pending for its own download.
+                    return True
+                saved=feed_composition.remember_source_album(c,item,names,revision=revision)
+                c.execute('UPDATE albums SET retry=? WHERE lot=?',(None if saved else time.time()+86400,lot))
+                return True
             if url.startswith('https://t.me/sugoitoys'):
                 latest=c.execute('SELECT value FROM listings WHERE lot=?',(lot,)).fetchone()
                 if not latest or latest[0]!=value or review_media.feed_version(c,item)!=version:return True

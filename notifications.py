@@ -10,6 +10,7 @@ import storage as s
 import families
 import telegram_bridge as tg
 import albums
+import photo_attribution
 import sfw_media
 import vk_bridge
 import catalog_bridge
@@ -315,13 +316,34 @@ def _verify_source(d,source):
             raise tg.TelegramError('Ожидаем свежую проверку публикации.',retry_after=900)
 
 
+def _scope(c,d):
+    """None permits the original album. An empty list explicitly forbids fallback."""
+    row=c.execute('SELECT value FROM listings WHERE lot=?',(d['lot'],)).fetchone()
+    if not row:
+        return []
+    item=json.loads(row[0])
+    if any(item.get(k)!=d.get(k) for k in ('key','url','source_fingerprint')):
+        return []
+    return photo_attribution.scoped(c,[item],delivery=True).get(d['lot'])
+
+
+def _check_scope(path,d,expected):
+    with s.db(path,read_only=True) as c:
+        if _scope(c,d)!=expected or ('sfw_media' in d and sfw_media.names(c,[d])[d['lot']]!=d['sfw_media']):
+            raise tg.TelegramError('Назначение фотографий изменилось.',retry_after=300)
+
+
 def _media(path,d,source):
-    if 'sfw_media' in d:
-        _verify_source(d,source)
-        with s.db(path,read_only=True) as c:
-            names=sfw_media.names(c,[d])[d['lot']]
-        if not names or names!=d['sfw_media']:
+    with s.db(path,read_only=True) as c:
+        scope=_scope(c,d)
+    if d.get('_delivery_scope',scope)!=scope:
+        raise tg.TelegramError('Назначение фотографий изменилось.',retry_after=300)
+    names=d.get('sfw_media',scope)
+    if 'sfw_media' in d or scope is not None:
+        if not names or (scope is not None and names!=scope):
             raise tg.TelegramError('Ожидаем проверенные фото позиции.',retry_after=300)
+        _verify_source(d,source)
+        _check_scope(path,d,scope)
         photos=[]
         for name in names:
             raw=albums.cached(path.parent,name)
@@ -333,13 +355,17 @@ def _media(path,d,source):
             raise tg.TelegramError('Сессия Telegram недоступна.')
         _,_,pid=d['url'].rpartition('/')
         _verify_source(d,source)
+        _check_scope(path,d,None)
         data=tg.album(source,int(pid))
     elif d['url'].startswith('https://vk.ru/wall') and d.get('source_url') and vk_bridge.enabled():
-        data=vk_bridge.album(_verify_source(d,source))
+        current=_verify_source(d,source)
+        _check_scope(path,d,None)
+        data=vk_bridge.album(current)
     elif d['url'].startswith('https://vk.ru/wall') and d.get('source_observed'):
         _verify_source(d,source)
         data=albums.for_delivery(path,d['lot'],include_promotional=True)
         if len(data)<d.get('source_photo_count',0) and d.get('gallery_urls'):
+            _check_scope(path,d,None)
             data=vk_bridge.album({'images':d['gallery_urls']})
             with s.db(path) as c:
                 albums.attach(c,d['lot'],[albums.cache(path.parent,b) for b in data])
@@ -347,6 +373,7 @@ def _media(path,d,source):
         urls=_verify_source(d,source)
         if not urls:
             raise tg.TelegramError('Ожидаем полный альбом.',retry_after=300)
+        _check_scope(path,d,None)
         with s.db(path) as c:
             urls=s.owner_gallery_order(c,dict(d,gallery_urls=urls))['gallery_urls']
         data,names=catalog_bridge.delivery_photos(path,urls)
@@ -362,6 +389,7 @@ def _media(path,d,source):
         d['source_photo_count']=len(unique_urls)
     else:
         data=albums.for_delivery(path,d['lot'],include_promotional=True)
+        _check_scope(path,d,None)
         if d.get('gallery_urls') and (d.get('gallery_cache') or len(data)<len(d['gallery_urls'])):
             data=[]
             for url in d['gallery_urls']:
@@ -520,8 +548,9 @@ def deliver(path,*,only_family=None,verify_reply=False):
         # During live ingestion wait briefly so sibling options from one batch arrive.
         if monitoring and not verify_reply and not any(datetime.now(MOSCOW).timestamp()-datetime.fromisoformat(n['created']).timestamp()>=rule['coalesce_seconds'] for n,*_ in items):
             return
+        scopes={d['lot']:_scope(c,d) for _,d,*_ in items+duplicates}
         _set(c,ids,'Подготовка альбома')
-    photos=[]
+    batches=[]
     failed={}
     seen=set()
     photo_variants={entry[2]['variant'] for entry in items if not root or not any(variant==entry[2]['variant'] for variant,_ in previous)}
@@ -532,20 +561,19 @@ def deliver(path,*,only_family=None,verify_reply=False):
         for _,d,*_ in items:
             d['sfw_media']=assigned[d['lot']]
     for _,d,m,_,source in sorted(items,key=lambda entry:-entry[1].get('source_photo_count',0)):
-        identity=d['lot'] if restricted else d['url']
+        identity=d['lot'] if restricted or scopes[d['lot']] is not None else d['url']
         if identity in seen:
             continue
         seen.add(identity)
         try:
             if d['url'] in photo_urls:
-                photos.extend(_media(path,d,source))
+                batches.append((d['url'],_media(path,dict(d,_delivery_scope=scopes[d['lot']]),source)))
             else:
                 _verify_source(d,source)
         except ValueError:
             failed[d['url']]='Устарело'
         except (tg.TelegramError,vk_bridge.VKError,catalog_bridge.CatalogError,OSError):
             failed[d['url']]='Ожидает'
-    photos=albums.unique_photos(photos)
     if failed:
         with s.db(path) as c:
             # A restricted group retries together. Otherwise a covered copy can
@@ -572,6 +600,8 @@ def deliver(path,*,only_family=None,verify_reply=False):
         duplicates=[entry for entry in duplicates if entry[1]['url'] not in failed
                     and (entry[2]['variant'],seller(entry[1])) in active_keys]
         covered=[n['id'] for n,*_ in duplicates]
+    # One failed variant removes its entire source from the message and its photos.
+    photos=albums.unique_photos([photo for url,batch in batches if url not in failed for photo in batch])
     text=_message(family,items,root,previous,len(photos))
     photos=photos[:10]
     # Do not hold a transaction while downloading or sending. Revalidate after I/O.
@@ -600,7 +630,8 @@ def deliver(path,*,only_family=None,verify_reply=False):
                     _set(c,ids,'Ожидает')
                     _set(c,[n['id']],error or 'Отменено')
                     return
-                if (bool(latest.get('sfw_only'))!=bool(q.get('sfw_only')) or
+                if (_scope(c,fresh)!=scopes[d['lot']] or
+                        bool(latest.get('sfw_only'))!=bool(q.get('sfw_only')) or
                         restricted and (statuses.get(fresh['lot'])!='excluded' or
                                         n['id'] not in covered and sfw_media.names(c,[fresh])[fresh['lot']]!=d['sfw_media'])):
                     _set(c,ids,'Ожидает')

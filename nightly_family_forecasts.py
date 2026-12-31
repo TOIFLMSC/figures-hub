@@ -359,6 +359,10 @@ def register_controls(data, *, manual=False, existing_only=False, report=None, r
     if report is None:report=nightly.read_json(workspace/'nightly-family-results.json')
     decisions=('uncertain',) if manual else ('adult','excluded')
     candidates=[row for row in report['rows'] if not existing_only and row['scope']=='pending-source-family' and row['decision'] in decisions]
+    if not manual:
+        import nsfw_shadow
+        candidates=[row for row in candidates if nsfw_shadow.frame_guard(
+            data,row.get('forecasts',()),row['decision'],row['files'])]
     if manual:
         import calibrated_review
         if ready_ids is None:

@@ -24,16 +24,19 @@ def feed_version(c,offer):
 
 
 def cached_files(c,offer):
+    import feed_composition
+    if feed_composition.mixed_media(c,offer):return []
     record=s.meta(c,key(offer),{})
     if record.get('feed_version') and record['feed_version']!=feed_version(c,offer):return []
     return record.get('files',[])
 
 
 def listing_cache_candidate(c,lot):
+    import feed_composition
     row=c.execute('SELECT l.value,a.files FROM listings l LEFT JOIN albums a ON a.lot=l.lot WHERE l.lot=?',(lot,)).fetchone()
     if row is None or json.loads(row['files'] or '[]'):return None
     offer=json.loads(row['value'])
-    if not offer.get('source_fingerprint'):return None
+    if not offer.get('source_fingerprint') or feed_composition.mixed_media(c,offer):return None
     names=cached_files(c,offer)
     sibling=None
     if not names and albums.POST.fullmatch(offer['url']) and offer.get('source_photo_count'):
@@ -50,11 +53,13 @@ def listing_cache_candidate(c,lot):
 
 
 def attach_listing_cache(c,candidate,valid):
+    import feed_composition
     if not valid:return dict(copied=0,complete=False)
     lot=candidate['lot'];complete=bool(candidate['count'] and len(valid)>=candidate['count'])
     row=c.execute('SELECT l.value,a.files,a.retry FROM listings l LEFT JOIN albums a ON a.lot=l.lot WHERE l.lot=?',(lot,)).fetchone()
     if row is None or json.loads(row['files'] or '[]'):return dict(copied=0,complete=False)
     current=json.loads(row['value'])
+    if feed_composition.mixed_media(c,current):return dict(copied=0,complete=False)
     if key(current)!=candidate['key'] or feed_version(c,current)!=candidate['version']:return dict(copied=0,complete=False)
     if candidate.get('sibling'):
         fresh=listing_cache_candidate(c,lot)
@@ -79,6 +84,8 @@ def reuse_listing_cache(path,lot):
 
 def original_files(c,offer,folder):
     """Only reuse an album with the same source post and text fingerprint."""
+    import feed_composition
+    if feed_composition.mixed_media(c,offer):return []
     fingerprint=offer.get('source_fingerprint')
     if not fingerprint:return []
     files=[]
@@ -91,6 +98,7 @@ def original_files(c,offer,folder):
 
 
 def next_offer(c,folder,platform):
+    import feed_composition
     import review_priority
     import sale_policy
     allowed={v['url'].rstrip('/').lower() for shop in s.rows(c,'shops') for v in shop['sources'] if v['role'] not in ('Отзывы','Правила')}
@@ -105,6 +113,7 @@ def next_offer(c,folder,platform):
     for url,offers in by_url.items():
         if len(offers)>1 and sale_policy.bulk_publication(dict(url=url),offers):continue
         for offer in offers:
+            if feed_composition.mixed_media(c,offer):continue
             urls=offer.get('gallery_urls') or []
             count=offer.get('source_photo_count') or len(urls)
             if not count or not offer.get('source_fingerprint'):continue
@@ -173,6 +182,7 @@ def _download(path,folder,offer,platform,previous,allowed):
 def process_listing_vk(path):
     """Retry failed VK album downloads for accepted offers without a new extraction."""
     import review_priority
+    import feed_composition
     folder=Path(path).resolve().parent
     with s.db(path) as c:
         allowed={v['url'].rstrip('/').lower() for shop in s.rows(c,'shops') for v in shop['sources'] if v['role'] not in ('Отзывы','Правила')}
@@ -185,6 +195,7 @@ def process_listing_vk(path):
         offer=None;files=[]
         for row in candidates:
             candidate=json.loads(row[0])
+            if feed_composition.mixed_media(c,candidate):continue
             if not candidate.get('source_fingerprint') or candidate.get('source_url','').rstrip('/').lower() not in allowed:continue
             if any(albums.usable(folder,name) for name in json.loads(row['files'] or '[]')):continue
             previous=s.meta(c,key(candidate),{})
@@ -198,5 +209,6 @@ def process_listing_vk(path):
     if files:
         with s.db(path) as c:
             row=c.execute('SELECT value FROM listings WHERE lot=?',(offer['lot'],)).fetchone()
-            if row and key(json.loads(row[0]))==key(offer):albums.attach(c,offer['lot'],files)
+            if row and key(json.loads(row[0]))==key(offer) and not feed_composition.mixed_media(c,offer):
+                albums.attach(c,offer['lot'],files)
     return True

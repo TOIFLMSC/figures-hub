@@ -167,6 +167,9 @@ def candidates(c,data,manifest,groups,identity,category,previous=None,*,calibrat
         manual_verdict=verdict
         if manual_calibrated:
             manual_verdict=batch.calibrated_proposal(scores,visual_modes)
+        if verdict and not nsfw_shadow.frame_guard(data, scores.values(), verdict[0], row['files']):
+            verdict=manual_verdict=None
+            counts['category_frame_review']+=1
         if rid in rejected:
             verdict=manual_verdict=None
         if manual_queue is not None and not manual_verdict:

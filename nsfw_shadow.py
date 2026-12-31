@@ -67,10 +67,62 @@ def expected_input(model,recorded,visual_revision,text_input):
     return visual_revision
 
 
+def _gallery_head(forecast):
+    return forecast.get('model', '').startswith('clip-per-frame-gallery@')
+
+
+def frame_evidence(folder, forecasts, files=None):
+    """Count independent raw signals only on current, already attributed gallery inputs."""
+    from gallery_evidence_audit import Media
+    heads = [p for p in forecasts if _gallery_head(p)]
+    if len(heads) != 1 or not isinstance(logits := heads[0].get('frame_logits'), dict) or not logits:
+        return None
+    if any(type(n) not in (int, float) or not math.isfinite(n) for n in logits.values()):
+        return None
+    import albums
+    if any(not isinstance(name, str) or not albums.FILE.fullmatch(name) for name in logits):
+        return None
+    if files is not None and set(logits) != set(albums.distinct_files(
+            folder, files, build=True, readonly=True)):
+        return None
+    media = Media(folder)
+    if not all(media.usable(name) for name in logits):
+        return None
+    # Keep the strongest signal in a group of copies, independently of seller or order.
+    representatives = []
+    try:
+        for name in sorted(logits, key=lambda name: (-logits[name], name)):
+            if not any(media.compare(name, previous) for previous in representatives):
+                representatives.append(name)
+    except (OSError, ValueError):
+        return None
+    signals = [name for name in representatives if logits[name] > 0]
+    return dict(views=len(representatives), signals=signals)
+
+
+def frame_guard(folder, forecasts, decision, files=None):
+    """A lone signal needs review even if the gallery average suggests ordinary."""
+    evidence = frame_evidence(folder, forecasts, files)
+    if evidence is None:
+        return decision != 'adult' and not any(_gallery_head(p) for p in forecasts)
+    count = len(evidence['signals'])
+    return count >= 2 if decision == 'adult' else count == 0
+
+
+def current_frame_guard(c,row,folder,forecasts,decision,identities,source_items):
+    """Check the live attributed file set, never the gallery claimed by the prediction."""
+    if not any(_gallery_head(p) for p in forecasts):
+        return decision == 'excluded'
+    import nsfw_visual_learning
+    files=nsfw_visual_learning.current_gallery(c,row,folder,identities,source_items)
+    return frame_guard(folder,forecasts,decision,files)
+
+
 def model_input_revision(c,row,identities=None,items_by_source=None):
     """Include model-relevant metadata and photo attribution beyond displayed media."""
     import sale_policy
     import nsfw_policy
+    import photo_attribution
     fields=('url','source_url','name','character','franchise','maker','variant','tags','evidence','photo_scope','image','gallery_urls','gallery_cache','lot')
     def item_values(item):return {**{key:item.get(key) for key in fields},'commercial':sale_policy.supported(item)}
     items=row.get('items',[row['item']]);sources=[]
@@ -85,6 +137,10 @@ def model_input_revision(c,row,identities=None,items_by_source=None):
             listing_items.append(listing)
             listings.append([item_values(listing),json.loads(files or '[]'),family,variant,
                 storage.meta(c,'photo-assignment:'+lot,[]),storage.meta(c,'owner-gallery-order:'+lot,{})])
+        attributed=photo_attribution.scoped(c,listing_items)
+        for listing,proof in zip(listing_items,listings):
+            if listing['lot'] in attributed:
+                proof.append(['individual-v1',sorted(attributed[listing['lot']])])
         source_value=[item_values(item),sorted(identities.get(source,[])),listings]
         if item.get('photo_scope')=='shared' and not listings:
             import source_gallery_proof
@@ -122,6 +178,10 @@ def record_predictions(c,predictions,folder):
         for p in values:
             if (p['cycle'],p['evidence'],p['media'])!=(cycle,evidence,media):continue
             if p.get('input','')!=expected_input(p['model'],p.get('input',''),input_revision,text_input):continue
+            if _gallery_head(p):
+                import nsfw_visual_learning
+                files=nsfw_visual_learning.current_gallery(c,row,folder,input_identities,items_by_source)
+                if frame_evidence(folder,[p],files) is None:continue
             score=p['score']
             if not math.isfinite(score) or not 0<=score<=1:continue
             added+=c.execute('''INSERT OR IGNORE INTO nsfw_shadow_predictions

@@ -80,9 +80,16 @@ def public_job(c, job):
     if not applies(job):
         return job
     info = _diagnosis(job)
+    if (job['state'] in FAILURES and not job.get('initial_search')
+            and c.execute("SELECT 1 FROM calls WHERE job=? AND state='Готово'", (job['id'],)).fetchone()
+            and not s.meta(c, _key(job))):
+        # A legacy success in the call log proves a response, not its application.
+        info.update(code='missing_result', external_success=True)
     info['manual_retry'] = job['state'] in FAILURES and _current(c, job) is not None
     info['may_charge'] = info['manual_retry'] and (info['stage'] != 'apply' or info['code'] == 'changed')
     visible = dict(job, initial_search=info)
+    if info['code'] == 'missing_result':
+        visible['gaps'] = [MESSAGES[info['code']]]
     if job['state'] != 'В очереди':
         visible['retry'] = 0
     return visible

@@ -15,9 +15,11 @@ import sqlite3
 import albums
 import duplicate_review_learning as learning
 import edition_checks
+import feed_composition
 import families
 import identity_merge as im
 import nsfw_policy
+import photo_clarification
 import review_media
 import review_priority
 import storage
@@ -171,21 +173,31 @@ def valid_files(folder,values):
 
 
 def category_media(c,row,folder,source_identities=None):
+    import photo_attribution
+    if photo_clarification.blocked_category(c, row):
+        return [], False, digest('restricted')
     offers=row.get('items',[row['item']]);files=[];reference_files=[]
-    shared=any(d.get('photo_scope')=='shared' for d in offers)
+    shared=False
     if source_identities is None:
         source_identities=defaultdict(set)
         for q in storage.rows(c,nsfw_policy.REVIEW_KIND):
             for d in q.get('items',[q['item']]):source_identities[d['url']].add(q['key'])
     for d in offers:
-        shared|=len(source_identities.get(d['url'],()))>1
-        files.extend(valid_files(folder,[d.get('image'),*(d.get('gallery_urls') or []),*(d.get('gallery_cache') or {}).values()]))
-        source_files=valid_files(folder,[*review_media.cached_files(c,d),*review_media.original_files(c,d,folder)])
         listings=c.execute("SELECT l.value,a.files FROM listings l LEFT JOIN albums a ON a.lot=l.lot WHERE json_extract(l.value,'$.url')=?",(d['url'],)).fetchall()
         parsed=[(item,json.loads(f or '[]')) for v,f in listings
                 if sale_policy.supported(item:=json.loads(v)) and
                 (not d.get('source_fingerprint') or not item.get('source_fingerprint')
                  or d['source_fingerprint']==item['source_fingerprint'])]
+        scoped=photo_attribution.scoped(c,[item for item,_ in parsed])
+        if scoped or feed_composition.mixed_media(c,d):
+            for item,_ in parsed:
+                if (nsfw_policy.identity(item)==row['key'] and item.get('source_fingerprint')
+                        and item['source_fingerprint']==d.get('source_fingerprint')):
+                    files.extend(valid_files(folder,scoped.get(item['lot'],())))
+            continue
+        shared|=d.get('photo_scope')=='shared' or len(source_identities.get(d['url'],()))>1
+        files.extend(valid_files(folder,[d.get('image'),*(d.get('gallery_urls') or []),*(d.get('gallery_cache') or {}).values()]))
+        source_files=valid_files(folder,[*review_media.cached_files(c,d),*review_media.original_files(c,d,folder)])
         shared|=len({nsfw_policy.identity(v) for v,_ in parsed})>1
         for stored,local in parsed:
             if nsfw_policy.identity(stored)!=row['key']:continue
@@ -199,7 +211,12 @@ def category_media(c,row,folder,source_identities=None):
                     other=json.loads(value);url=other['url']
                     if not (albums.POST.fullmatch(url) or edition_checks.seller_catalog_sku(other) or re.fullmatch(r'https://vk\.ru/wall-\d+_\d+',url)):
                         continue
-                    if not sale_policy.supported(other):continue
+                    if (not sale_policy.supported(other)
+                            or photo_clarification.blocked_category(c, {'item':other})):continue
+                    selection=photo_attribution.scoped(c,[other])
+                    if other['lot'] in selection:
+                        reference_files.extend(valid_files(folder,selection[other['lot']]))
+                        continue
                     reference_files.extend(valid_files(folder,[other.get('image'),*(other.get('gallery_cache') or {}).values(),*json.loads(other_files or '[]')]))
         if any(name not in files for name in source_files):
             shared=True
@@ -418,10 +435,119 @@ def card(item,offers,paths,letter,link='',key='',confirmed=None,*,separate_terms
 
 
 def identity_card(group,folder,letter):
-    trusted=valid_files(folder,group.trusted)
+    # A visual match alone cannot distinguish a portrait from a group shot in an old post.
+    assigned = {str((offer.get('gallery_cache') or {}).get(value, value)).removeprefix('/api/media/')
+                for offer in group.offers
+                for value in group.media_state.get(offer['lot'], ((), (), {}))[1]}
+    trusted=valid_files(folder,[key for key in group.trusted if key.removeprefix('file:') in assigned])
     files=valid_files(folder,[*group.trusted,*group.photos])
     link=f'http://127.0.0.1:8787/#figure/{group.family}?variant={group.variant}'
     return card(group.offers[0],group.offers,files,letter,link,group.key,set(trusted))
+
+
+def _album_note(album):
+    item = album.item
+    name = item.get('character') or item['name']
+    source = offer_source_label(item.get('vendor'), item['url'])
+    count = album.context.get('product_count')
+    if album.legacy:
+        return '<p class="reason">Для старой позиции нет редакции источника. Фото этой позиции не привязаны.</p>'
+    reason = f'В исходном посте товаров: {count}.' if count else 'В публикации общая галерея.'
+    price = ' Цена за одну фигурку.' if album.context.get('price_scope') == 'unit' else ''
+    return (f'<p class="reason"><a href="{esc(item["url"])}" target="_blank" rel="noreferrer">'
+            f'{esc(source)} ↗</a> · {esc(offer_price(item))}</p>'
+            f'<p class="reason">{reason} Сравниваем только {esc(name)}.{price}</p>')
+
+
+def _photo_form(album, suggestions):
+    name = album.item.get('character') or album.item['name']
+    options = ''.join(f'<option value="{label}">{text}</option>'
+                      for label, text in photo_clarification.LABELS.items())
+    frames = []
+    for i, file in enumerate(album.choices, 1):
+        suggestion = suggestions.get(file)
+        hint = 'Подсказка Sol · ' + suggestion if suggestion else ''
+        hidden = '' if hint else ' hidden'
+        frames.append(
+            f'<div class="photo-choice" data-frame="{esc(file)}">'
+            f'<button class="photo-enlarge" type="button" aria-label="Увеличить фото {i}">'
+            f'<img src="media/{esc(file)}" alt="Фото {i}" loading="lazy"></button>'
+            f'<label><input type="checkbox" class="photo-check"> Фото {i} · {esc(name)}</label>'
+            f'<p class="photo-advice" role="status"{hidden}>{esc(hint)}</p>'
+            f'<select aria-label="Принадлежность фото {i}"><option value="">Выберите</option>'
+            f'{options}</select></div>')
+    return (f'<h2>На каких фото только {esc(name)}?</h2>{_album_note(album)}'
+            '<form class="photo-form"><div class="cards">' + ''.join(frames) + '</div>'
+            '<div class="case-actions"><p role="status" class="photo-status"></p>'
+            '<button class="photo-submit" type="submit" disabled>Сохранить привязку</button></div></form>')
+
+
+def _photo_comparison(spec, photos):
+    cards = []
+    notes = []
+    for i, side in enumerate(photos['sides']):
+        paths = {}
+        for album in side:
+            if album.mixed:
+                notes.append(_album_note(album))
+            for name in album.shown:
+                if name in album.assigned:
+                    paths['media/' + name] = 'Фото с подтверждённой привязкой'
+                elif name in photos['references'].get(album.lot, ()):
+                    paths['media/' + name] = 'Точная копия привязанного кадра другого продавца'
+                elif name in album.common:
+                    paths.setdefault('media/' + name, 'Совместный кадр')
+                elif not album.mixed:
+                    paths.setdefault('media/' + name, 'Привязка кадра не подтверждена')
+        item = side[0].item
+        cards.append(card(item, [a.item for a in side], list(paths), chr(65 + i), key=side[0].key,
+                          confirmed=paths, separate_terms=True))
+    basis = photos['basis'] or 'Сравните привязку кадров и условия предложений.'
+    html = section(dict(spec, reason=basis, warnings=[]), cards)
+    banner = re.search(r'<div class="pilot-proposal">.*?</div>', spec.get('html', ''), re.S)
+    if banner:
+        notes.append(banner[0])
+    return html.replace('<div class="cards">', ''.join(notes) + '<div class="cards">', 1)
+
+
+def photo_card(spec, photos, revision):
+    """Only a fresh projection may render a mixed gallery, including saved report pages."""
+    spec = dict({'kind': 'review'}, **spec)
+    step = photos['step']
+    if step == 'comparison':
+        html = _photo_comparison(spec, photos)
+    else:
+        content = (_photo_form(photos['album'], photos['suggestions'] if revision else {}) if step == 'photos'
+                   else f'<p class="reason" role="status">{esc(photos["reason"])}</p>')
+        html = (f'<section hidden class="case" data-kind="{esc(spec["kind"])}" data-id="{esc(spec["id"])}">'
+                f'<header><b>Привязка фото</b><span class="caseid">{esc(spec["id"])}</span></header>'
+                f'{content}</section>')
+    html = html.replace('<section hidden class="case"',
+                        f'<section hidden class="case" data-step="{step}" data-question-revision="{revision}"', 1)
+    return dict(spec, html=html)
+
+
+def display_cases(c, cases, *, warnings=None):
+    """Project reports that were generated before the photo step existed."""
+    keys = {key for spec in cases if not spec.get('family_review') for key in spec.get('keys', [])}
+    projection = photo_clarification.Projection(c, keys, warnings=warnings)
+    for spec in cases:
+        if spec.get('family_review'):
+            yield spec
+            continue
+        if spec.get('kind') == 'nsfw' and spec.get('review_id') is not None:
+            try:
+                row = storage.get(c, nsfw_policy.REVIEW_KIND, spec['review_id'])
+            except LookupError:
+                row = None
+            if not row or photo_clarification.blocked_category(c, row, warnings=warnings):
+                yield photo_card(spec, dict(step='waiting', reason=photo_clarification.PROTECTED), '')
+                continue
+        photos = photo_clarification.project(projection, spec)
+        if photos:
+            yield photo_card(spec, photos, '')
+        else:
+            yield spec
 
 
 def identity_revision(groups,keys):
@@ -608,8 +734,14 @@ def assemble(report,manifest,token,port,archived,*,pilot=False,audit=False,api_n
         with storage.db(database,read_only=True) as c:
             ranks=ReviewPriorities(c)
             priorities={case['id']:ranks.case(case) for case in manifest['cases'] if not case.get('family_review')}
-    for case in manifest['cases']:
+            cases=list(display_cases(c,manifest['cases']))
+    else:
+        cases=manifest['cases']
+    for case in cases:
         part=refresh_offer_rows(strip_promotional_galleries(case['html'],excluded),quotes)
+        # A saved HTML report has no current route. Only the live queue may display advice.
+        part=re.sub(r'<p class="photo-advice" role="status"[^>]*>.*?</p>',
+                    '<p class="photo-advice" role="status" hidden></p>',part,flags=re.S)
         priority=case.get('display_priority',priorities.get(case['id'],3))
         part=part.replace('<section hidden class="case"',f'<section hidden class="case" data-priority="{priority}"',1)
         if case.get('family_review'):
@@ -626,6 +758,23 @@ def assemble(report,manifest,token,port,archived,*,pilot=False,audit=False,api_n
              +''.join(f'<option value="{k}">{v} ({counts[k]})</option>' for k,v in LABELS.items() if counts[k]))
     path=Path(report);root=Path(__file__).parent
     css=(root/'duplicate_review_layout.css').read_text('utf-8');js=(root/'duplicate_review_live.js').read_text('utf-8')
+    css += """
+    .case[data-step=photos] h2 { font-size: 20px; margin: 6px 0; }
+    .case[data-step=photos] .reason { max-height: none; overflow-wrap: anywhere; }
+    .photo-form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+    .photo-form .case-actions { flex: none; margin-top: 8px; }
+    .photo-form .cards { grid-template-columns: repeat(auto-fit,minmax(min(100%,210px),1fr)); }
+    .photo-choice { display: grid; gap: 8px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
+    .photo-choice:has(:checked.photo-check) { border-color: var(--accent); background: #e7f3ed; }
+    .photo-choice label { cursor: pointer; overflow-wrap: anywhere; }
+    .photo-advice { color: #415d55; font-size: 13px; line-height: 1.4; }
+    .photo-choice select { min-width: 0; }
+    .photo-enlarge { padding: 0; overflow: hidden; background: #eef0ed; cursor: zoom-in; }
+    .photo-enlarge img { display: block; width: 100%; height: clamp(150px,24vh,280px); object-fit: contain; }
+    .photo-status { font-size: 14px; }
+    .photo-submit { background: var(--accent); color: white; font-weight: 650; }
+    .photo-submit:not(:disabled):hover { background: #194638; }
+    """
     header=f'''<header class="top-shell"><div class="topline"><h1>Сверка совпадений и интересов</h1><div class="queue-nav"><button type="button" id="queue-previous" aria-label="Предыдущая группа">← Назад</button><span id="visible" aria-live="polite">Группа 1</span><button type="button" id="queue-next" aria-label="Следующая группа">Далее →</button></div></div><div class="toolbar"><div class="progress-panel"><span id="selection" aria-live="polite">Загружаю решения…</span><progress id="review-progress" value="0" max="{max(1,sum(counts.values()))}" aria-label="Прогресс сверки"></progress><span id="connection" role="status">Подключение к локальному сервису…</span></div><div class="filters"><select id="filter">{options}</select><input id="search" placeholder="Персонаж, студия, тайтл" aria-label="Поиск"><label><input type="checkbox" id="undecided" checked> Только без решения</label></div></div><p class="hint">Колесо над фото, клавиши ← → или свайп — листать галерею. Нажатие на фото — увеличить.</p></header><section id="empty-queue" hidden><h2>Нет групп для просмотра</h2><p>Измени фильтр или включи показ сохранённых решений.</p></section>'''
     if family_service:
         js='const reviewFamily='+json.dumps(family_service,ensure_ascii=False).replace('<','\\u003c')+';\n'+js

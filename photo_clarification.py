@@ -1,0 +1,494 @@
+"""Owner attribution for a single source revision, independent of the comparison journal.
+
+The stored labels are scoped to the lot, commercial identity, source revision and
+set of original files. They never replace an existing owner selection or count
+as a control answer. A frame marked shared, other, ad or unsure is not a portrait.
+
+POST /api/photos accepts {case_id, revision, labels: {filename: label}} for
+the currently shown frames. The server resolves the lot in the same SQLite
+write transaction. Only the separate comparison POST can close the case.
+Unresolved cases wait for independent evidence without asking the same question.
+"""
+from collections import defaultdict
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+import albums
+import collection_sources
+from domain import digest, norm, now
+import edition_checks
+import feed_composition
+import historical_photos
+import nsfw_policy
+import review_media
+import sale_policy
+import sfw_media
+import storage
+from duplicate_review_pilot import bundle_contains_single, pilot_signature
+
+
+LABELS = {'character': 'Персонаж', 'shared': 'Совместное', 'other': 'Другой товар',
+          'ad': 'Реклама', 'unsure': 'Не уверен'}
+ADVICE = {'character': 'этот персонаж', 'shared': 'совместное фото',
+          'other': 'другой персонаж', 'ad': 'реклама', 'unsure': 'не уверен'}
+CHANGED = 'Состав публикации или привязка фото изменились. Обновите сверку.'
+PROTECTED = 'Показ исходной публикации или её кадров ограничен.'
+MISSING = 'Нет доступных кадров для уточнения. Нужно восстановить исходный альбом.'
+UNRESOLVED = 'Принадлежность кадров не подтверждена. Нужны независимые сведения о товаре.'
+VERSIONS = 'У предложений одного поста разные редакции или состав альбома. Требуется проверка источника.'
+
+
+def _name(item, value):
+    value = (item.get('gallery_cache') or {}).get(value, value)
+    return str(value).removeprefix('/api/media/').removeprefix('file:')
+
+
+def _public(url):
+    if albums.POST.fullmatch(url):
+        return True
+    if re.fullmatch(r'https://vk\.(?:ru|com)/wall-\d+_\d+', url):
+        return True
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ''
+        return (parsed.scheme == 'https' and not parsed.username and not parsed.port
+                and not parsed.query and not parsed.fragment
+                and re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z]{2,}', host)
+                and not host.endswith(('t.me', 'telegram.me', 'vk.ru', 'vk.com', '.local', '.internal')))
+    except ValueError:
+        return False
+
+
+def _blocked(c, item, rule, *, category=False):
+    url = item['url']
+    owner = storage.meta(c, 'shared-gallery-owner:' + digest(url), {})
+    key = nsfw_policy.identity(item)
+    return (not _public(url) or not collection_sources.allows(rule, item)
+            or (not category and not sale_policy.supported(item)) or sale_policy.source_disabled(c, url)
+            or sale_policy.bulk_excluded_item(c, item)
+            or any(item.get(k) for k in ('private', 'source_private', 'restricted', 'age_restricted',
+                                         'source_restricted', 'source_superseded', 'source_replaced',
+                                         'identity_ambiguous', 'source_disabled', 'source_non_sale'))
+            or owner.get('outside_interest') or owner.get('category') == 'excluded'
+            or owner.get('grouping') == 'distinct'
+            or nsfw_policy.explicit_age_conflict(item)
+            or nsfw_policy.explicit_age_conflict({'nsfw_reason': storage.meta(c, 'nsfw:feedback:'+key, {}).get('reason')})
+            or storage.meta(c, 'nsfw:veto:' + key)
+            or (not category and storage.meta(c, 'nsfw:conflict:' + key)))
+
+
+def _restricted(c, item, context):
+    return bool(context.get('restricted_count') or (context and not item.get('source_fingerprint'))
+                or (feed_composition.mixed_media(c, item) and not context)
+                or (not context and storage.meta(c, feed_composition._context_key(item['url']))))
+
+
+def _history_hold(c, item, context, warnings):
+    if context or item.get('photo_scope') != 'shared':
+        return False
+    url = item['url']
+    if not storage.meta(c, 'photo-history-warning:' + digest(url, item.get('source_fingerprint'))):
+        if warnings is None:
+            warnings = historical_photos.warnings_by_url(c)
+        if url not in warnings:
+            return False
+    return c.execute("""SELECT count(*) FROM listings WHERE json_extract(value,'$.url')=?""",
+                     (url,)).fetchone()[0] <= 1
+
+
+def blocked_category(c, row, *, warnings=None):
+    """An old category card may still refer to a restricted original album."""
+    rule = collection_sources.policy(c)
+    if _review_age(c, row):
+        return True
+    for item in row.get('items', [row['item']]):
+        context = feed_composition.review_context(c, item['url'], source_fingerprint=item.get('source_fingerprint'))
+        if (_blocked(c, item, rule, category=True) or _restricted(c, item, context or {})
+                or _history_hold(c, item, context, warnings)):
+            return True
+    return False
+
+
+def _review_age(c, row):
+    try:
+        nsfw_policy._check_age(c, dict(row, key=row.get('key') or nsfw_policy.identity(row['item'])), '')
+    except ValueError:
+        return True
+    return False
+
+
+def _files(c, item, local):
+    originals = feed_composition.source_album(c, item['url'], source_fingerprint=item.get('source_fingerprint'))
+    if originals or feed_composition.mixed_media(c, item):
+        return list(dict.fromkeys(originals))
+    urls = item.get('gallery_urls') or []
+    cached = review_media.cached_files(c, item) if all(isinstance(v, str) for v in urls) else []
+    values = [*local, *cached, *urls,
+              item.get('image', ''), *(item.get('gallery_cache') or {}).values()]
+    return list(dict.fromkeys(name for value in values if albums.FILE.fullmatch(name := _name(item, value))))
+
+
+@dataclass
+class Album:
+    key: str
+    item: dict
+    files: list
+    context: dict
+    mixed: bool
+    protected: bool
+    owner: set
+    common: set
+    revision: str
+    answer: dict
+    shown: list
+    assigned: set
+    choices: list
+    ownership: tuple
+    conflict: bool = False
+    legacy: bool = False
+    version_conflict: bool = False
+
+    @property
+    def lot(self):
+        return self.item['lot']
+
+    @property
+    def journal_key(self):
+        return 'photo-clarification:' + self.revision
+
+    @property
+    def proof(self):
+        return (self.revision, self.protected, self.mixed, self.ownership, self.legacy, sorted(self.shown),
+                sorted(self.assigned), sorted(self.common), sorted(self.choices),
+                self.answer.get('labels'), self.conflict)
+
+
+def _versions(rows):
+    """A pre-fingerprint row can share a cache, never confer ownership on a frame."""
+    fingerprints = {item.get('source_fingerprint') or '' for _, item in rows}
+    if len(fingerprints) == 1:
+        return False, False
+    if len(fingerprints) != 2 or '' not in fingerprints:
+        return False, True
+    files = json.loads(rows[0][0]['files'] or '[]')
+    if not files or len(set(files)) != len(files) or not all(albums.FILE.fullmatch(n) for n in files):
+        return False, True
+    matches = all(json.loads(row['files'] or '[]') == files and
+                  item.get('source_photo_count') in (0, None, len(files)) for row, item in rows)
+    return matches, not matches
+
+
+class Projection:
+    """Read only the editions in this review and the other rows of their source posts."""
+    def __init__(self, c, keys, *, warnings=None):
+        self.connection = c
+        self.by_key = defaultdict(list)
+        self.by_lot = {}
+        if not keys:
+            return
+        folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+        hidden = albums.promotional_frames(folder)
+        rule = collection_sources.policy(c)
+        posts = defaultdict(list)
+        for row in c.execute('''SELECT l.edition,l.value,a.files,m.family,m.variant,m.manual
+            FROM listings l LEFT JOIN albums a USING(lot) LEFT JOIN family_members m USING(edition)
+            WHERE json_extract(l.value,'$.url') IN (
+              SELECT json_extract(value,'$.url') FROM listings WHERE edition IN (SELECT value FROM json_each(?)))
+            ORDER BY l.lot''', (json.dumps(sorted(keys)),)):
+            item = json.loads(row['value'])
+            posts[item['url']].append((row, item))
+        # A filtered sibling can survive only in the historical review journal.
+        restricted = set()
+        for value, in c.execute("""SELECT value FROM records WHERE kind='nsfw_reviews' AND
+                EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(records.value,'$.items'),
+                        json_array(json_extract(records.value,'$.item')))) AS offer
+                    WHERE json_extract(offer.value,'$.url') IN (SELECT value FROM json_each(?)))""",
+                (json.dumps(sorted(posts)),)):
+            review = json.loads(value)
+            age = _review_age(c, review)
+            for item in review.get('items', [review['item']]):
+                if _blocked(c, item, rule, category=True) or age:
+                    restricted.add(item['url'])
+        for url, rows in posts.items():
+            blocked = url in restricted or any(_blocked(c, item, rule) for _, item in rows)
+            old_row, version_conflict = _versions(rows)
+            blocked |= version_conflict
+            siblings = []
+            for row, item in rows:
+                lot = item['lot']
+                fingerprint = item.get('source_fingerprint')
+                legacy = old_row and not fingerprint
+                context = feed_composition.review_context(c, url, source_fingerprint=fingerprint) or {}
+                mixed = bool(context or item.get('photo_scope') == 'shared' or len(rows) > 1)
+                protected = bool(blocked or _restricted(c, item, context))
+                local = json.loads(row['files'] or '[]')
+                files = _files(c, item, local)
+                order = storage.meta(c, 'owner-gallery-order:' + lot, {})
+                selected = storage.meta(c, 'photo-assignment:' + lot, [])
+                binding = storage.meta(c, 'photo-assignment-proof:' + lot)
+                owner = {_name(item, v) for v in selected}
+                common = {_name(item, v) for v in order.get('shared', [])}
+                scope = storage.meta(c, 'owner-photo-scope:' + lot, {})
+                identity = {k: item.get(k) for k in ('lot', 'url', 'source_url', 'shop_id', 'name', 'maker',
+                    'character', 'franchise', 'variant', 'jan', 'scale', 'height_cm', 'source_fingerprint',
+                    'source_photo_count', 'photo_scope', 'nsfw_status', 'nsfw', 'evidence', 'image',
+                    'production', 'model_family')}
+                # The original mixed album is authoritative even if a legacy attachment survives.
+                attachment = [] if feed_composition.mixed_media(c, item) else sorted(set(local))
+                revision = pilot_signature([identity, row['edition'], row['family'], row['variant'], row['manual'],
+                    review_media.feed_version(c, item), context, sorted(files), attachment,
+                    sorted(set(item.get('gallery_urls', []))), item.get('gallery_cache') or {}])
+                answer = storage.meta(c, 'photo-clarification:' + revision, {})
+                conflict = bool(owner & common or (order and order.get('url') != url)
+                                or not (owner | common) <= set(files)
+                                or (not binding and any(not v.startswith('/api/media/') and
+                                                        not albums.FILE.fullmatch(v) for v in selected))
+                                or (binding and binding != sfw_media._binding(c, item, selected, local)))
+                if (len(rows) == 1 and not context and item.get('photo_scope') == 'shared'
+                        and not protected and not (owner and binding and not conflict)
+                        and not any(v == 'character' for v in answer.get('labels', {}).values())):
+                    if warnings is None:
+                        warnings = historical_photos.warnings_by_url(c)
+                    protected = _history_hold(c, item, context, warnings)
+                shown = [] if protected or legacy else [name for name in files
+                                                         if name not in hidden and albums.usable(folder, name)]
+                album = Album(row['edition'], item, files, context, mixed, protected, owner, common,
+                              revision, answer, shown, set(), [], (sorted(selected), order, binding, scope),
+                              conflict, legacy, version_conflict)
+                self.by_lot[lot] = album
+                self.by_key[album.key].append(album)
+                siblings.append(album)
+            self._assign(siblings)
+
+    @staticmethod
+    def _assign(siblings):
+        """Other lots' positive labels and shared covers cannot become a new portrait."""
+        shared = set().union(*(a.common | {n for n, v in a.answer.get('labels', {}).items() if v == 'shared'}
+                               for a in siblings))
+        for album in siblings:
+            labels = album.answer.get('labels', {})
+            others = set().union(*(other.owner | {n for n, v in other.answer.get('labels', {}).items()
+                                                  if v == 'character'}
+                                   for other in siblings if other is not album))
+            assigned = album.owner | {n for n, value in labels.items() if value == 'character'}
+            album.conflict |= bool(assigned & (shared | others)
+                                   or any(name in labels and labels[name] != 'character' for name in album.owner))
+            album.common = shared & set(album.shown)
+            album.assigned = assigned & set(album.shown) - shared - others
+            album.choices = [name for name in album.shown
+                             if name not in shared | others | assigned and name not in labels]
+
+
+def confirmed(c, item, files):
+    """None means no current clarification. An empty list is a deliberate exclusion."""
+    if not c.execute("""SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*'
+                     AND json_extract(value,'$.lot')=? LIMIT 1""", (item['lot'],)).fetchone():
+        return None
+    album = Projection(c, {item['key']}).by_lot.get(item['lot'])
+    if not album or not album.answer:
+        return None
+    if (album.conflict or album.protected or album.item['url'] != item['url']
+            or album.item.get('source_fingerprint') != item.get('source_fingerprint')):
+        return []
+    allowed = {_name(item, v) for v in files}
+    return ['/api/media/' + n for n in album.shown if n in album.assigned & allowed]
+
+
+def _cached_key(value):
+    """Resolve the key from the original item, never from an unrelated review."""
+    item = json.loads(value)
+    if not item.get('url') or not all(isinstance(v, str) for v in item.get('gallery_urls', [])):
+        return None
+    return review_media.key(item)
+
+
+def _category_sources(c, name):
+    cache = [key for key, in c.execute("""SELECT key FROM metadata
+                   WHERE key GLOB 'review-media:*' AND instr(value,?)""", (name,))]
+    if not cache:
+        return c.execute("SELECT value FROM records WHERE kind='nsfw_reviews' AND instr(value,?)", (name,))
+    c.create_function('review_cache_key', 1, _cached_key, deterministic=True)
+    return c.execute("""SELECT value FROM records WHERE kind='nsfw_reviews' AND
+        (instr(value,?) OR EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(records.value,'$.items'),
+            json_array(json_extract(records.value,'$.item')))) AS offer
+            WHERE review_cache_key(offer.value) IN (SELECT value FROM json_each(?))))""",
+        (name, json.dumps(cache)))
+
+
+def media_allowed(c, name, *, warnings=None):
+    """An old thumbnail URL must not bypass the current publication restrictions."""
+    keys = {row[0] for row in c.execute("""SELECT l.edition FROM listings l LEFT JOIN albums a USING(lot)
+        WHERE instr(a.files, ?) OR instr(l.value, ?)""", (name, name))}
+    revisions = {row[0].removeprefix('feed-composition-media:') for row in c.execute(
+        """SELECT key FROM metadata WHERE key GLOB 'feed-composition-media:*' AND instr(value, ?)""", (name,))}
+    if revisions:
+        # A detached album is deliberately absent from listings and album attachments.
+        sources = {row[0] for row in c.execute("""SELECT json_extract(value,'$.url') FROM metadata
+            WHERE key GLOB 'feed-composition:*' AND json_extract(value,'$.revision') IN
+            (SELECT value FROM json_each(?))""", (json.dumps(sorted(revisions)),))}
+        if not sources:
+            return False
+        keys.update(row[0] for row in c.execute("""SELECT edition FROM listings WHERE json_extract(value,'$.url')
+                     IN (SELECT value FROM json_each(?))""", (json.dumps(sorted(sources)),)))
+    category_match = False
+    for value, in _category_sources(c, name):
+        row = json.loads(value)
+        if blocked_category(c, row, warnings=warnings):
+            return False
+        if row.get('state') in ('pending', 'adult', 'excluded'):
+            category_match |= any(name in _files(c, item, []) for item in row.get('items', [row['item']]))
+    if not keys:
+        if not category_match or revisions:
+            return False
+        folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+        return name not in albums.promotional_frames(folder) and albums.usable(folder, name)
+    projection = Projection(c, keys, warnings=warnings)
+    if revisions and not any(name in album.files for album in projection.by_lot.values()):
+        return False
+    allowed = False
+    for album in projection.by_lot.values():
+        if name not in album.files or album.legacy and not album.protected:
+            continue
+        if album.protected or album.conflict or name not in album.shown:
+            return False
+        if album.answer.get('labels', {}).get(name) == 'ad':
+            return False
+        allowed |= album.answer.get('labels', {}).get(name) not in ('other', 'unsure')
+    return allowed
+
+
+def _basis(sides):
+    if len(sides) != 2 or any(len(side) != 1 for side in sides):
+        return ''
+    left, right = (side[0].item for side in sides)
+    if left['url'] == right['url']:
+        if bundle_contains_single(left, right) or bundle_contains_single(right, left):
+            return 'В одной публикации отдельно указаны набор и входящая в него фигурка'
+        return ''
+    jan = edition_checks.barcode(left)
+    if (jan and jan == edition_checks.barcode(right) and not edition_checks.incompatible(left, right)
+            and not edition_checks.release_disagreement(left, right)):
+        return 'Совпадает подтверждённый JAN ' + jan
+    if (left.get('variant') and left.get('variant') == right.get('variant')
+            and left.get('height_cm') == right.get('height_cm') and edition_checks.identity(left, right)
+            and not edition_checks.incompatible(left, right)):
+        return 'Совпадают производитель, персонаж, версия, масштаб и высота'
+    return ''
+
+
+def _references(sources):
+    """Only a separately assigned portrait of the same named edition is a reference."""
+    references = {}
+    for target in sources:
+        if not target.mixed or target.assigned or target.answer:
+            continue
+        left = target.item
+        article = nsfw_policy.article_number(left)
+        if not article or not left.get('source_fingerprint') or not left.get('shop_id'):
+            continue
+        for donor in sources:
+            right = donor.item
+            if (not donor.assigned or not right.get('source_fingerprint') or not right.get('shop_id')
+                    or right['shop_id'] == left['shop_id'] or right['url'] == left['url']
+                    or right['source_fingerprint'] == left['source_fingerprint']
+                    or nsfw_policy.article_number(right) != article or edition_checks.incompatible(left, right)
+                    or edition_checks.release_disagreement(left, right)):
+                continue
+            if not all(left.get(k) and norm(left[k]) == norm(right.get(k) or '')
+                       for k in ('name', 'maker', 'franchise', 'character', 'scale', 'variant')):
+                continue
+            matching = set(target.choices) & donor.assigned
+            if matching:
+                references.setdefault(target.lot, set()).update(matching)
+    return references
+
+
+def _suggestions(c, album):
+    """Read current advice for visible frames only. The provider owns freshness checks."""
+    try:
+        import photo_advice
+    except ModuleNotFoundError as exc:
+        if exc.name != 'photo_advice':
+            raise
+        return {}
+    read = getattr(photo_advice, 'suggestions', None)
+    if not read:
+        return {}
+    labels = read(c, album)
+    if not isinstance(labels, dict):
+        return {}
+    return {name: ADVICE[label] for name in album.choices
+            if isinstance(label := labels.get(name), str) and label in ADVICE}
+
+
+def project(projection, spec, *, allow_suggestions=False):
+    """Return a display step and evidence. The signed proposal and its ID stay intact."""
+    sides = [projection.by_key[key] for key in spec.get('keys', [])]
+    sources = [album for side in sides for album in side]
+    if not any(a.mixed or a.protected or a.conflict for a in sources):
+        return None
+    result = dict(step='comparison', sides=sides, proof=[a.proof for a in sources], basis='', references={})
+    if any(a.version_conflict for a in sources):
+        return dict(result, step='waiting', reason=VERSIONS)
+    if not all(sides) or any(a.protected or a.conflict for a in sources):
+        return dict(result, step='waiting', reason=PROTECTED)
+    mixed = [a for a in sources if a.mixed]
+    result['basis'] = _basis(sides)
+    references = result['references'] = _references(sources)
+    if result['basis'] or all(any(a.assigned or references.get(a.lot) or (not a.mixed and a.shown)
+                                  for a in side) for side in sides):
+        return result
+    # A verified common publication can be reviewed as an entire set.
+    if len({a.item['url'] for a in sources}) == 1 and any(a.common for a in sources):
+        result['basis'] = 'Общий кадр публикации. Сверьте состав и условия предложений.'
+        return result
+    for album in mixed:
+        if album.choices and not album.answer and not album.assigned and album.lot not in references:
+            suggestions = _suggestions(projection.connection, album) if allow_suggestions else {}
+            return dict(result, step='photos', album=album, suggestions=suggestions, advice_allowed=allow_suggestions)
+    if any(not a.shown for a in sources):
+        return dict(result, step='waiting', reason=MISSING)
+    return dict(result, step='waiting', reason=UNRESOLVED)
+
+
+def comparison_proof(spec, step):
+    """The owner may acknowledge before the merge worker receives its turn."""
+    if not step or step['step'] != 'comparison':
+        return None
+    return pilot_signature([spec['id'], sorted(spec['keys']), spec.get('identity_revision'),
+                            step['proof'], step['basis']])
+
+
+def save(c, index, payload):
+    """Validate and append exactly one complete classification under BEGIN IMMEDIATE."""
+    if not isinstance(payload, dict) or set(payload) != {'case_id', 'revision', 'labels'}:
+        raise ValueError('Проверьте состав ответа.')
+    cid, revision, labels = (payload[k] for k in ('case_id', 'revision', 'labels'))
+    if (not isinstance(cid, str) or not isinstance(revision, str) or not isinstance(labels, dict)
+            or not labels or not all(isinstance(v, str) and v in LABELS for v in labels.values())):
+        raise ValueError('Для каждого кадра выберите один вариант.')
+    question = index.questions.get(cid, {})
+    step = index.photos.get(cid)
+    if not step or question.get('state') not in ('open', 'recovery'):
+        raise ValueError(CHANGED)
+    for side in step['sides']:
+        for album in side:
+            saved = album.answer
+            if saved.get('case_id') == cid and saved.get('revision') == revision:
+                if (saved['labels'] != labels or album.protected or album.conflict
+                        or saved['ownership'] != pilot_signature(album.ownership)
+                        or not set(labels) <= set(album.shown)):
+                    raise ValueError(CHANGED)
+                return dict(saved=True, case_id=cid)
+    if step['step'] != 'photos' or revision != question['revision']:
+        raise ValueError(CHANGED)
+    album = step['album']
+    if set(labels) != set(album.choices) or album.answer:
+        raise ValueError(CHANGED)
+    storage.remember(c, album.journal_key, dict(case_id=cid, revision=revision, labels=labels,
+        lot=album.lot, source=album.item['url'], fingerprint=album.item.get('source_fingerprint'),
+        ownership=pilot_signature(album.ownership), method='owner', at=now()))
+    return dict(saved=True, case_id=cid)

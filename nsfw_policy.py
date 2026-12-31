@@ -96,17 +96,25 @@ def model_media_index(c, rows, *, promotional=None):
     from pathlib import Path
     import albums
     import review_media
+    import photo_attribution
     folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
     if promotional is None:
         promotional = albums.promotional_frames(folder)
     indexed = {}
     originals = set()
+    rows = list(rows)
+    attributed = photo_attribution.scoped(c, (item for item, _, _ in rows if item.get('lot')))
     for item, local, selection in rows:
         key = (item['url'], identity(item))
         files, assignments = indexed.setdefault(key, (set(), []))
-        files.update(review_media.cached_files(c, item))
-        files.update((item.get('gallery_cache') or {}).values())
-        files.update(local)
+        if item.get('lot') in attributed:
+            selected = attributed[item['lot']]
+            files.update(selected)
+            assignments.append((item['lot'], selected, 'individual'))
+        else:
+            files.update(review_media.cached_files(c, item))
+            files.update((item.get('gallery_cache') or {}).values())
+            files.update(local)
         if selection or item.get('photo_scope'):
             assignments.append((item.get('lot', ''), selection, item.get('photo_scope', '')))
         originals.update(files)
@@ -247,6 +255,13 @@ def apply_feedback(c,item,post=None):
     item=dict(item)
     key=identity(item)
     decision=s.meta(c,'nsfw:feedback:'+key,{})
+    if decision.get('saved_case'):
+        # Replayed answers only cover the exact seller offer that was verified.
+        # The read-time release projection checks the full current snapshot.
+        saved=decision.get('catalog_snapshot',[])
+        if (len(saved)!=1 or saved[0]['url']!=item['url']
+                or saved[0]['source']!=model_signature(c,item,post)):
+            decision={}
     if decision.get('scope')=='family':decision={}
     if decision.get('sale_unverified'):decision={}
     veto=s.meta(c,'nsfw:veto:'+key)

@@ -159,7 +159,7 @@ function render() {
             else awaiting++;
         } else if (draft?.decision) sending++;
         if (familyService && stateLoaded && !availableServices.has(isFamily(id))) continue;
-        if (undecided.checked && (server || durableDrafts.has(id))) continue;
+        if (undecided.checked && (server || durableDrafts.has(id) && !card.dataset.step)) continue;
         const priority=priorityOf(card)<2;
         if(priority)priorityCount++;
         if (stateLoaded && searchText.get(card).includes(query)
@@ -210,7 +210,8 @@ function render() {
     progress.value = saved;
     if (previousShown && previousShown !== shownCard) {
         if (dialog.open) dialog.close();
-        if(shownCard)shownCard.querySelector('.cards').scrollTop=0;
+        const grid = shownCard?.querySelector('.cards');
+        if(grid)grid.scrollTop=0;
     }
 }
 
@@ -220,6 +221,7 @@ function renderActiveCard(card) {
     const label=priorityLabels[priorityOf(card)] || '';
     if(badge.textContent!==label)badge.textContent=label;
     badge.hidden=!label;
+    if (card.dataset.step === 'photos' || card.dataset.step === 'waiting') return;
     const server = confirmed[id], draft = local[id];
     const select = card.querySelector('.decision');
     const comment = card.querySelector('.comment');
@@ -291,6 +293,7 @@ async function syncService(family, refresh) {
         const id=card.dataset.id;
         if (confirmed[id]) acceptServer(id,confirmed[id]);
         else if (local[id]?.decision && !archived.has(id) &&
+                 !['photos','waiting'].includes(card.dataset.step) &&
                  (family||!versionedQuestions||local[id].question_revision===card.dataset.questionRevision
                   &&card.dataset.questionRevision)) pending[id]=local[id];
     }
@@ -402,10 +405,25 @@ async function refreshQueue(){
     finally{queueRefreshing=false;}
 }
 
+function updatePhotoAdvice(card, fresh) {
+    const hints = new Map([...fresh.querySelectorAll('.photo-choice')].map(row =>
+        [row.dataset.frame, row.querySelector('.photo-advice')?.textContent || '']));
+    for (const row of card.querySelectorAll('.photo-choice')) {
+        const hint = row.querySelector('.photo-advice');
+        const text = hints.get(row.dataset.frame) || '';
+        if (hint && hint.textContent !== text) {
+            hint.textContent = text;
+            hint.hidden = !text;
+        }
+    }
+}
+
 async function refreshControls(){
     const known=cases.filter(card=>!isFamily(card.dataset.id)).map(card=>card.dataset.id);
     for(const card of cases)if(card.dataset.manualRevision)known.push(card.dataset.id+'@'+card.dataset.manualRevision);
-    for(const card of cases)if(card.dataset.questionRevision)known.push(card.dataset.id+'#'+card.dataset.questionRevision);
+    // Advice may arrive independently of the question. Keep the local photo form and selections.
+    for(const card of cases)if(card.dataset.questionRevision && card.dataset.step!=='photos')
+        known.push(card.dataset.id+'#'+card.dataset.questionRevision);
     const mode=liveControls?'nightly':'questions';
     const incoming=await request('/api/queue?controls='+mode+'&versioned=1&known='+encodeURIComponent(known.join(',')));
     if(pilotPage&&!liveControls)incoming.cases=incoming.cases.filter(entry=>order.has(entry.id));
@@ -417,13 +435,27 @@ async function refreshControls(){
         && !confirmed[card.dataset.id]).map(card=>card.dataset.id);
     for(const entry of incoming.cases){
         const old=caseById(entry.id);
-        if(!old||old.dataset.signedPilot||confirmed[entry.id])continue;
-        if(old.dataset.questionRevision===incoming.question_revisions?.[entry.id]
-                &&old.dataset.manualRevision===incoming.manual_revisions?.[entry.id])continue;
+        if(!old||confirmed[entry.id]||old.dataset.signedPilot&&!entry.html.includes('data-step='))continue;
+        const sameQuestion=old.dataset.questionRevision===incoming.question_revisions?.[entry.id];
+        const sameManual=old.dataset.signedPilot==='true' ||
+            (old.dataset.manualRevision||'')===(incoming.manual_revisions?.[entry.id]||'');
+        if(sameQuestion && sameManual && old.dataset.step!=='photos')continue;
         const template=document.createElement('template');
         template.innerHTML=entry.html;
         const fresh=template.content.firstElementChild;
         if(!fresh?.classList.contains('case')||fresh.dataset.id!==entry.id)throw new Error('Карточка сверки изменилась');
+        // The signed page owns this flag even when the ordinary manifest has no pilot marker.
+        if (old.dataset.signedPilot==='true') {
+            fresh.dataset.signedPilot='true';
+            for (const hint of fresh.querySelectorAll('.photo-advice')) {
+                hint.textContent='';
+                hint.hidden=true;
+            }
+        }
+        if(sameQuestion && sameManual && old.dataset.step==='photos' && fresh.dataset.step==='photos'){
+            updatePhotoAdvice(old,fresh);
+            continue;
+        }
         old.replaceWith(fresh);
         cases[order.get(entry.id)]=fresh;
         searchText.delete(old);
@@ -448,7 +480,7 @@ async function refreshControls(){
         card.dataset.manualRevision=revision;
         if(manual.has(id))card.querySelector('.pilot-proposal')?.remove();
         const banner=incoming.control_banners?.[id];
-        if(active.has(id)&&banner){
+        if(active.has(id)&&banner&&card.dataset.step!=='photos'&&card.dataset.step!=='waiting'){
             let proposal=card.querySelector('.pilot-proposal');
             if(!proposal){
                 proposal=document.createElement('div');
@@ -457,7 +489,7 @@ async function refreshControls(){
             }
             if(proposal.innerHTML!==banner)proposal.innerHTML=banner;
         }
-        if(manual.has(id)&&!card.querySelector('.manual-reason')){
+        if(manual.has(id)&&card.querySelector('.reason')&&!card.querySelector('.manual-reason')){
             const message=document.createElement('p');
             message.className='manual-reason';
             message.textContent=revision.startsWith('ordinary-')?'Ручная сверка':'Ручная сверка · для автоматического решения недостаточно данных.';
@@ -468,6 +500,79 @@ async function refreshControls(){
     if(incoming.cases.length)lastStateRefresh=-Infinity;
 }
 
+function initializePhotos(card) {
+    const form = card.querySelector('.photo-form');
+    const choices = [...form.querySelectorAll('.photo-choice')];
+    const submit = form.querySelector('.photo-submit');
+    const status = form.querySelector('.photo-status');
+    if (!card.dataset.questionRevision) {
+        form.querySelectorAll('input,select,button').forEach(input => input.disabled=true);
+        status.textContent = 'Проверяем актуальность альбома…';
+        return;
+    }
+    const values = () => Object.fromEntries(choices.map(row => [row.dataset.frame, row.querySelector('select').value]));
+    const update = () => {
+        const count = Object.values(values()).filter(Boolean).length;
+        status.textContent = `Отмечено ${count} из ${choices.length}`;
+        submit.disabled = count !== choices.length;
+    };
+    const gallery = {
+        index: 0,
+        canStep(direction) {
+            return this.index + direction >= 0 && this.index + direction < choices.length;
+        },
+        step(direction) {
+            if (this.canStep(direction)) this.show(this.index + direction);
+        },
+        show(index) {
+            this.index = index;
+            const image = choices[index].querySelector('img');
+            dialogImage.src = image.src;
+            dialogImage.alt = image.alt;
+            updateNav(dialogNav, index, choices.length);
+        }
+    };
+    choices.forEach((row, index) => {
+        const check = row.querySelector('.photo-check');
+        const select = row.querySelector('select');
+        check.onchange = () => {
+            select.value = check.checked ? 'character' : '';
+            update();
+        };
+        select.onchange = () => {
+            check.checked = select.value === 'character';
+            update();
+        };
+        row.querySelector('.photo-enlarge').onclick = () => {
+            dialogGallery = gallery;
+            gallery.show(index);
+            dialog.showModal();
+        };
+    });
+    form.onsubmit = async event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        const payload = {case_id:card.dataset.id, revision:card.dataset.questionRevision, labels:values()};
+        const inputs = form.querySelectorAll('input,select,button');
+        inputs.forEach(input => input.disabled=true);
+        status.textContent = 'Сохраняем привязку…';
+        try {
+            await request('/api/photos', payload);
+            status.textContent = 'Привязка сохранена. Обновляем сверку…';
+        } catch (error) {
+            if (!error.message.endsWith('409')) {
+                inputs.forEach(input => input.disabled=false);
+                status.textContent = 'Не удалось подтвердить сохранение. Повторите отправку.';
+                return;
+            }
+            status.textContent = 'Публикация изменилась. Обновляем сверку…';
+        }
+        lastQueueRefresh = -Infinity;
+        await refreshQueue();
+    };
+    update();
+}
+
 function initializeCase(card) {
     const id = card.dataset.id;
     const select = card.querySelector('.decision');
@@ -476,6 +581,11 @@ function initializeCase(card) {
     const badge=document.createElement('span');
     badge.className='review-priority';
     card.querySelector('.caseid').before(badge);
+    if (card.dataset.step === 'waiting') return;
+    if (card.dataset.step === 'photos') {
+        initializePhotos(card);
+        return;
+    }
     status.className = 'review-status';
     status.setAttribute('aria-live', 'polite');
     card.querySelector('header').after(status);
@@ -776,7 +886,11 @@ document.addEventListener('keydown', event => {
 });
 document.querySelector('#photo-close').onclick = () => dialog.close();
 dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
-dialog.addEventListener('close', () => { dialogGallery = null; });
+dialog.addEventListener('close', () => {
+    dialogGallery = null;
+    dialogImage.removeAttribute('src');
+    dialogImage.alt = 'Увеличенное фото фигурки';
+});
 render();
 sync();
 if(versionedQuestions)window.addEventListener('focus',()=>{

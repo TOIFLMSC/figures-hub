@@ -11,6 +11,7 @@ import sqlite3
 import albums
 import edition_checks
 import families
+import photo_attribution
 import sale_policy
 from domain import canonical_scale, compatible_title, digest, norm, now
 
@@ -25,6 +26,7 @@ class Edition:
     photos: dict = field(default_factory=dict)
     trusted: dict = field(default_factory=dict)
     media_state: dict = field(default_factory=dict)
+    attributed: dict = field(default_factory=dict)
 
 
 def setup(c):
@@ -107,13 +109,16 @@ def read_snapshot(path):
         c.row_factory=sqlite3.Row
         rows=[dict(r) for r in c.execute('''SELECT l.edition,l.value,l.checked,m.family,m.variant,m.manual,a.files
             FROM listings l JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot''')]
+        for row in rows:
+            row['offer'] = dict(json.loads(row['value']), checked=row['checked'])
+        attributed = photo_attribution.scoped(c, [row['offer'] for row in rows])
         assignments={r[0].removeprefix('photo-assignment:'):json.loads(r[1]) for r in c.execute("SELECT key,value FROM metadata WHERE key LIKE 'photo-assignment:%'")}
         owner_orders={r[0].removeprefix('owner-gallery-order:'):json.loads(r[1]) for r in c.execute("SELECT key,value FROM metadata WHERE key LIKE 'owner-gallery-order:%'")}
         baseline={r[0] for r in c.execute('SELECT edition FROM duplicate_baseline')} if c.execute("SELECT 1 FROM sqlite_master WHERE name='duplicate_baseline'").fetchone() else {r['edition'] for r in rows}
-    # Decode metadata and cached sidecars after the read transaction closes.
+    # Read cached sidecars after the read transaction closes.
     groups={};posts=defaultdict(set)
     for row in rows:
-        d=json.loads(row['value']);d['checked']=row['checked'];row['offer']=d
+        d=row['offer']
         if not sale_policy.supported(d):continue
         posts[d['url']].add((row['family'],row['variant']))
     fingerprints={}
@@ -122,6 +127,8 @@ def read_snapshot(path):
         if not sale_policy.supported(d):continue
         key=row['edition'];g=groups.setdefault(key,Edition(key,row['family'],row['variant'],row['manual']))
         g.offers.append(d)
+        if d['lot'] in attributed:
+            g.attributed[d['lot']] = attributed[d['lot']]
         owner_order=owner_orders.get(d['lot'],{})
         g.media_state[d['lot']]=(json.loads(row['files'] or '[]'),assignments.get(d['lot'],[]),owner_order)
         local=['/api/media/'+v for v in json.loads(row['files'] or '[]')]
@@ -133,6 +140,10 @@ def read_snapshot(path):
         assigned=set(assignments.get(d['lot'],[])) if shared else set()
         for url in [*local,*remote]:
             name=(cached.get(url) or url.removeprefix('/api/media/')).removeprefix('/api/media/')
+            # A clarification filters the frozen comparison. Its own, separately
+            # versioned answer cannot introduce new evidence into a signed control.
+            if d['lot'] in attributed and (name not in attributed[d['lot']] or url not in assigned):
+                continue
             if albums.FILE.fullmatch(name):
                 if name not in fingerprints:fingerprints[name]=albums.stored_fingerprint(directory,name)
                 identity='file:'+name;fp=fingerprints[name]
@@ -155,6 +166,21 @@ def pair_evidence(a,b):
     if not (common or same_url or jan or exact_name):return None
     trusted=overlap(a.trusted,b.trusted)
     warnings=sorted({r for x,y in pairs for r in conflicts(x,y)})
+    from shared_gallery_resolution import conflicting_product_codes
+    if any(edition_checks.release_disagreement(x, y) or (
+            not (edition_checks.seller_catalog_sku(x) or edition_checks.seller_catalog_sku(y))
+            and conflicting_product_codes((x, y))) for x, y in pairs):
+        warnings.append('Различаются выпуск, состав или артикул')
+    if any(d.get(k) for d in a.offers + b.offers for k in (
+            'source_superseded', 'source_replaced', 'source_disabled', 'source_non_sale',
+            'source_bulk_unattributed', 'identity_ambiguous')):
+        warnings.append('Неподтверждённая редакция предложения')
+    if any(d.get('status') and edition_checks.availability(d)['code'] not in sale_policy.LIVE
+           for d in a.offers + b.offers):
+        warnings.append('Предложение неактуально')
+    if any(x.get('source_fingerprint') and x['source_fingerprint'] == y.get('source_fingerprint')
+           for x, y in pairs):
+        warnings.append('Один исходный текст у обеих карточек')
     mixed = any(edition_checks.category_differs(x,y) for x,y in pairs)
     if mixed and not all(edition_checks.same_variant(x,y) for x,y in pairs):
         warning = 'Недостаточно независимых данных о комплектации'
@@ -162,7 +188,8 @@ def pair_evidence(a,b):
             warnings.append(warning)
     if a.manual or b.manual:warnings.append('Есть ручная группировка')
     if not all(same_character(x,y) and x.get('franchise') and y.get('franchise') for x,y in pairs):warnings.append('Неполные сведения о персонаже или тайтле')
-    strong=not warnings and bool(jan or len(trusted)>=2)
+    direct_jan = bool(jan) and all(edition_checks.barcode(d) in jan for d in a.offers + b.offers)
+    strong=not warnings and bool(direct_jan or len(trusted)>=2)
     if not strong and mixed:
         # An anchor or a learned similarity alone cannot lift this restriction.
         warnings.append('Нужен общий JAN или два подтверждённых ракурса')
@@ -312,7 +339,10 @@ def snapshot_unchanged(c,groups,affected):
             JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot'''):
         d=dict(json.loads(r['value']),checked=r['checked'])
         if sale_policy.supported(d) and relevant(d):fresh[r['lot']]=(r['edition'],r['family'],r['variant'],r['manual'],d,(json.loads(r['files'] or '[]'),s.meta(c,'photo-assignment:'+r['lot'],[]),s.meta(c,'owner-gallery-order:'+r['lot'],{})))
-    return fresh==expected
+    if fresh != expected:
+        return False
+    attributed = {lot: names for g in groups.values() for lot, names in g.attributed.items() if lot in expected}
+    return attributed == photo_attribution.scoped(c, [row[4] for row in fresh.values()])
 
 
 def protected_category(c, offers, families_ids):
@@ -339,6 +369,29 @@ def auto_sweep(path,focus=None,*,report_deferred=False):
             return _admitted_sweep(path,focus)
     except Deferred:
         return None if report_deferred else False
+
+
+def _blocked_offers(c, offers, keys):
+    """Recheck decisions and publication status under the same lock as the merge."""
+    import collection_sources
+    import storage as s
+
+    rule = collection_sources.policy(c)
+    revisions = edition_checks.source_revisions(c)
+    for d in offers:
+        latest = revisions.get(d['url'])
+        if (not collection_sources.allows(rule, d) or not sale_policy.active_result(c, d)
+                or latest is not None and latest != {d.get('source_fingerprint')}
+                or s.meta(c, 'edition:ambiguous:' + d['key'])
+                or s.meta(c, 'manual-edition:' + d['lot'])
+                or s.meta(c, 'post-identity-review:' + digest(d['url'], d.get('source_fingerprint')))):
+            return True
+    if c.execute("SELECT 1 FROM sqlite_master WHERE name='duplicate_review_answers'").fetchone():
+        for row in c.execute('''SELECT keys_json FROM duplicate_review_answers
+                                WHERE status!='applied' OR decision IN ('distinct','uncertain','variants')'''):
+            if keys.intersection(json.loads(row[0])):
+                return True
+    return False
 
 
 def _admitted_sweep(path,focus=None):
@@ -394,8 +447,9 @@ def _admitted_sweep(path,focus=None):
             # new or changed offers from the same producer can create another peer.
             if not snapshot_unchanged(c,groups,a+b):continue
             offers = [d for group in a+b for d in group.offers]
+            if _blocked_offers(c, offers, keys):continue
+            if protected_category(c, offers, (left, right)):continue
             if any(edition_checks.category_differs(offers[0], d) for d in offers[1:]):
-                if protected_category(c, offers, (left, right)):continue
                 if not all(edition_checks.same_variant(x, y) for x, y in combinations(offers, 2)):continue
             try:target=merge(c,keys)
             except ValueError:continue

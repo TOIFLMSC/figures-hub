@@ -453,7 +453,11 @@ def _prepare_offer(c, d, hits):
     retain_route_lot(c, d, hits)
     previous = c.execute('SELECT value FROM listings WHERE lot=?', (d['lot'],)).fetchone()
     old = json.loads(previous[0]) if previous else hits.get(d['lot'], {})
-    if _route_conflict(c, d, _observed_quote(c, d, old)):
+    observed = _observed_quote(c, d, old)
+    if old and old.get('lot') == d['lot'] and edition_checks.single_post_disagreement(d, observed):
+        d.update(identity_ambiguous=True, identity_issue='Различаются условия, артикул или возрастные сведения публикации.')
+        return
+    if _route_conflict(c, d, observed):
         d.update(identity_ambiguous=True, identity_issue='Условия или привязка маршрута отличаются от сохранённого предложения.')
         return
     _preserve_post_observation(d, old)
@@ -1236,8 +1240,13 @@ def library(c,*,family_ids=None,category_links=None):
             group['offers'].append(d)
             group['rank']=max(group['rank'],max(matched.values(),default=0))
     histories=_library_history(c,by_lot)
+    import photo_attribution
+    import sfw_media
+    attributed=photo_attribution.scoped(c,by_lot.values())
     for lot,d in by_lot.items():
         d['history'],d['history_count']=histories.get(lot,([],0))
+        if lot in attributed:
+            sfw_media.restrict(d,['/api/media/'+n for n in attributed[lot] if n not in excluded])
     presentations=families.library_presentations(c,grouped)
     families.annotate(c,[dict(g,offers=g['all']) for g in grouped.values()],presentations)
     sources={}
@@ -1266,6 +1275,9 @@ def library(c,*,family_ids=None,category_links=None):
     annotate_source_photos(publication_items)
     for g in grouped.values():
         for d in g['all']:
+            if d['lot'] in attributed:
+                d['photo_scope']='assigned' if d['photos'] else 'shared'
+                continue
             if d.get('photo_scope')!='shared':
                 continue
             selected=json.loads(assignments[d['lot']]) if d['lot'] in assignments else []

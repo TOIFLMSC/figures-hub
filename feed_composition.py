@@ -33,6 +33,10 @@ def _key(post):
     return 'feed-composition:' + digest(post['source'], post['url'], _revision(post))
 
 
+def _context_key(url):
+    return 'feed-composition-current:' + digest(url)
+
+
 def _blocked(c, item, *, suspended=False):
     key = nsfw_policy.identity(item)
     feedback = s.meta(c, 'nsfw:feedback:' + key, {})
@@ -54,18 +58,82 @@ def admissible(c, offers):
     return rows
 
 
-def _source_allowed(c, post):
+def _source_enabled(c, post):
     owner = s.meta(c, 'shared-gallery-owner:' + digest(post['url']), {})
     shops = collection_sources.shops(c)
     sellers = [shop for shop in shops if any(source['url'] == post['source']
                and source['role'] not in ('Правила', 'Отзывы') for source in shop['sources'])]
-    return (feed_queue.is_latest(c, post) and collection_sources.allows(collection_sources.policy(c), post)
+    return (collection_sources.allows(collection_sources.policy(c), post)
             and len(sellers) == 1
             and not sale_policy.source_disabled(c, post['url'])
             and not sale_policy.bulk_excluded_item(c, post, post)
-            and not sale_policy.preview_post(post) and not sale_policy.mixed_sale_reason(post)
             and not owner.get('outside_interest') and owner.get('grouping') != 'distinct'
             and owner.get('category') != 'excluded')
+
+
+def _source_allowed(c, post):
+    return (feed_queue.is_latest(c, post) and _source_enabled(c, post)
+            and not sale_policy.preview_post(post) and not sale_policy.mixed_sale_reason(post))
+
+
+def _mixed_report(c, url, source_fingerprint):
+    key = s.meta(c, _context_key(url))
+    report = s.meta(c, key, {}) if key else {}
+    if (not report.get('mixed_reason') or report.get('url') != url or report.get('version') != VERSION
+            or source_fingerprint and source_fingerprint != report['source_fingerprint']
+            or s.meta(c, feed_queue.latest_key(report)) not in (None, report['fingerprint'])
+            or not _source_enabled(c, report)):
+        return None
+    return report
+
+
+def review_context(c, url, *, source_fingerprint=None):
+    """Small, current summary for review. Never expose the other products or their frames."""
+    report = _mixed_report(c, url, source_fingerprint)
+    if report is None:
+        return None
+    return dict(product_count=len(report['products']), mixed_reason=report['mixed_reason'],
+                price_scope=report['price_scope'],
+                restricted_count=sum(p['state'] == 'restricted' for p in report['products']))
+
+
+def mixed_media(c, item):
+    """Keep the restriction even when the source was disabled or edited during a download."""
+    return bool(s.meta(c, 'feed-composition-mixed:' + digest(item['url'], item.get('source_fingerprint'))))
+
+
+def source_album(c, url, *, source_fingerprint):
+    """Return originals for attribution only. These are never individual listing photos."""
+    report = _mixed_report(c, url, source_fingerprint)
+    if not source_fingerprint or not report:
+        return []
+    return s.meta(c, 'feed-composition-media:' + report['revision'], [])
+
+
+def source_album_revision(c, item):
+    """Pin the exact observation, including photo IDs, before starting a download."""
+    fingerprint = item.get('source_fingerprint')
+    report = _mixed_report(c, item['url'], fingerprint) if fingerprint else None
+    return report['revision'] if report else None
+
+
+def check_source_album(c, post, images):
+    """A VK observation may change the album while leaving the caption unchanged."""
+    report = _mixed_report(c, post['url'], digest(post['text']))
+    if report and report.get('source_images') != digest(images):
+        s.remember(c, 'feed-composition-media:' + report['revision'], [])
+
+
+def remember_source_album(c, item, files, *, revision):
+    """Only a complete source revision can supply an ordered album for attribution."""
+    import albums
+
+    if (not revision or revision != source_album_revision(c, item)
+            or not files or len(files) != item.get('source_photo_count')
+            or not all(albums.FILE.fullmatch(name) for name in files)):
+        return False
+    s.remember(c, 'feed-composition-media:' + revision, files)
+    return True
 
 
 def _index(post, item):
@@ -88,7 +156,7 @@ def _index(post, item):
 
 def _related(c, post, report):
     """Return seller evidence for review only. No links or decisions are written."""
-    if not report['complete'] or report.get('last_attempt'):
+    if not report['complete'] or report.get('last_attempt') or report.get('products'):
         return {}
     result = {}
     for anchor in report['offers']:
@@ -149,7 +217,7 @@ def _stored(c, report):
               and not _blocked(c, d)]
     expected = {_quote(item) for item in report['offers']}
     saved = [d for d in offers if _quote(d) in expected]
-    if len(offers) == len(report['offers']) == 1:
+    if not report.get('products') and len(offers) == len(report['offers']) == 1:
         current, item = offers[0], report['offers'][0]
         # The quote key alone omits the seller's article and age evidence.
         codes = local_extract.article_codes(current) | local_extract.article_codes(item)
@@ -181,6 +249,8 @@ def read(c, post):
         return None
     report = s.meta(c, _key(post))
     if not report or report.get('version') != VERSION:
+        return None
+    if not report.get('products') and local_extract.publication_products(post['text']):
         return None
     if any(_blocked(c, item) or not sale_policy.supported(item, post) or not sale_policy.active_result(c, item)
            or nsfw_policy.apply_feedback(c, item, post) != item for item in report['offers']):
@@ -214,8 +284,21 @@ def stage(c, post, offers, targets):
     """Register eligible seller facts before scoring. Never discard a prior verified snapshot."""
     if not _source_allowed(c, post):
         return None
+    products = local_extract.publication_products(post['text'])
+    earlier = s.meta(c, _key(post), {}) if products else {}
+    restricted = [p['span'] for p in earlier.get('products', []) if p['state'] == 'restricted']
     allowed = admissible(c, offers)
-    report = local_extract.offer_coverage(post, allowed)
+    rejected = [item for item in offers if item not in allowed]
+    report = local_extract.offer_coverage(post, allowed, products=products, rejected=rejected,
+                                          restricted_spans=restricted)
+    if products:
+        allowed = local_extract.matched_products(post, report, allowed)
+    if report.get('mixed_reason'):
+        if post.get('images'):
+            report['source_images'] = digest(post['images'])
+        for item in allowed:
+            # The album stays available for attribution by source revision only.
+            item.update(photo_scope='shared', image='', gallery_urls=[], gallery_cache={}, gallery_source='')
     if report['complete'] is not True:
         # Only a complete commercial reading can replace previously saved paid
         # variants. A parsed row alone cannot prove the other options disappeared.
@@ -226,7 +309,8 @@ def stage(c, post, offers, targets):
             LIMIT 1""", (post['url'],)).fetchone()
         if previous:
             report.update(unresolved_revision=True, reason='Новая редакция не подтверждает прежние комплектации.')
-    report['category_restriction'] = len(allowed) != len(offers)
+    report['category_restriction'] = bool(rejected or any(
+        p['state'] == 'restricted' for p in report.get('products', [])))
     if report['category_restriction']:
         report.update(complete=False, verified_variants=False, reason=_CATEGORY_RESTRICTION)
     if report['verified_variants']:
@@ -238,13 +322,14 @@ def stage(c, post, offers, targets):
                   photo_ids=post.get('photo_ids', []), offers=rows,
                   targets={str(q['id']): q['revision'] for q in targets})
     previous = read(c, post)
-    if previous and previous['complete'] and (not report['complete'] or
+    if previous and previous['complete'] and not (products and report['category_restriction']) and (
+            not report['complete'] or
             {_quote(item) for item in previous['offers']} != {_quote(item) for item in rows}):
         previous['last_attempt'] = {k: report[k] for k in ('complete', 'reason', 'blocks', 'category_restriction')}
         previous.pop('related', None)
         previous.pop('related_keys', None)
         report = previous
-    elif report['complete']:
+    elif report['complete'] and not products:
         for item in rows:
             if item.get('nsfw') or item.get('nsfw_status') or families.option(item) != 'named:standard':
                 continue
@@ -254,6 +339,9 @@ def stage(c, post, offers, targets):
                 if _key(post) not in entries:
                     s.remember(c, index, [*entries, _key(post)])
     s.remember(c, _key(post), report)
+    if report.get('mixed_reason'):
+        s.remember(c, _context_key(post['url']), _key(post))
+        s.remember(c, 'feed-composition-mixed:' + digest(post['url'], report['source_fingerprint']), True)
     return report
 
 
@@ -272,6 +360,8 @@ def incomplete(report):
         return True
     if report['complete'] is not False:
         return False
+    if report.get('mixed_reason'):
+        return True
     blocks = [b for b in report['blocks'] if b['status'] != 'ignored']
     # A single unlabelled quote is not by itself evidence of missing options.
     return len(blocks) > 1 or any(b['kind'] == 'variant' or b['status'] == 'incomplete' for b in blocks)

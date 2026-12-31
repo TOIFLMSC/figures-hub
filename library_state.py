@@ -26,6 +26,8 @@ _TABLES = ("listings", "editions", "matches", "albums", "price_events", "family_
            "figure_families", "family_redirects", "family_aliases", "duplicate_feedback",
            "duplicate_review_answers", "duplicate_review_derived")
 _PREFIXES = ("photo-assignment:", "photo-assignment-proof:", "preorder-bonus:", "owner-", "reviewed-reprint:",
+             "photo-clarification:", "photo-history-warning:", "feed-composition-current:", "feed-composition-mixed:",
+             "feed-composition-media:", "feed-composition:",
              "review-original-album:", "shared-gallery-owner:", "family-category-owner:",
              "nsfw:veto:", "nsfw:conflict:", "nsfw:feedback:", "nsfw:model-feedback:",
              "nsfw:source-", "sources:", "compare:", "bookari-live-photo:",
@@ -34,6 +36,10 @@ _PREFIXES = ("photo-assignment:", "photo-assignment-proof:", "preorder-bonus:", 
              "nsfw:review:", "review-batch-plan:", "review-batch-result:", "review-batch-revalidation:",
              "nsfw:model-batch-approved:", "pending-family-batch-result:", "pending-family-application:")
 _QUERIES = [
+    # Only feed warnings and the sources they affect can invalidate historical photo permissions.
+    """SELECT id,json_extract(value,'$.gaps'),json_extract(value,'$.decisions') FROM records
+       WHERE kind='jobs' AND json_extract(value,'$.kind')='feed'
+       AND json_array_length(value,'$.gaps')>0 ORDER BY id""",
     "SELECT id,kind,value FROM records WHERE kind IN ('shops','interests','nsfw_reviews') ORDER BY id",
     "SELECT edition,owned,state FROM forum_inbox WHERE dismissed=0 AND (owned=1 OR state='Добавлено') ORDER BY id",
     "SELECT key,value FROM metadata WHERE key IN ('exchange:rates','parcel:references') OR "

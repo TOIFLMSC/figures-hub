@@ -376,6 +376,7 @@ def enriched_post(c,post):
 
 def enrich_observation(c,post):
     """Update already targeted offers/queued captions without a second model call."""
+    import feed_composition
     if not post.get('text'):return
     jobs=[]
     for row in c.execute("SELECT id,value FROM records WHERE kind='jobs' AND json_extract(value,'$.mode')='feed' AND json_extract(value,'$.target')=? AND json_extract(value,'$.state') IN ('В очереди','В работе')",(post['source'],)):
@@ -386,6 +387,8 @@ def enrich_observation(c,post):
     before=s.meta(c,_observation_key(post),{})
     observation=dict(date=post.get('date') or before.get('date',''),images=list(dict.fromkeys([*before.get('images',[]),*post.get('images',[])]))[:20])
     s.remember(c,_observation_key(post),observation)
+    if 'images' in post:
+        feed_composition.check_source_album(c,post,post['images'])
     for job in jobs:
         if job['state']!='В очереди':continue
         updated=[enriched_post(c,p) if p['url']==post['url'] and p['text']==post['text'] else p for p in job['posts']]
@@ -393,6 +396,7 @@ def enrich_observation(c,post):
     for row in matches:
         d=json.loads(row['value'])
         if d.get('source_fingerprint')!=digest(post['text']):continue
+        if feed_composition.mixed_media(c,d):continue
         old=d.get('gallery_urls') or []
         urls=list(dict.fromkeys([*old,*observation['images']]))[:20]
         corrected_date=observation['date'][:10] if observation.get('date') else d.get('date','')
