@@ -1174,7 +1174,8 @@ def library(c,*,family_ids=None,category_links=None):
     interests={q['id']:q for q in rows(c,'interests')}
     if category_links is None:
         family_status={}
-        projected=family_category.matches(c,interests.values(),statuses=family_status,family_ids=family_ids,promotional=excluded)
+        projected=family_category.matches(c,interests.values(),display_statuses=family_status,
+                                          family_ids=family_ids,promotional=excluded)
     else:
         family_status,projected=category_links
     links={}

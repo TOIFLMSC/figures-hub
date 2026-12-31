@@ -1,5 +1,6 @@
 """Current release categories without relabeling individual offers."""
 from collections import defaultdict
+from datetime import datetime, timezone
 import json
 import re
 from hashlib import sha256
@@ -15,13 +16,15 @@ import sale_policy
 import storage as s
 from domain import accepts, digest, norm
 
+HISTORICAL_EVIDENCE = 'owner-legacy-family-evidence:'
+
 
 def is_nsfw(q):
     """Keep category routing aligned with domain.score, including topic aliases."""
     return q.get('kind') == 'NSFW' or norm(q.get('query', '')) == 'nsfw'
 
 
-def _source_inventory(c,families=None):
+def _source_inventory(c,families=None,*,reviews=None):
     import shared_gallery_resolution as shared
     sources=None
     if families is not None:
@@ -29,7 +32,7 @@ def _source_inventory(c,families=None):
         sources={r[0] for r in c.execute("""SELECT json_extract(l.value,'$.url')
             FROM family_members m JOIN listings l ON l.edition=m.edition
             WHERE m.family IN (SELECT value FROM json_each(?))""",(json.dumps(list(families)),))}
-    reviews=s.rows(c,nsfw_policy.REVIEW_KIND)
+    if reviews is None:reviews=s.rows(c,nsfw_policy.REVIEW_KIND)
     _,related,_,by_source=shared.inventory(c,reviews=reviews,sources=sources)
     return related,by_source,nsfw_shadow.source_items(c,reviews=reviews)
 
@@ -239,7 +242,12 @@ def _current_decisions(c, owners, promotional):
     """Revalidate complete gallery decisions and scoped answers against live originals."""
     if not owners:
         return {}, {}
-    inventory = _source_inventory(c, owners)
+    reviews = s.rows(c, nsfw_policy.REVIEW_KIND)
+    inventory = _source_inventory(c, owners, reviews=reviews)
+    exclusions = defaultdict(list)
+    for row in reviews:
+        if row.get('state') == 'excluded' and row.get('key'):
+            exclusions[row['key']].append(_review_time(row.get('updated')))
     folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
     if promotional is None:
         promotional = albums.promotional_frames(folder)
@@ -248,6 +256,14 @@ def _current_decisions(c, owners, promotional):
     originals = set()
     for family, owner in owners.items():
         current = _current(c, family, inventory, promotional=promotional)
+        # A later exclusion may survive even when the feedback index is absent.
+        # Only a dated, subsequent owner decision can supersede an older one.
+        answered = _review_time(owner.get('at'))
+        if owner.get('category') == 'adult' and any(
+                not answered or not excluded_at or excluded_at >= answered
+                for item, _ in current for excluded_at in exclusions.get(nsfw_policy.identity(item), ())):
+            snapshots[family] = []
+            continue
         snapshots[family] = [proof for _, proof in current]
         if not owner:
             originals.update(name for proof in snapshots[family] for name in proof['files'])
@@ -300,7 +316,131 @@ def _offer_status(c, item, feedback, model, meta):
     return status
 
 
-def _release_status(c, offers, meta, owner, snapshot, *, legacy=None):
+def _review_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        date = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return date if date.tzinfo else None
+
+
+def _same_review_media(c, item, candidate):
+    fields = ('source_photo_count', 'gallery_urls', 'gallery_cache', 'photo_scope', 'evidence', 'source_fingerprint')
+    return (all(candidate.get(field) == item.get(field) for field in fields)
+            and nsfw_shadow.classifier_text([candidate]) == nsfw_shadow.classifier_text([item])
+            and nsfw_policy.model_signature(c, candidate) == nsfw_policy.model_signature(c, item))
+
+
+def _prior_review_matches(c, item, answered):
+    """A sibling already answered separately may be absent from the pending IDs."""
+    identity = nsfw_policy.identity(item)
+    feedback = s.meta(c, 'nsfw:feedback:' + identity, {})
+    if feedback.get('decision') != 'adult' or feedback.get('scope') or feedback.get('sale_unverified'):
+        return False
+    confirmed = _review_time(feedback.get('at'))
+    if not confirmed or confirmed > answered:
+        return False
+    for row in c.execute("""SELECT value FROM records WHERE kind=? AND json_extract(value,'$.key')=?""",
+                         (nsfw_policy.REVIEW_KIND, identity)):
+        previous = json.loads(row['value'])
+        updated = _review_time(previous.get('updated'))
+        if previous.get('state') not in ('adult', 'excluded') or not updated or updated > confirmed:
+            continue
+        primary = previous['item']
+        if (primary['url'] != item['url'] or nsfw_policy.identity(primary) != identity
+                or not _same_review_media(c, item, primary)):
+            continue
+        candidates = previous.get('items', [primary])
+        if candidates and all(candidate['url'] == item['url'] and nsfw_policy.identity(candidate) == identity
+                              and _same_review_media(c, item, candidate) for candidate in candidates):
+            return True
+    return False
+
+
+def _application_reviews_match(c, family, original, owner_at, applied_at, items):
+    # The owner may answer before the application starts. Each resolved row
+    # is saved between that answer and the final application record.
+    answered = _review_time(owner_at)
+    applied = _review_time(applied_at)
+    if not answered or not applied or not answered <= applied <= datetime.now(timezone.utc):
+        return False
+    ids = original['review_ids']
+    if (not isinstance(ids, list) or any(type(number) is not int or number < 1 for number in ids)
+            or len(set(ids)) != len(ids)):
+        return False
+    offers = {(item['url'], nsfw_policy.identity(item)): item for item in items}
+    if len(offers) != len(items):
+        return False
+    covered = set()
+    for number in ids:
+        try:
+            review = s.get(c, nsfw_policy.REVIEW_KIND, number)
+        except LookupError:
+            return False
+        updated = _review_time(review.get('updated'))
+        if (review.get('state') != 'family-resolved' or review.get('family_category') != family
+                or review.get('key') not in original['member_keys']
+                or not updated or not answered <= updated <= applied):
+            return False
+        # The original source count includes promotional frames. Compare it
+        # with the resolved review, not with the filtered catalogue gallery.
+        primary = review['item']
+        primary_key = primary['url'], nsfw_policy.identity(primary)
+        if (primary_key not in offers or primary_key[1] != review['key']
+                or not _same_review_media(c, offers[primary_key], primary)):
+            return False
+        candidates = review.get('items', [primary])
+        if not candidates:
+            return False
+        for candidate in candidates:
+            key = candidate['url'], nsfw_policy.identity(candidate)
+            item = offers.get(key)
+            if not item or key in covered or not _same_review_media(c, item, candidate):
+                return False
+            covered.add(key)
+    return all(_prior_review_matches(c, offers[key], answered) for key in offers.keys() - covered)
+
+
+def _manual_release_matches(c, family, owner, offers, snapshot):
+    """Require the original manual answer as well as the validated live catalogue."""
+    if owner.get('source') != 'pending-family-review' or not owner.get('at'):
+        return False
+    original = owner.get('original_review')
+    if not isinstance(original, dict) or owner.get('supplemental_reviews'):
+        return False
+    keys = sorted({nsfw_policy.identity(item) for item, _ in offers})
+    lots = sorted(item['lot'] for item, _ in offers)
+    if (original.get('member_keys') != keys or not original.get('review_ids')
+            or lots != sorted(row['lot'] for row in snapshot)
+            or any(not row['files'] for row in snapshot)):
+        return False
+    files = sorted({name for row in snapshot for name in row['files']})
+    if (original.get('files') != files or any(original.get(field) != owner[field]
+            for field in ('source_urls', 'variants', 'input', 'evidence', 'media'))):
+        return False
+    # The review uses publication order. The catalogue hashes the same offers by lot.
+    # _current_decisions already verified the catalogue hash and per-offer snapshot.
+    text = original.get('text')
+    if not isinstance(text, str) or original.get('text_input') != 'text:' + sha256(text.encode('utf-8')).hexdigest():
+        return False
+    items = sorted((item for item, _ in offers), key=lambda item: item['lot'])
+    if (text != nsfw_shadow.classifier_text(items)
+            and (len(items) != 2 or text != nsfw_shadow.classifier_text(items[::-1]))):
+        return False
+    case_id = 'PF-' + digest(*owner['source_urls'], *keys)
+    if original.get('id') != case_id:
+        return False
+    applied = s.meta(c, 'pending-family-application:' + case_id, {})
+    if not isinstance(applied, dict):
+        return False
+    expected = dict(id=case_id, family=family, input=original['input'], decision='adult',
+                    source=owner['source'], lots=lots, reviews=original['review_ids'], at=applied.get('at'))
+    return applied == expected and _application_reviews_match(c, family, original, owner['at'], applied['at'], items)
+
+
+def _release_status(c, offers, meta, owner, snapshot, *, legacy=None, family=None):
     """A verified positive is sufficient. Ordinary requires coverage of every offer."""
     adult = owner == 'adult'
     ordinary = True
@@ -333,6 +473,15 @@ def _release_status(c, offers, meta, owner, snapshot, *, legacy=None):
         status = _offer_status(c, item, feedback, model, meta)
         if feedback.get('scope') and item.get('nsfw_status') in ('', 'review') and not item.get('nsfw'):
             status = feedback.get('decision')
+        # Old unscoped feedback can agree with the release, but cannot establish it.
+        if (status == 'review' and owner == 'adult' and family and item.get('nsfw_status') == 'review'
+                and item.get('nsfw') is False and not model and feedback.get('decision') == 'adult'
+                and feedback.keys() == {'decision', 'reason', 'at'}
+                and isinstance(feedback.get('reason'), str) and feedback['reason'].strip()
+                and _review_time(feedback.get('at'))
+                and not nsfw_policy.explicit_age_conflict(dict(nsfw_reason=feedback['reason']))
+                and _manual_release_matches(c, family, meta['family-category-owner:' + family], offers, snapshot)):
+            status = owner
         if feedback and (status == 'review' or status != feedback.get('decision')):
             return 'review'
         if legacy and (status != legacy or not (feedback or model
@@ -382,6 +531,7 @@ def _eligible_source(c, item, meta):
 def _metadata(c):
     return {row['key']: json.loads(row['value']) for row in c.execute("""
         SELECT key,value FROM metadata WHERE key GLOB 'family-category-owner:*'
+        OR (key GLOB 'owner-legacy-family-evidence:*' AND json_valid(value))
         OR key GLOB 'nsfw:feedback:*' OR key GLOB 'nsfw:model-feedback:*'
         OR key GLOB 'nsfw:conflict:*' OR key GLOB 'nsfw:veto:*'
         OR key GLOB 'edition:ambiguous:*' OR key GLOB 'bulk-source:*'
@@ -394,9 +544,10 @@ class _Categories(NamedTuple):
     active: dict
     items: dict
     reviewed: dict
+    historical: dict
 
 
-def _projection(c, family_ids, promotional, *, meta=None):
+def _projection(c, family_ids, promotional, *, meta=None, historical_interests=()):
     """Read one membership snapshot. A partial request still checks all its siblings."""
     import collection_sources
     import families
@@ -418,6 +569,7 @@ def _projection(c, family_ids, promotional, *, meta=None):
     active = {}
     available = set()
     reviewed = {}
+    historical = {}
     media = []
     for row in c.execute(query, args):
         item = json.loads(row['value'])
@@ -457,10 +609,16 @@ def _projection(c, family_ids, promotional, *, meta=None):
             status = 'review'
         else:
             status = _release_status(c, offers, meta, valid.get(family), snapshots.get(family, []),
-                                     legacy=legacy.get(family))
+                                     legacy=legacy.get(family), family=family)
         # The collection allowlist governs new activity. Historical decisions
         # remain readable, but cannot authorize additional offers or deliveries.
         current = [(d, v) for d, v in offers if d['lot'] in available]
+        if (historical_interests and status == 'review' and family not in separated
+                and len(current) == len(offers) and HISTORICAL_EVIDENCE + family in meta
+                and not families.has_sku_conflict(offers)):
+            import legacy_family_evidence
+            historical.update(legacy_family_evidence.matches(
+                c, family, offers, snapshots.get(family, []), meta, historical_interests))
         if len(current) == len(offers):
             current_status = status
         elif status == 'adult' and current and family not in valid:
@@ -475,7 +633,7 @@ def _projection(c, family_ids, promotional, *, meta=None):
         for item, _ in offers:
             statuses[item['lot']] = status
             active[item['lot']] = current_status if item['lot'] in available else 'review'
-    return _Categories(statuses, active, items, reviewed)
+    return _Categories(statuses, active, items, reviewed, historical)
 
 
 def project(c, *, family_ids=None, promotional=None, active_only=False, history=None):
@@ -529,7 +687,10 @@ def _search_projection(c, items, statuses):
                 family_ids.add(row['family'])
     current = {lot: statuses[lot] for lot in lots if statuses is not None and lot in statuses}
     if family_ids:
-        current.update(_projection(c, family_ids, None, meta=meta).statuses)
+        projection = _projection(c, family_ids, None, meta=meta)
+        missing = projection.active if statuses is not None else projection.statuses
+        for lot, status in missing.items():
+            current.setdefault(lot, status)
     # The same publication or model in a search is a reason to check its
     # composition, never a substitute for verified membership.
     by_source = defaultdict(set)
@@ -597,16 +758,19 @@ def accepts_projected(q, item, statuses):
     return accepts(q, item)
 
 
-def matches(c, interests, *, statuses=None, family_ids=None, promotional=None, delivery=None):
+def matches(c, interests, *, statuses=None, display_statuses=None, family_ids=None, promotional=None, delivery=None):
     """Computed category links, independent of the individual match index."""
     categories = [q for q in interests if is_nsfw(q) and not q.get('paused') and not q.get('sfw_only')]
-    if not categories and statuses is None:
+    if not categories and statuses is None and display_statuses is None:
         return {}
-    projection = _projection(c, family_ids, promotional)
+    projection = _projection(c, family_ids, promotional, historical_interests=categories)
     projected = projection.statuses
     if statuses is not None:
         statuses.update(projected)
-    result = {}
+    if display_statuses is not None:
+        display_statuses.update(projected)
+        display_statuses.update(dict.fromkeys(projection.historical, 'adult'))
+    result = dict(projection.historical)
     for lot, item in projection.items.items():
         if projected[lot] != 'adult':
             continue

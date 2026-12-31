@@ -443,6 +443,7 @@ def remember_review(c,item,post=None):
     if post and candidate.get('photo_scope')=='shared':
         import source_gallery_proof
         source_gallery_proof.remember(c,candidate,post)
+    return number
 
 
 def seed_existing(c):
@@ -626,7 +627,7 @@ def decide_family(c,lot,decision,reason):
     return dict(ok=True,state=decision,scope='family')
 
 
-def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
+def decide(c,number,decision,reason,*,source_rule=False,model_batch=None,listing_lot=None):
     if decision not in ('adult','excluded'):raise ValueError('Неизвестное решение')
     row=s.get(c,REVIEW_KIND,number)
     if not row:raise LookupError()
@@ -636,6 +637,12 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
     model_approval=s.meta(c,'nsfw:model-batch-approved:'+model_batch,{}) if model_batch else {}
     if model_batch and (source_rule or not model_review_eligible(c,row) or model_approval.get('decisions',{}).get(str(number))!=decision):
         raise ValueError('Карточка не входит в подтверждённый пакет автоматической сверки.')
+    import feed_composition
+    deferred=feed_composition.deferred(c,row,correction=listing_lot is not None)
+    if deferred and row['state']!='pending' and listing_lot is None:
+        if row['state']!=decision:
+            raise ValueError('Категория уже подтверждена. Обновите карточку.')
+        return dict(ok=True,id=number,state=decision,shadow=[])
     item=dict(row['item'])
     matches=[json.loads(r[0]) for r in c.execute('SELECT value FROM listings') if identity(json.loads(r[0]))==row['key']]
     for candidate in matches:
@@ -698,6 +705,8 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
     # Existing sellers retain their own current price, lot, gallery and identity.
     for d in matches:
         if not sale_policy.supported(d):continue
+        entry=deferred.get(d['url'])
+        if entry is not None and entry.get('existing')!=d['lot'] and d['lot']!=listing_lot:continue
         if source_rule and (not source_default(d) or d.get('nsfw_status')=='excluded'):continue
         if model_batch and (model_signature(c,d) not in signatures or d.get('nsfw_status')=='excluded'):continue
         d.update(nsfw=item['nsfw'],nsfw_status=item['nsfw_status'],nsfw_reason=label)
@@ -705,6 +714,7 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
         for q in interests:
             rank=score(q,d)
             if rank and accepts(q,d) and s.within(q,d):
+                if entry is not None and entry.get('post',{}).get('targets',{}).get(str(q['id']))!=q['revision']:continue
                 s.remember_interest(c,q,d,rank,local=True)
             else:
                 c.execute('DELETE FROM matches WHERE lot=? AND interest=?',(d['lot'],q['id']))
@@ -712,6 +722,7 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
     if decision=='adult':
         import stores
         for candidate in row.get('items',[row['item']]):
+            if candidate['url'] in deferred:continue
             if source_rule and not source_default(candidate):continue
             if existing_offer(c,candidate):continue
             candidate=apply_feedback(c,dict(candidate,nsfw=True,nsfw_status='adult',nsfw_reason=label))
@@ -731,6 +742,10 @@ def decide(c,number,decision,reason,*,source_rule=False,model_batch=None):
             raise ValueError('Состав или привязка фотографий требует проверки.')
         key='nsfw:feedback:'+row['key']
         s.remember(c,key,dict(s.meta(c,key),scope='variant',catalog_snapshot=snapshot))
+    for candidate in row.get('items',[row['item']]):
+        entry=deferred.get(candidate['url'])
+        if entry and not entry.get('existing') and (not source_rule or source_default(candidate)):
+            feed_composition.restore(c, candidate, entry, decision, label)
     import reposts
     approved=[d for d in row.get('items',[row['item']]) if not source_rule or source_default(d)]
     reposts.on_decision(c,dict(row,items=approved,reason=label),decision)
@@ -754,4 +769,4 @@ def decide_listing(c,lot,decision,reason):
             s.save(c,REVIEW_KIND,dict(previous,state='pending',item=item,items=[item],updated=now()))
         elif previous['item'].get('nsfw_status')!='excluded':
             s.save(c,REVIEW_KIND,dict(previous,item=item,updated=now()))
-    return decide(c,number,decision,reason)
+    return decide(c,number,decision,reason,listing_lot=lot)

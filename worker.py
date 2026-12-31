@@ -118,14 +118,14 @@ def tg_only(entries):
     return list(dict.fromkeys(x["url"] for x in entries if x["url"].startswith('https://t.me/')))
 
 
-def prepare_composition(c,post,items,targets,shops,*,reviews):
+def prepare_composition(c,post,items,targets,shops,*,reviews,files=()):
     import nsfw_policy
     offers=[]
     age_conflict=nsfw_policy.explicit_age_conflict(dict(nsfw_reason=post['text']))
     for item in items:
         if not sale_policy.active_result(c,item) or nsfw_policy.duplicate_promotion(c,item):continue
         if sale_policy.replaced_heading(c,item,post):continue
-        if age_conflict and item.get('nsfw'):
+        if age_conflict and (item.get('nsfw') or item.get('nsfw_status')=='review'):
             item=dict(item,nsfw=False,nsfw_status='review',nsfw_reason='В публикации есть указание на несовершеннолетний возраст.')
         item=nsfw_policy.apply_feedback(c,nsfw_policy.apply_source_prior(c,item,post),post)
         offers.append(stores.prepare(reuse_catalog_identity(c,item),shops))
@@ -136,7 +136,12 @@ def prepare_composition(c,post,items,targets,shops,*,reviews):
         for item in offers:
             if item.get('_recovered') and item.get('nsfw_status')=='review' and not item.get('nsfw_reason'):
                 continue
-            nsfw_policy.remember_review(c,item,post)
+            single=len(items)==len(offers)==1 and item.get('nsfw_status')=='review' and post.get('targets')
+            previous=nsfw_policy.existing_offer(c,item) if single else None
+            number=nsfw_policy.remember_review(c,item,post)
+            if number and single:
+                feed_composition.defer(c,post,report,item,targets,number,files,
+                                       suspended_lot=previous['lot'] if previous and nsfw_policy.confirmed(previous) else None)
     allowed=feed_composition.admissible(c,offers)
     return report,[item for item in allowed if item.get('nsfw_status')!='review'
                    and (not item.get('nsfw') or nsfw_policy.confirmed(item))]
@@ -270,7 +275,8 @@ def run_shared_feed(path,job,shops,demo=False,direct=False):
                 report,offers=None,[]
                 if targets and post['url'] in valid:
                     report,offers=prepare_composition(c,post,[item for item in items if item['url']==post['url']],
-                        targets,latest_shops,reviews=any(q.get('nsfw_confirmed_only') for q in targets))
+                        targets,latest_shops,reviews=any(q.get('nsfw_confirmed_only') for q in targets),
+                        files=attached.get(post['url'],()))
                 restricted=bool(targets and post['url'] in valid and report is None and not sale_policy.preview_post(post))
                 incomplete=restricted or feed_composition.incomplete(report)
                 if incomplete:

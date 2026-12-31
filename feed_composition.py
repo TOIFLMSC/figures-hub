@@ -33,12 +33,16 @@ def _key(post):
     return 'feed-composition:' + digest(post['source'], post['url'], _revision(post))
 
 
-def _blocked(c, item):
+def _blocked(c, item, *, suspended=False):
     key = nsfw_policy.identity(item)
     feedback = s.meta(c, 'nsfw:feedback:' + key, {})
     ordinary = feedback.get('decision') == 'excluded' and not feedback.get('sale_unverified')
+    if item.get('nsfw_reason') == nsfw_policy.MODEL_RULE_REASON and not feedback:
+        model = s.meta(c, 'nsfw:model-feedback:' + key, {})
+        ordinary = (model.get('decision') == 'excluded' and model.get('batch')
+                    and nsfw_policy.model_matches(c, item, model))
     return (nsfw_policy.explicit_age_conflict(item)
-            or s.meta(c, 'nsfw:veto:' + key) or s.meta(c, 'nsfw:conflict:' + key)
+            or s.meta(c, 'nsfw:veto:' + key) or not suspended and s.meta(c, 'nsfw:conflict:' + key)
             or item.get('nsfw_status') == 'excluded' and not ordinary)
 
 
@@ -279,6 +283,292 @@ def protect_existing(c, post, report):
         return False
     return bool(report.get('last_attempt') or c.execute(
         "SELECT 1 FROM listings WHERE json_extract(value,'$.url')=? LIMIT 1", (post['url'],)).fetchone())
+
+
+def _deferred_key(number, url):
+    return 'feed-deferred:' + digest(number, url)
+
+
+def _aliases(*labels):
+    from domain import norm
+    return {norm(part) for label in labels for part in re.split(r'[/()]', label) if norm(part)}
+
+
+def _one_character(value):
+    if re.search(r'[,;&+]|\b(?:и|and|with|x)\b', value, re.I):
+        return False
+    names = _aliases(value)
+    if len(names) <= 1:
+        return True
+    # Distinct names in the same script may describe two people, not a translation.
+    return (len(names) == 2 and any(re.search('[а-я]', name) for name in names)
+            and any(re.search('[a-z]', name) for name in names)
+            and all(re.fullmatch(r'[а-я0-9 ]+|[a-z0-9 ]+', name) for name in names))
+
+
+def _exact_targets(c, post, candidate, decision, *, adult_only=False):
+    """Allow only full field matches. A model hint, fuzzy score or substring is not evidence."""
+    import family_category
+    import stores
+
+    item = Item.model_validate(dict(candidate, nsfw=decision == 'adult', nsfw_status=decision)).normalized()
+    item = stores.reprice_item(item, collection_sources.shops(c))
+    if _quote(item) != _quote(candidate) or not collection_sources.allows(collection_sources.policy(c), item):
+        return
+    for q in feed_queue.current_targets(c, post):
+        field = {'Персонаж': 'character', 'Тайтл': 'franchise'}.get(q['kind'])
+        if field and not adult_only:
+            names = _aliases(q['query'], *q.get('aliases', []))
+            labels = _aliases(item[field])
+            if not labels or not labels <= names:
+                continue
+            if q.get('franchise') and not _aliases(item['franchise']) <= _aliases(q['franchise']):
+                continue
+        elif q['kind'] != 'NSFW' or decision != 'adult':
+            continue
+        if item['key'] in q.get('excluded_editions', []) or q.get('months') == 0:
+            continue
+        rank = score(dict(q, aliases=sorted(names)) if field else q, item)
+        if (rank and family_category.accepts_projected(q, item, {item['lot']: decision})
+                and s.within(q, item)):
+            yield q, rank
+
+
+def _single_offer(c, post, candidate, report, *, existing=None, suspended_lot=None):
+    """Only a single, fully attributed sale with its original source revision can return."""
+    import vk_dataset
+    import reposts
+
+    # remember_review suspends a previously confirmed lot before we can bind it.
+    # Only that exact saved quote may pass its own temporary conflict marker.
+    suspended = (existing and existing['lot'] == suspended_lot and existing.get('nsfw_status') == 'review'
+                 and existing.get('nsfw_reason') == candidate.get('nsfw_reason')
+                 and _quote(existing) == _quote(candidate))
+    if (not report or report.get('version') != VERSION or incomplete(report)
+            or has_category_restriction(report) or len(report['offers']) != 1
+            or report['offers'][0] != candidate or candidate.get('photo_scope')
+            or candidate.get('nsfw_status') != 'review' or candidate.get('nsfw')
+            or not _source_allowed(c, post) or _blocked(c, candidate, suspended=suspended)
+            or nsfw_policy.explicit_age_conflict(dict(nsfw_reason=post['text']))
+            or report['revision'] != _revision(vk_dataset.enriched_post(c, post))
+            or report['fingerprint'] != s.meta(c, feed_queue.latest_key(post))
+            or not candidate['date'] or not candidate['shop_id'] or not candidate['vendor']
+            or not candidate['price'] or candidate['status'] not in sale_policy.LIVE
+            or not sale_policy.active_result(c, candidate) or not sale_policy.supported(candidate, post)
+            or sale_policy.media_archived(c, candidate, post) or sale_policy.replaced_heading(c, candidate, post)
+            or nsfw_policy.duplicate_promotion(c, candidate)
+            or s.meta(c, 'shared-gallery-owner:' + digest(post['url']))
+            or s.meta(c, 'post-identity-review:' + digest(post['url'], candidate['source_fingerprint']))):
+        return False
+    if reposts.available(c) and c.execute(
+            "SELECT 1 FROM forum_inbox WHERE url=? COLLATE NOCASE AND dismissed=0", (post['url'],)).fetchone():
+        return False
+    shop = next((shop for shop in collection_sources.shops(c) if shop['id'] == candidate['shop_id']
+                 and any(source['url'] == post['source'] and source['role'] not in ('Правила', 'Отзывы')
+                         for source in shop['sources'])), None)
+    if (not shop or candidate['source_url'] != post['source']
+            or candidate['source_fingerprint'] != digest(post['text'])
+            or candidate['date'] != post.get('date', '')[:10]
+            or not _one_character(candidate['character'])
+            or len(local_extract.article_codes(candidate)) > 1
+            or sale_policy.FIGURE_SET.search(post['text'])
+            or any(len(re.findall(r'(?im)^\s*(?:' + label + r')\s*:', post['text'])) > 1
+                   for label in ('персонаж', 'источник|тайтл', 'студия|производитель', 'масштаб', 'артикул'))):
+        return False
+    photos = post.get('images') or post.get('photo_ids') or []
+    if (not photos or len(set(photos)) != len(photos) or len(photos) != candidate['source_photo_count']
+            or candidate['gallery_urls'] != post.get('images', [])):
+        return False
+    return True
+
+
+def _exact_quote(c, post, candidate, report):
+    from domain import norm
+
+    if not all(candidate[field] for field in ('character', 'franchise', 'maker')):
+        return False
+    if report['complete'] is True:
+        return True
+    # A single unlabelled quote has no edition name. Require a second, independent
+    # reading of all structured seller facts, including the full amount and deposit.
+    blocks = [block for block in report['blocks'] if block['status'] != 'ignored']
+    if (report['complete'] is not None or len(blocks) != 1 or candidate['variant']
+            or any(blocks[0][key] != candidate[key] for key in ('price', 'currency', 'deposit'))):
+        return False
+    parsed, _ = local_extract.extract(post, s.get(c, 'shops', candidate['shop_id']))
+    if (not parsed or not _one_character(parsed['character'])
+            or any(norm(parsed[key]) != norm(candidate[key]) for key in ('franchise', 'maker', 'scale'))
+            or any(parsed[key] != candidate[key] for key in ('price', 'deposit', 'currency', 'status'))):
+        return False
+    if _aliases(parsed['character']) == _aliases(candidate['character']):
+        return True
+    names = _aliases(parsed['character'], candidate['character'])
+    return any(q['kind'] == 'Персонаж' and names <= _aliases(q['query'], *q.get('aliases', []))
+               for q, _ in _exact_targets(c, post, candidate, 'excluded'))
+
+
+def defer(c, post, report, item, targets, number, files, *, suspended_lot=None):
+    """Freeze only eligible targets of this review. An empty marker prevents a legacy fallback."""
+    if not post.get('targets') or item.get('_recovered'):
+        return
+    key = _deferred_key(number, post['url'])
+    candidate = nsfw_policy.review_candidate(item, post)
+    s.remember(c, key, {})
+    existing = nsfw_policy.existing_offer(c, candidate)
+    if not _single_offer(c, post, candidate, report, existing=existing, suspended_lot=suspended_lot):
+        return
+    if existing and _quote(existing) != _quote(candidate):
+        return
+    exact = not existing and _exact_quote(c, post, candidate, report)
+    if not exact and not existing and (candidate['variant'] or report['blocks']):
+        return
+    permitted = {str(q['id']): q['revision'] for q in targets}
+    eligible = {str(q['id']): q['revision'] for decision in ('adult', 'excluded')
+                for q, _ in _exact_targets(c, post, candidate, decision, adult_only=not exact)
+                if permitted.get(str(q['id'])) == q['revision']}
+    if not eligible:
+        return
+    fields = ('source', 'url', 'date', 'text', 'edited', 'photo_ids', 'images', 'origin',
+              'rebuild_generation', 'rebuild_epoch')
+    source = {field: post[field] for field in fields if field in post}
+    s.remember(c, key, dict(post=dict(source, targets=eligible), candidate=digest(s.dump(candidate)),
+                            files=list(files), exact=exact, existing=existing['lot'] if existing else None,
+                            suspended_lot=suspended_lot))
+
+
+def _confirmed_lot(c, row, item, entry):
+    """A fresh listing correction covers only materialized offers from this exact review."""
+    import vk_dataset
+
+    post = entry['post']
+    report = s.meta(c, _key(post), {})
+    saved = nsfw_policy.existing_offer(c, item)
+    if (not saved or saved.get('nsfw_status') != row['state'] or _quote(saved) != _quote(item)
+            or _quote(s.source_quote(c, item)) != _quote(item)
+            or not sale_policy.active_result(c, saved) or saved.get('source_superseded')
+            or not _source_allowed(c, post) or _blocked(c, saved)
+            or not collection_sources.allows(collection_sources.policy(c), saved)
+            or not any(shop['id'] == saved['shop_id'] and any(source['url'] == post['source']
+                       and source['role'] not in ('Правила', 'Отзывы') for source in shop['sources'])
+                       for shop in collection_sources.shops(c))
+            or report.get('revision') != _revision(vk_dataset.enriched_post(c, post))
+            or report.get('fingerprint') != s.meta(c, feed_queue.latest_key(post))
+            or report.get('last_attempt') or has_category_restriction(report)
+            or len(report.get('offers', [])) != 1 or _quote(report['offers'][0]) != _quote(saved)):
+        return None
+    if entry.get('existing'):
+        return saved['lot'] if saved['lot'] == entry['existing'] else None
+    if saved['lot'] not in report.get('stored_lots', []):
+        return None
+    album = c.execute('SELECT files FROM albums WHERE lot=?', (saved['lot'],)).fetchone()
+    files = _originals(c, item, entry)
+    if files and album and json.loads(album[0]) == files:
+        return saved['lot']
+    return None
+
+
+def deferred(c, row, *, correction=False):
+    """Resolve the pending review before decide() records new category feedback."""
+    items = row.get('items', [row['item']])
+    result = {}
+    for item in items:
+        entry = s.meta(c, _deferred_key(row['id'], item['url']))
+        if entry is None:
+            continue
+        result[item['url']] = {}
+        if (correction and row['state'] in ('adult', 'excluded') and entry
+                and row['key'] == nsfw_policy.identity(item) and entry['candidate'] == digest(s.dump(item))):
+            lot = _confirmed_lot(c, row, item, entry)
+            if lot:
+                # Updating a confirmed lot must never enroll a later interest or replay the offer.
+                result[item['url']] = dict(existing=lot, post=dict(targets={}))
+            continue
+        if (not entry or row['state'] != 'pending' or row['item'] not in items
+                or sum(d['url'] == item['url'] for d in items) != 1
+                or row['key'] != nsfw_policy.identity(item) or entry['candidate'] != digest(s.dump(item))
+                or s.meta(c, 'nsfw:review:' + row['key']) != row['id']
+                or any(s.meta(c, prefix + row['key']) for prefix in
+                       ('nsfw:feedback:', 'nsfw:veto:', 'nsfw:model-feedback:'))):
+            continue
+        post = entry['post']
+        report = s.meta(c, _key(post))
+        saved = nsfw_policy.existing_offer(c, item) if entry.get('existing') else None
+        if not _single_offer(c, post, item, report, existing=saved, suspended_lot=entry.get('suspended_lot')):
+            continue
+        if entry.get('existing'):
+            if saved and saved['lot'] == entry['existing'] and _quote(saved) == _quote(item):
+                result[item['url']] = entry
+        elif (not c.execute("SELECT 1 FROM listings WHERE json_extract(value,'$.url')=?", (post['url'],)).fetchone()
+              and (not entry['exact'] or _exact_quote(c, post, item, report))):
+            result[item['url']] = entry
+    return result
+
+
+def _originals(c, item, entry):
+    from pathlib import Path
+    import albums
+    import review_media
+
+    record = s.meta(c, review_media.key(item), {})
+    files = entry['files']
+    if record:
+        if record.get('feed_version') != review_media.feed_version(c, item):
+            return []
+        if files and files != record.get('files'):
+            return []
+        files = record.get('files', [])
+    folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+    if (len(files) != item['source_photo_count'] or len(set(files)) != len(files)
+            or set(files) & albums.promotional_frames(folder)
+            or not all(albums.usable(folder, name) for name in files)):
+        return []
+    return files
+
+
+def restore(c, candidate, entry, decision, label):
+    """Write once, then check the effective release category and bind only approved goals."""
+    import albums
+    import family_category
+    import stores
+
+    post = entry['post']
+    files = _originals(c, candidate, entry)
+    if not files:
+        return
+    item = dict(candidate, nsfw=decision == 'adult', nsfw_status=decision, nsfw_reason=label)
+    if nsfw_policy.apply_feedback(c, item, post) != item or s.source_quote(c, item) != item:
+        return
+    d = stores.reprice_item(Item.model_validate(item).normalized(), collection_sources.shops(c))
+    adult_only = not entry['exact'] or label == nsfw_policy.SOURCE_RULE_REASON
+    targets = list(_exact_targets(c, post, item, decision, adult_only=adult_only))
+    if not targets or any(s.meta(c, prefix + d['lot']) for prefix in
+                          ('manual-edition:', 'owner-photo-scope:', 'photo-assignment:', 'owner-gallery-order:')):
+        return
+    if (s.meta(c, 'edition:ambiguous:' + d['key']) or s.meta(c, 'owner-variant-label:' + d['key'])
+            or c.execute("SELECT 1 FROM albums WHERE lot=?", (d['lot'],)).fetchone()):
+        return
+    # Edition resolution and family assignment can write aliases. Roll them back
+    # together with the listing if the current catalogue no longer proves it.
+    c.execute('SAVEPOINT deferred_offer')
+    original = (d['key'], d['lot'])
+    edition_checks.resolve(c, d)
+    valid = not d.get('identity_ambiguous') and (d['key'], d['lot']) == original
+    if valid:
+        s.store_item(c, d)
+        albums.attach(c, d['lot'], files)
+        family = families.membership(c, d['key'])['family']
+        status = family_category.project(c, family_ids={family}, active_only=True)
+        valid = (status.get(d['lot']) == decision and (d['key'], d['lot']) == original
+                 and _quote(d) == _quote(candidate) and not s.meta(c, 'family-category-owner:' + family))
+    if valid:
+        for q, rank in targets:
+            s.remember_interest(c, dict(q, notify=False), d, rank, local=True)
+        finish(c, post, dict(s.meta(c, _key(post)), offers=[item]))
+    else:
+        c.execute('ROLLBACK TO deferred_offer')
+        if c.stored_posts:
+            c.stored_posts.pop(post['url'], None)
+    c.execute('RELEASE deferred_offer')
 
 
 def _compatible(c, family, item):

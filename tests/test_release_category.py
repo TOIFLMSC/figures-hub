@@ -55,6 +55,425 @@ class ReleaseCategoryTests(TestCase):
     def route(self):
         return forum.inventory(self.c)[1].get(('general:' + str(self.adult['id']), self.family), [])
 
+    def reviewed_scales(self, *, updated=None, promotional=False):
+        from hashlib import sha256
+        from io import BytesIO
+        from PIL import Image
+        import nsfw_shadow
+        import pending_family_resolution
+
+        folder = Path(self.c.execute('PRAGMA database_list').fetchone()[2]).parent
+        stream = BytesIO()
+        Image.new('RGB', (40, 60), 'blue').save(stream, format='PNG')
+        photo = albums.cache(folder, stream.getvalue())
+        url = 'https://t.me/example_shop/42'
+        image = 'https://shop.example/photo.png'
+        gallery = {image: photo}
+        if promotional:
+            stream = BytesIO()
+            Image.new('RGB', (40, 60), 'red').save(stream, format='PNG')
+            banner = albums.cache(folder, stream.getvalue())
+            albums.mark_promotional(folder, banner, 'Цена')
+            gallery['https://shop.example/banner.png'] = banner
+        items = []
+        for scale, price in (('1/4', 2000), ('1/6', 1000)):
+            item = Item(name='Figure', character='Figure', franchise='Story', maker='Studio',
+                        variant='Версия ' + scale, scale=scale, price=price, status='preorder',
+                        vendor='Example', url=url, date=now()[:10], source_fingerprint='caption',
+                        nsfw=False, nsfw_status='review', photo_scope='shared', source_photo_count=len(gallery),
+                        gallery_urls=list(gallery), gallery_cache=gallery).model_dump()
+            items.append(item)
+        # One pending review shows the scales in publication order, opposite to lot order.
+        items.sort(key=lambda d: Item.model_validate(d).normalized()['lot'], reverse=True)
+        nsfw_policy.remember_review(self.c, items[0])
+        reviews = s.rows(self.c, nsfw_policy.REVIEW_KIND)
+        s.save(self.c, nsfw_policy.REVIEW_KIND, dict(reviews[0], items=items))
+        items = nsfw_shadow.source_items(self.c)[url]
+        keys = sorted(nsfw_policy.identity(item) for item in items)
+        signatures = sorted(nsfw_policy.model_signature(self.c, item) for item in items)
+        caption = nsfw_shadow.classifier_text(items)
+        case = dict(id='PF-' + s.digest(url, *keys), scope='pending-source-family', member_keys=keys,
+                    source_urls=[url], review_ids=sorted(row['id'] for row in reviews), variants=2,
+                    files=[photo], evidence=s.digest(*signatures), media=s.digest(photo),
+                    input=s.digest(*signatures, photo), text=caption,
+                    text_input='text:' + sha256(caption.encode()).hexdigest())
+        with patch.object(pending_family_resolution, 'now', return_value='2026-01-02T09:01:00+03:00'):
+            result = pending_family_resolution.materialize(self.c, folder, case, dict(decision='adult', updated=updated))
+        self.family = result['family']
+        owner_key = 'family-category-owner:' + self.family
+        owner = s.meta(self.c, owner_key)
+        self.assertNotEqual(owner['text_input'], owner['original_review']['text_input'])
+        s.remember(self.c, owner_key, dict(owner, combined_gallery=True, supplemental_reviews=[]))
+        self.assertEqual(len(result['lots']), 2)
+        self.assertEqual(len(self.route()), 2)
+        feedback = 'nsfw:feedback:' + keys[0]
+        s.remember(self.c, feedback, dict(decision='adult', reason='Подтверждено', at=now()))
+        return feedback
+
+    def test_matching_old_answer_preserves_current_manual_release(self):
+        self.reviewed_scales()
+        before = list(self.c.iterdump())
+        view = {d['scale']: d for d in self.library().values() if d['character'] == 'Figure'}
+        self.assertEqual(set(view), {'1/4', '1/6'})
+        self.assertEqual({d['family_nsfw_status'] for d in view.values()}, {'adult'})
+        self.assertEqual({(d['nsfw_status'], d['nsfw']) for d in view.values()}, {('review', False)})
+        self.assertEqual(len(self.route()), 2)
+        self.assertEqual(list(self.c.iterdump()), before)
+
+    def test_delayed_manual_application_keeps_matching_answer(self):
+        self.reviewed_scales(updated='2026-01-02T09:00:00+03:00')
+        self.assertEqual(len(self.route()), 2)
+
+    def test_manual_application_uses_original_photo_count_before_filtering_promotions(self):
+        self.reviewed_scales(promotional=True)
+        self.assertTrue(all(len(row['files']) == 1 for row in family_category.snapshot(self.c, self.family)))
+        self.assertEqual([d['d']['source_photo_count'] for d in self.route()], [2, 2])
+
+    def test_manual_application_rejects_changed_review_gallery_and_evidence(self):
+        self.reviewed_scales()
+        review, = s.rows(self.c, nsfw_policy.REVIEW_KIND)
+        self.assertEqual(len(self.route()), 2)
+        for change in (dict(gallery_cache={'https://shop.example/photo.png': 'other.png'}),
+                       dict(photo_scope=''), dict(evidence='Changed description')):
+            for field in ('item', 'items'):
+                with self.subTest(field=field, change=change):
+                    candidate = dict(review['item'], **change)
+                    value = candidate if field == 'item' else [candidate, *review['items'][1:]]
+                    s.save(self.c, nsfw_policy.REVIEW_KIND, dict(review, **{field: value}))
+                    self.assertEqual(len(self.route()), 0)
+        s.save(self.c, nsfw_policy.REVIEW_KIND, review)
+        self.assertEqual(len(self.route()), 2)
+
+    def test_manual_application_binds_a_previously_reviewed_sibling_to_the_same_source(self):
+        feedback = self.reviewed_scales()
+        review, = s.rows(self.c, nsfw_policy.REVIEW_KIND)
+        sibling = next(d for d in review['items'] if nsfw_policy.identity(d) != review['key'])
+        s.save(self.c, nsfw_policy.REVIEW_KIND, dict(review, items=[review['item']]))
+        self.assertFalse(self.route())
+        old = dict(item=sibling, state='excluded', key=nsfw_policy.identity(sibling),
+                   updated='2026-01-01T09:00:00+03:00')
+        old['id'] = s.save(self.c, nsfw_policy.REVIEW_KIND, old)
+        self.c.execute('DELETE FROM metadata WHERE key=?', (feedback,))
+        key = 'nsfw:feedback:' + old['key']
+        s.remember(self.c, key, dict(decision='adult', reason='Подтверждено', at='2026-01-02T09:00:00+03:00'))
+        self.assertEqual(len(self.route()), 2)
+        for change in (dict(source_photo_count=3), dict(source_fingerprint='different')):
+            s.save(self.c, nsfw_policy.REVIEW_KIND, dict(old, item=dict(sibling, **change)))
+            self.assertFalse(self.route())
+
+    def test_new_owner_answer_supersedes_only_a_dated_prior_exclusion(self):
+        self.reviewed_scales(updated='2026-01-02T09:00:00+03:00')
+        item = self.route()[0]['d']
+        old = dict(item=item, key=nsfw_policy.identity(item), state='excluded',
+                   updated='2026-01-01T09:00:00+03:00')
+        old['id'] = s.save(self.c, nsfw_policy.REVIEW_KIND, old)
+        self.assertEqual(len(self.route()), 2)
+        for date in ('2026-01-02T06:00:00+00:00', '2026-01-02T09:02:00+03:00', None, 'bad'):
+            with self.subTest(date=date):
+                s.save(self.c, nsfw_policy.REVIEW_KIND, dict(old, updated=date))
+                self.assertFalse(self.route())
+        s.save(self.c, nsfw_policy.REVIEW_KIND, old)
+        s.remember(self.c, 'nsfw:veto:' + old['key'], True)
+        self.assertFalse(self.route())
+
+    def test_manual_application_requires_ordered_aware_dates_and_resolved_reviews(self):
+        self.reviewed_scales(updated='2026-01-02T09:00:00+03:00')
+        owner_key = 'family-category-owner:' + self.family
+        owner = s.meta(self.c, owner_key)
+        original = owner['original_review']
+        application_key = 'pending-family-application:' + original['id']
+        application = s.meta(self.c, application_key)
+        review = s.get(self.c, nsfw_policy.REVIEW_KIND, original['review_ids'][0])
+        for key, record in ((owner_key, owner), (application_key, application)):
+            for value in (None, 42, 'bad', '2026-01-02T09:00:00', '2999-01-02T09:01:00+03:00'):
+                with self.subTest(key=key, value=value):
+                    s.remember(self.c, key, dict(record, at=value))
+                    self.assertFalse(self.route())
+            s.remember(self.c, key, record)
+        s.remember(self.c, application_key, dict(application, at='2026-01-02T09:00:30+03:00'))
+        self.assertFalse(self.route())
+        s.remember(self.c, application_key, application)
+        for change in (dict(updated='2026-01-02T08:59:59+03:00'), dict(updated='bad'),
+                       dict(updated='2026-01-02T09:01:01+03:00'), dict(state='pending'),
+                       dict(family_category='other'), dict(key='unrelated'),
+                       dict(state='excluded', decision_origin='owner')):
+            with self.subTest(review=change):
+                s.save(self.c, nsfw_policy.REVIEW_KIND, dict(review, **change))
+                self.assertFalse(self.route())
+        s.save(self.c, nsfw_policy.REVIEW_KIND, review)
+        self.assertEqual(len(self.route()), 2)
+
+    def test_old_answer_cannot_replace_complete_manual_proof(self):
+        self.reviewed_scales()
+        owner_key = 'family-category-owner:' + self.family
+        owner = s.meta(self.c, owner_key)
+        original = owner['original_review']
+        application_key = 'pending-family-application:' + original['id']
+        application = s.meta(self.c, application_key)
+        for field, value in (('source', 'pending-family-batch'), ('review_invalidated', True),
+                             ('catalog_snapshot', owner['catalog_snapshot'][:1]),
+                             ('original_review', dict(original, member_keys=original['member_keys'][:1])),
+                             ('original_review', dict(original, files=[])),
+                             ('original_review', dict(original, text=original['text'] + ' extra')),
+                             ('original_review', dict(original, text_input='stale'))):
+            with self.subTest(owner=field, value=value):
+                s.remember(self.c, owner_key, dict(owner, **{field: value}))
+                self.assertFalse(self.route())
+        s.remember(self.c, owner_key, owner)
+        for field in ('id', 'family', 'input', 'decision', 'source', 'lots', 'reviews', 'at'):
+            with self.subTest(application=field):
+                s.remember(self.c, application_key, dict(application, **{field: None}))
+                self.assertFalse(self.route())
+        s.remember(self.c, application_key, application)
+        self.assertEqual(len(self.route()), 2)
+        self.c.execute('DELETE FROM metadata WHERE key IN (?,?)', (application_key, owner_key))
+        self.assertFalse(self.route())
+
+    def test_current_manual_release_still_blocks_conflicting_answers_and_prohibitions(self):
+        key = self.reviewed_scales()
+        answer = s.meta(self.c, key)
+        for change in (dict(decision='excluded'), dict(scope='unknown'), dict(scope='variant'),
+                       dict(scope='family', catalog_snapshot=[]), dict(sale_unverified=True),
+                       dict(reason='underage'), dict(at=''), dict(reason=''),
+                       dict(at='tomorrow'), dict(reason='   ')):
+            with self.subTest(change=change):
+                s.remember(self.c, key, dict(answer, **change))
+                self.assertFalse(self.route())
+        s.remember(self.c, key, answer)
+        identity = key.removeprefix('nsfw:feedback:')
+        for prefix in ('nsfw:conflict:', 'nsfw:veto:'):
+            s.remember(self.c, prefix + identity, True)
+            self.assertFalse(self.route())
+            self.c.execute('DELETE FROM metadata WHERE key=?', (prefix + identity,))
+        owner = s.meta(self.c, 'family-category-owner:' + self.family)
+        source = 'shared-gallery-owner:' + s.digest(owner['source_urls'][0])
+        for change in (dict(category='excluded'), dict(outside_interest=True), dict(grouping='distinct')):
+            s.remember(self.c, source, change)
+            self.assertFalse(self.route())
+        self.c.execute('DELETE FROM metadata WHERE key=?', (source,))
+        self.assertEqual(len(self.route()), 2)
+        other = next(d for d in self.library().values() if d['character'] == 'Figure'
+                     and nsfw_policy.identity(d) != identity)
+        self.update(other, nsfw_reason='underage')
+        self.assertFalse(self.route())
+
+    def test_old_answer_cannot_keep_release_after_gallery_changes(self):
+        self.reviewed_scales()
+        owner = s.meta(self.c, 'family-category-owner:' + self.family)
+        proof = owner['catalog_snapshot'][0]
+        saved = json.loads(self.c.execute('SELECT value FROM listings WHERE lot=?', (proof['lot'],)).fetchone()[0])
+        self.update(saved, source_photo_count=3)
+        self.assertFalse(self.route())
+        self.update(saved)
+        assignment = 'photo-assignment:' + proof['lot']
+        s.remember(self.c, assignment, ['/api/media/' + proof['files'][0]])
+        self.assertFalse(self.route())
+        s.remember(self.c, assignment, [])
+        self.assertEqual(len(self.route()), 2)
+        folder = Path(self.c.execute('PRAGMA database_list').fetchone()[2]).parent
+        (folder / 'media' / proof['files'][0]).unlink()
+        self.assertFalse(self.route())
+
+    def assert_no_archive_display(self):
+        self.assertFalse(any(d['matches'] or d.get('family_nsfw_status') == 'adult'
+                             for d in self.library().values()))
+
+    def archived_gallery(self, *, shared=False):
+        from hashlib import sha256
+        from io import BytesIO
+        from PIL import Image
+        import legacy_family_evidence
+        import nsfw_shadow
+
+        self.adult.update(created='2026-01-01T09:00:00+03:00')
+        s.save(self.c, 'interests', self.adult)
+        at = '2026-01-02T09:00:00+03:00'
+        note = 'Подтверждено'
+        url = 'https://t.me/example/1'
+        self.folder = Path(self.c.execute('PRAGMA database_list').fetchone()[2]).parent
+        stream = BytesIO()
+        Image.new('RGB', (40, 60), 'blue').save(stream, format='PNG')
+        self.photo = albums.cache(self.folder, stream.getvalue())
+        items = []
+        numbers = []
+        for item in (self.standard, self.dlc):
+            data = dict(item, source_fingerprint='publication', source_photo_count=1,
+                        nsfw_status='review', nsfw=False, nsfw_reason='')
+            if shared:
+                data.update(url=url, photo_scope='shared', nsfw=True, nsfw_status='adult', nsfw_reason=note)
+                key = nsfw_policy.identity(data)
+                numbers.append(s.save(self.c, nsfw_policy.REVIEW_KIND,
+                                      dict(item=data, key=key, state='adult', decision_origin='owner',
+                                           updated=at, reason=note)))
+                s.remember(self.c, 'nsfw:feedback:' + key, dict(decision='adult', at=at, reason=note))
+            self.update(item, **data)
+            albums.attach(self.c, item['lot'], [self.photo])
+            items.append(data)
+        self.items = items
+        source = 'family-review'
+        if shared:
+            source = 'previous-reviewed-family-gallery'
+            s.remember(self.c, 'shared-gallery-owner:' + s.digest(url),
+                       dict(number=1, source=url, grouping='variants', category='adult', note=note, at=at,
+                            audit_case_ids=['A-synthetic'], families=[self.family],
+                            listings=[d['lot'] for d in items], applied_category_reviews=numbers,
+                            fingerprints=['publication'], feed_versions=[]))
+        ordered = sorted(items, key=lambda d: d['lot'], reverse=True)
+        text = nsfw_shadow.classifier_text(ordered)
+        owner = dict(source=source, category='adult', note=note, at=at,
+                     **family_category.catalog_evidence(self.c, self.family))
+        self.assertNotEqual(owner['text_input'], 'text:' + sha256(text.encode()).hexdigest())
+        owner['text_input'] = 'text:' + sha256(text.encode()).hexdigest()
+        s.remember(self.c, 'family-category-owner:' + self.family, owner)
+        self.assertEqual(set(family_category.project(self.c).values()), {'review'})
+        self.assertFalse(self.route())
+        self.assert_no_archive_display()
+        offers = {}
+        for d in items:
+            key = nsfw_policy.identity(d)
+            offers[d['lot']] = dict(identity=key, listing_hash=sha256(s.dump(d).encode()).hexdigest(),
+                                    shared=s.meta(self.c, 'shared-gallery-owner:' + s.digest(d['url'])),
+                                    feedback=s.meta(self.c, 'nsfw:feedback:' + key))
+        self.archive_key = family_category.HISTORICAL_EVIDENCE + self.family
+        evidence = dict(version=1, source=source, family=self.family, case_id='F-' + self.family, owner=owner,
+                        text=text, ordered_lots=[d['lot'] for d in ordered], offers=offers,
+                        catalog_snapshot=family_category.snapshot(self.c, self.family),
+                        interests={str(self.adult['id']): self.adult['revision']})
+        evidence['checksum'] = legacy_family_evidence.checksum(evidence)
+        s.remember(self.c, self.archive_key, evidence)
+        return evidence
+
+    def assert_archive_display(self):
+        from library_state import Projection
+
+        later = self.interest('NSFW', created='2026-01-03T09:00:00+03:00')
+        self.interest('NSFW', created='2025-01-01T09:00:00+03:00')
+        before = list(self.c.iterdump())
+        view = self.library()
+        self.assertEqual(set(view), {d['lot'] for d in self.items})
+        self.assertTrue(all(d['matches'] == [self.adult['id']] and d['family_nsfw_status'] == 'adult'
+                            for d in view.values()))
+        self.assertEqual({d['lot']: d['nsfw_status'] for d in view.values()},
+                         {d['lot']: d['nsfw_status'] for d in self.items})
+        library, _, _ = Projection(self.folder / 'library.sqlite', False).read(self.c, [], {}, [])
+        self.assertEqual({d['lot'] for g in library for d in g['offers']
+                          if self.adult['id'] in d['matches'] and d['family_nsfw_status'] == 'adult'}, set(view))
+        self.assertEqual(set(library.category_statuses.values()), {'review'})
+        self.assertFalse(family_category.filter_results(self.c, later, self.items, statuses=library.category_statuses))
+        self.assertEqual(set(family_category.project(self.c, active_only=True).values()), {'review'})
+        self.assertFalse(family_category.confirmed_owner(self.c, self.family))
+        self.assertFalse(self.route())
+        self.assertFalse(forum.inventory(self.c)[1])
+        self.assertEqual(list(self.c.iterdump()), before)
+
+    def test_historical_manual_gallery_only_restores_original_interest(self):
+        self.archived_gallery()
+        self.assert_archive_display()
+        for change in (dict(revision='changed'), dict(created=''), dict(created='2026-01-03T09:00:00+03:00'),
+                       dict(sfw_only=True), dict(paused=True), dict(budget=1000)):
+            with self.subTest(change=change):
+                s.save(self.c, 'interests', dict(self.adult, **change))
+                self.assert_no_archive_display()
+
+    def test_historical_shared_gallery_requires_each_independent_answer(self):
+        evidence = self.archived_gallery(shared=True)
+        self.assert_archive_display()
+        shared = next(iter(evidence['offers'].values()))['shared']
+        review = s.get(self.c, nsfw_policy.REVIEW_KIND, shared['applied_category_reviews'][0])
+        for change in (dict(source_photo_count=3), dict(gallery_urls=['https://shop.example/photo.png']),
+                       dict(evidence='Different text')):
+            with self.subTest(change=change):
+                s.save(self.c, nsfw_policy.REVIEW_KIND, dict(review, item=dict(review['item'], **change)))
+                self.assert_no_archive_display()
+        s.save(self.c, nsfw_policy.REVIEW_KIND, dict(review, decision_origin='model-rule'))
+        self.assert_no_archive_display()
+
+    def test_historical_proof_requires_bound_order_exact_offers_and_original_photos(self):
+        import legacy_family_evidence
+
+        proof = self.archived_gallery()
+        self.assertEqual(len(self.library()), 2)
+        for change in (dict(case_id='F-other'), dict(checksum='stale'), dict(ordered_lots=proof['ordered_lots'][:1]),
+                       dict(ordered_lots=proof['ordered_lots'][::-1]), dict(text='unrelated'),
+                       dict(catalog_snapshot=proof['catalog_snapshot'][:1]), dict(offers={})):
+            with self.subTest(change=change):
+                edited = dict(proof, **change)
+                if 'checksum' not in change:
+                    edited['checksum'] = legacy_family_evidence.checksum(edited)
+                s.remember(self.c, self.archive_key, edited)
+                self.assert_no_archive_display()
+        s.remember(self.c, self.archive_key, proof)
+        item = self.items[0]
+        key = nsfw_policy.identity(item)
+        for prefix in ('nsfw:veto:', 'nsfw:conflict:', 'nsfw:feedback:', 'nsfw:model-feedback:'):
+            s.remember(self.c, prefix + key, dict(decision='excluded'))
+            self.assert_no_archive_display()
+            self.c.execute('DELETE FROM metadata WHERE key=?', (prefix + key,))
+        for change in (dict(nsfw_reason='underage'), dict(source_superseded=True),
+                       dict(source_fingerprint='new'), dict(variant='Changed'), dict(price=50)):
+            self.update(item, **change)
+            self.assert_no_archive_display()
+        self.update(item)
+        self.assertEqual(len(self.library()), 2)
+        (self.folder / 'media' / self.photo).write_bytes(b'changed')
+        self.assert_no_archive_display()
+
+    def test_historical_incomplete_proof_and_new_family_members_are_rejected(self):
+        import legacy_family_evidence
+
+        evidence = self.archived_gallery()
+        for field in evidence:
+            with self.subTest(missing=field):
+                edited = dict(evidence)
+                del edited[field]
+                if field != 'checksum':
+                    edited['checksum'] = legacy_family_evidence.checksum(edited)
+                s.remember(self.c, self.archive_key, edited)
+                self.assert_no_archive_display()
+        for change in (dict(ordered_lots=[None]), dict(interests=[]), dict(version=True),
+                       dict(offers=None), dict(catalog_snapshot=False), dict(owner=None)):
+            with self.subTest(change=change):
+                edited = dict(evidence, **change)
+                edited['checksum'] = legacy_family_evidence.checksum(edited)
+                s.remember(self.c, self.archive_key, edited)
+                self.assert_no_archive_display()
+        self.c.execute('UPDATE metadata SET value=? WHERE key=?', ('{', self.archive_key))
+        self.assert_no_archive_display()
+        s.remember(self.c, self.archive_key, evidence)
+        self.assertTrue(all(d['matches'] for d in self.library().values()))
+        added = self.offer('Alt', 10000, 2000, 'https://t.me/example/2')
+        self.assertEqual(families.membership(self.c, added['key'])['family'], self.family)
+        self.assert_no_archive_display()
+
+    def test_historical_gallery_rejects_later_conflicting_feedback_and_separation(self):
+        evidence = self.archived_gallery()
+        key = 'nsfw:feedback:' + nsfw_policy.identity(self.items[0])
+        s.remember(self.c, key, dict(decision='excluded', reason='Изменено', at=now()))
+        self.assert_no_archive_display()
+        self.c.execute('DELETE FROM metadata WHERE key=?', (key,))
+        self.assertTrue(all(d['matches'] for d in self.library().values()))
+        self.c.execute("INSERT INTO duplicate_feedback(left_key,right_key,decision) VALUES(?,?,'distinct')",
+                       sorted(d['key'] for d in self.items))
+        self.assert_no_archive_display()
+        self.assertEqual(s.meta(self.c, self.archive_key), evidence)
+
+    def test_historical_gallery_respects_later_owner_exclusion_without_feedback(self):
+        self.archived_gallery()
+        item = self.items[0]
+        self.assertTrue(all(d['matches'] for d in self.library().values()))
+        s.save(self.c, nsfw_policy.REVIEW_KIND, dict(item=item, key=nsfw_policy.identity(item),
+                     state='excluded', decision_origin='owner', updated=now()))
+        self.assert_no_archive_display()
+
+    def test_historical_record_cannot_expand_a_filtered_search(self):
+        s.remember(self.c, 'sources:collection', dict(sources={}, walls={}))
+        statuses = family_category.project(self.c, active_only=True)
+        self.assertFalse(family_category.filter_results(self.c, self.adult, [self.dlc], statuses=statuses))
+        s.remember(self.c, family_category.HISTORICAL_EVIDENCE + self.family, {})
+        self.assertFalse(family_category.filter_results(self.c, self.adult, [self.dlc], statuses=statuses))
+        self.assertFalse(family_category.filter_results(self.c, self.adult, [self.standard, self.dlc],
+                                                        statuses={self.dlc['lot']: 'review'}))
+
     def test_derived_matches_preserve_quotes_and_do_not_create_events(self):
         before = list(self.c.iterdump())
         view = self.library()

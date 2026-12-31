@@ -50,6 +50,7 @@ identity_merge.py
 initial_search.py
 interest_art.py
 legacy_batch_media.py
+legacy_family_evidence.py
 library_state.py
 local_extract.py
 manual_review.py

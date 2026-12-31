@@ -108,10 +108,12 @@ class Projection:
             if signature is not None and self.signature == signature:
                 return self.value
             statuses = {}
+            display_statuses = {}
             delivery = {}
             interests = storage.rows(c, 'interests')
-            matches = family_category.matches(c, interests, statuses=statuses, delivery=delivery)
-            category_links = statuses, matches
+            matches = family_category.matches(c, interests, statuses=statuses,
+                                              display_statuses=display_statuses, delivery=delivery)
+            category_links = display_statuses, matches
             library = Library(stores.describe_costs(storage.library(c, category_links=category_links), shops))
             library.category_statuses = statuses
             library.category_versions = {}
