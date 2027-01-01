@@ -262,24 +262,11 @@ def independent(data, rows, scope, reviews, graph=None):
 
 def infer(data, work):
     """Run in the vision environment. Never write into the working forecast files."""
-    from mlhub_link import configured, gate
+    from mlhub_link import configured
     if configured('figures') is None:
         raise RuntimeError('Figures ML Hub admission required')
-    source = work/'input.json'
-    payload = rel.read(source)
-    ids = set().union(*payload['models'])
-    with gate('figures.category', 'inference', version=rel.version(ids), until_exit=True, wait=False):
-        visual.predict_pending(source, data/'nsfw-vision', data, output=work/'scores.json',
-                               model_ids=ids, require_gallery=True)
-        # predict_pending can score a partial bag. Reject it for validation.
-        import numpy as np
-        for encoder, config in visual.ENCODERS.items():
-            with np.load(data/'nsfw-vision'/(encoder+'-embeddings.npz'), allow_pickle=False) as cache:
-                if str(cache['model']) != config['sha']:
-                    raise ValueError('Gallery encoder changed')
-                available = set(cache['names'].tolist())
-                if any(not set(r['files']) <= available for r in visual.model_rows(data,payload['rows'],build=True)):
-                    raise ValueError('Incomplete paired gallery')
+    from category_inference import run
+    run(data, paired_work=work)
 
 
 def forecast(data, rows, models):

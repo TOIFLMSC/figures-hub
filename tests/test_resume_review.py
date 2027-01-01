@@ -63,14 +63,15 @@ class ResumeTests(TestCase):
     def test_skip_repeats_but_not_changed_or_incomplete_results(self):
         with TemporaryDirectory() as root:
             p=Path(root); w=p/'nsfw-vision';w.mkdir()
-            source=w/'dataset.json';out=w/'shadow-predictions.json'
+            from category_inference import SHADOW_OUTPUT
+            source=w/'dataset.json';out=w/SHADOW_OUTPUT
             row=dict(id=1,label='pending',files=['photo'],cycle='a',evidence='b',media='c',input='d')
             def save():source.write_text(json.dumps(dict(rows=[row])),'utf8')
             save()
             calls=[]
             def run():
                 calls.append(1)
-                out.write_text(json.dumps([dict(row,model='m')]),'utf8')
+                out.write_text(json.dumps(cache.publication([dict(row,model='m')],cache.digest([row]))),'utf8')
             with patch('nsfw_shadow.active_shadow_models',return_value=['m']),patch.object(cache,'signature',side_effect=lambda d,r,m:cache.digest(r)):
                 self.assertFalse(cache.cached_run(p,run))
                 self.assertTrue(cache.cached_run(p,run))

@@ -376,7 +376,10 @@ def save_consensus_sample(database,workspace,size):
 
 
 def import_predictions(database,workspace):
-    predictions=json.loads((workspace/'shadow-predictions.json').read_text('utf-8'))
+    from category_inference import commit_lock
+    from review_inference_cache import read_shadow, shadow_path
+    with commit_lock(workspace):
+        predictions=read_shadow(shadow_path(workspace))
     # Most forecasts are already frozen. Use a read snapshot to avoid taking
     # hundreds of needless write locks while the owner is submitting answers.
     with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=ro',uri=True)) as c:
@@ -439,10 +442,8 @@ def watch(data,interval):
         except Exception:logging.exception('Cross-source alignment deferred')
         try:
             run_python([sys.executable,str(script),'dataset','--data',str(data)])
-            model_ids=active_shadow_models(workspace)
-            selection=[argument for model in model_ids or [] for argument in ('--model-id',model)]
             from review_inference_cache import cached_run
-            cached_run(data,lambda:run_python([str(python),str(script),'predict','--data',str(data),*selection]))
+            cached_run(data,lambda:run_python([str(python),str(script),'predict','--data',str(data)]))
             import_predictions(data/'personal.sqlite',workspace)
             write_benchmark(data/'personal.sqlite',workspace)
         except Exception:logging.exception('Shadow refresh failed; will retry')

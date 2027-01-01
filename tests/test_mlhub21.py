@@ -54,7 +54,7 @@ class Releases(unittest.TestCase):
         rel.save(baseline,dict(captured='1',rows=rows))
         def build(db,path,**kwargs):
             rel.save(path,dict(rows=rows,coverage={}))
-        with patch.object(visual,"build_dataset",build),patch.object(shared,"inspect"),patch.object(shared,"family_dataset",return_value=dict(rows=[])),patch.object(shared,"augment_training",side_effect=lambda d,b,f:b):
+        with patch.object(visual,"build_dataset",build),patch.object(shared,"inspect"),patch.object(shared,"family_dataset",return_value=dict(rows=[])),patch.object(shared,"augment_training",side_effect=lambda d,b,f,**kwargs:b):
             learning_refresh.prepare_nsfw(self.root,baseline,dataset)
         sample=rel.read(dataset)["rows"]
         self.assertEqual(sample[-1].get("pilot_held"),sample[1].get("pilot_held"))

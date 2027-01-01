@@ -219,7 +219,8 @@ def sync(c, data, trial, groups, labels, minimum, *, preferred, models, reserved
             deficit[item['stratum']] = max(0, deficit[item['stratum']]-1)
     # The incumbent alone is used for stratification. The challenger never affects selection.
     # Prefer cases with a current automatic proposal, then use unassigned abstentions.
-    forecast_file = root/'shadow-predictions.json'
+    from review_inference_cache import shadow_path
+    forecast_file = shadow_path(root)
     category = nightly.current_category_forecasts(data) if forecast_file.is_file() else None
     candidates = []
     for k in available:
