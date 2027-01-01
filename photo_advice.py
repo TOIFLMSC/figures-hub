@@ -58,7 +58,11 @@ def _clean(data, name):
 
 def candidate(album, data, selected):
     """Build a bounded API request from the same unresolved frames the owner sees."""
-    target = _character(album.item)
+    from photo_clarification import _named_character
+    if (not _named_character(album.item) or album.protected or album.conflict or album.legacy
+            or album.answer or album.assigned):
+        return
+    target = _character({'character': album.item.get('character')})
     if not target:
         return
     names = sorted(set(filter(None, (_character({'character': n}) for n in album.cast))) | {target})
@@ -69,6 +73,8 @@ def candidate(album, data, selected):
         return
     frames = {}
     for name in selected:
+        if name not in album.choices or name in album.common:
+            continue
         try:
             jpeg = _clean(data, name)
         except (ValueError, OSError, Image.DecompressionBombError):
@@ -85,6 +91,7 @@ def candidate(album, data, selected):
 
 
 def pending(c, review, data, only=None):
+    from photo_clarification import media_allowed
     index, _ = review.current_questions(c)
     seen = set()
     for cid in sorted(index.open_ids):
@@ -98,6 +105,9 @@ def pending(c, review, data, only=None):
             continue
         seen.add(key)
         remaining = sorted(set(album.choices) - suggestions(c, album).keys())
+        shared = {name for side in step['sides'] for other in side
+                  if other.item['url'] != album.item['url'] for name in other.shown}
+        remaining = [name for name in remaining if name not in shared and media_allowed(c, name)]
         for start in range(0, len(remaining), 12):
             if only and start != only[1]:
                 continue

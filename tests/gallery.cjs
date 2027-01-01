@@ -27,6 +27,17 @@ const url='http://127.0.0.1:8787/'
      return modelOptions([{family_id:'figure',variant_id:'base',key:'offer',offers:rows}])[0].offers.length
    })
    assert.equal(offers,4)
+   const sharedPublication=await page.evaluate(()=>{
+     const urls=['/api/media/joint.jpg','/api/media/single.jpg']
+     const a={lot:'1',photos:[],publication_photos:urls,photo_scope:'shared'}
+     const b={...a,lot:'2',photos:[urls[1]],photo_scope:'assigned'}
+     const g={offers:[b],familyPhotoOffers:[a],includeShared:true}
+     const gallery=albumFrames(b,g)
+     return [gallery.map(f=>f.url),gallery[0].caption,art(b,g).includes('joint.jpg'),
+       albumFrames(b)[0].url,albumFrames(ordinaryGallery([{offers:[a]}],{})[0].offers[0]).length]
+   })
+   assert.deepEqual(sharedPublication,[['/api/media/joint.jpg','/api/media/single.jpg'],
+     'Общий альбом объявления',true,'/api/media/single.jpg',0])
    const accessory=await page.evaluate(()=>{
      const a={lot:'1',photos:['/api/media/portrait.jpg'],accessory_photos:['/api/media/base.jpg']}
      const b={...a,photos:[]}

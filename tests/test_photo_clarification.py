@@ -448,6 +448,133 @@ class PhotoTests(TestCase):
         self.assert_deferred(photo_clarification.PROTECTED)
         self.assertEqual(self.client.post('/api/decisions', json={'AB': {'decision': 'same'}}).status_code, 409)
 
+    def shared_post(self, *, detached=False):
+        """Two originals sold from the same album with individual prices."""
+        with storage.db(self.path) as c:
+            if not detached:
+                c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")
+            for item, name, price in [(self.a, 'Aimu', 698), (self.b, 'Sino', 720)]:
+                offer = dict(item, name=name+' 1/6', character=name, maker='Workshop',
+                             franchise='', url=self.url, vendor='Shop', photo_scope='shared',
+                             source_fingerprint=self.fingerprint, source_photo_count=5,
+                             price=price, currency='CNY', evidence=f'За одну фигурку — {price} CNY')
+                c.execute('UPDATE listings SET value=? WHERE lot=?', (storage.dump(offer), item['lot']))
+                if detached:
+                    c.execute('DELETE FROM albums WHERE lot=?', (item['lot'],))
+                else:
+                    albums.attach(c, item['lot'], self.files[:5])
+
+    def test_one_publication_has_one_gallery_and_two_quotes(self):
+        for detached in (False, True):
+            with self.subTest(detached=detached):
+                with storage.db(self.path) as c:
+                    self.context(c)
+                self.shared_post(detached=detached)
+                with patch.object(photo_clarification, 'media_allowed', side_effect=AssertionError('per-frame lookup')):
+                    info = self.review.live_questions(set())
+                html = info['cases'][0]['html']
+                self.assertIn('data-step="comparison"', html)
+                self.assertIn('Общая галерея публикации', html)
+                self.assertEqual(html.count('class="zoom"'), 1)
+                for term in ('Aimu', 'Sino', '698 CNY', '720 CNY', 'За одну фигурку'):
+                    self.assertIn(term, html)
+                for name in self.files[:5]:
+                    self.assertIn(name, html)
+                self.assertNotIn(self.files[-1], html)
+                self.assertNotIn('Фото с подтверждённой привязкой', html)
+                self.assertNotIn('photo-form', html)
+                with storage.db(self.path, read_only=True) as c:
+                    self.assertIsNone(photo_clarification.confirmed(c, self.a, self.files))
+                    self.assertFalse(c.execute('SELECT 1 FROM duplicate_feedback').fetchone())
+                    self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*'").fetchone())
+
+    def test_shared_album_change_invalidates_review_and_hides_foreign_or_restricted_frames(self):
+        self.shared_post()
+        version = self.review.live_questions(set())['question_revisions']['AB']
+        with storage.db(self.path) as c:
+            albums.attach(c, self.b['lot'], self.files[1:])
+        self.assert_deferred(photo_clarification.VERSIONS)
+        self.assertEqual(self.client.post('/api/decisions', json={'AB': dict(
+            decision='same', question_revision=version)}).status_code, 409)
+        with storage.db(self.path) as c:
+            albums.attach(c, self.b['lot'], self.files[:5])
+            c.execute("UPDATE listings SET value=json_set(value,'$.source_restricted',1) WHERE lot=?",
+                      (self.b['lot'],))
+        self.assert_deferred(photo_clarification.PROTECTED)
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
+
+    def test_shared_album_respects_prior_exclusions_and_owner_selection(self):
+        self.shared_post()
+        with storage.db(self.path) as c:
+            storage.remember(c, 'photo-assignment:' + self.a['lot'], ['/api/media/' + self.files[0]])
+            storage.remember(c, 'photo-clarification:prior', dict(lot=self.b['lot'], source=self.url,
+                              labels={self.files[2]: 'accessory'}))
+            albums.mark_promotional(self.folder, self.files[3], 'Test')
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertIn(self.files[0], html)
+        self.assertIn(self.files[1], html)
+        self.assertNotIn(self.files[2], html)
+        self.assertNotIn(self.files[3], html)
+        self.assertNotIn('Фото с подтверждённой привязкой', html)
+
+    def test_shared_album_excludes_third_item_and_unknown_source_revision(self):
+        self.shared_post()
+        with storage.db(self.path) as c:
+            other = dict(self.a, lot='third', key='other', name='Other', character='Other')
+            c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                      (other['lot'], other['key'], storage.dump(other)))
+            albums.attach(c, other['lot'], self.files[:5])
+            storage.remember(c, 'photo-assignment:third', ['/api/media/' + self.files[0]])
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertNotIn(self.files[0], html)
+        self.assertIn(self.files[1], html)
+        with storage.db(self.path) as c:
+            c.execute("UPDATE listings SET value=json_set(value,'$.source_fingerprint','new') WHERE lot='third'")
+        self.assert_deferred(photo_clarification.VERSIONS)
+
+    def test_shared_album_preserves_a_portrait_marked_other_by_the_second_lot(self):
+        self.shared_post()
+        with storage.db(self.path) as c:
+            projection = photo_clarification.Projection(c, self.keys)
+            for item, label in [(self.a, 'character'), (self.b, 'other')]:
+                album = projection.by_lot[item['lot']]
+                storage.remember(c, album.journal_key, dict(lot=album.lot, source=self.url,
+                                 labels={self.files[0]: label, self.files[1]: 'other'},
+                                 ownership=pilot_signature(album.ownership)))
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn(self.files[0], html)
+        self.assertNotIn(self.files[1], html)
+        self.assertNotIn('Фото с подтверждённой привязкой', html)
+
+    def test_shared_post_does_not_replace_a_blind_control(self):
+        self.shared_post()
+        self.control()
+        result = self.review.live_controls(set(), versioned=True)
+        self.assertEqual(result['controls'], ['AB'])
+        html = result['cases'][0]['html']
+        self.assertIn('data-step="photos"', html)
+        self.assertNotIn('Подсказка Sol', html)
+        self.assertNotIn('97%', html)
+        self.assertFalse(self.review.state())
+
+    def test_cross_shop_full_description_is_enough_without_a_variant_label(self):
+        with storage.db(self.path) as c:
+            c.execute("""UPDATE listings SET value=json_set(value,'$.shop_id',99,
+                      '$.height_cm',30,'$.evidence','','$.name','Hero · Moonlight') WHERE lot=?""",
+                      (self.b['lot'],))
+            c.execute("UPDATE listings SET value=json_set(value,'$.evidence','','$.name','Hero · Moonlight') WHERE lot=?",
+                      (self.a['lot'],))
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertIn('производитель', html)
+        self.assertNotIn(self.files[0], html)
+        self.assertNotIn('Фото с подтверждённой привязкой', html)
+        with storage.db(self.path) as c:
+            c.execute("UPDATE listings SET value=json_set(value,'$.variant','Deluxe') WHERE lot=?", (self.a['lot'],))
+        self.assertIn('data-step="photos"', self.review.live_questions(set())['cases'][0]['html'])
+
     def test_independent_barcode_allows_comparison_without_guessing_gallery(self):
         with storage.db(self.path) as c:
             c.execute("""UPDATE listings SET value=json_set(value,'$.jan','4901234567894',

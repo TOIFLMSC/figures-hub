@@ -74,6 +74,10 @@ def _current(c, items, *, delivery=False):
                            FROM metadata WHERE key GLOB 'photo-clarification:*'""").fetchall()
     answered = {lot for lot, _ in answers}
     answered_sources = {url for _, url in answers if url}
+    # The shared album lives only in the library. Never let a legacy attachment
+    # impersonate a portrait when the common publication has been grouped.
+    import publication_gallery
+    answered_sources.update(p['source'] for p in publication_gallery.records(c))
     holds = {k.split(':',1)[1] for k, in c.execute(
         "SELECT key FROM metadata WHERE key GLOB 'photo-history-warning:*'")}
     items = list(items)

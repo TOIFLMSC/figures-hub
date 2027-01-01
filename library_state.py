@@ -26,7 +26,7 @@ _TABLES = ("listings", "editions", "matches", "albums", "price_events", "family_
            "figure_families", "family_redirects", "family_aliases", "duplicate_feedback",
            "duplicate_review_answers", "duplicate_review_derived")
 _PREFIXES = ("photo-assignment:", "photo-assignment-proof:", "preorder-bonus:", "owner-", "reviewed-reprint:",
-             "photo-clarification:", "photo-history-warning:", "feed-composition-current:", "feed-composition-mixed:",
+             "publication-family:", "photo-clarification:", "photo-history-warning:", "feed-composition-current:", "feed-composition-mixed:",
              "feed-composition-media:", "feed-composition:",
              "review-original-album:", "shared-gallery-owner:", "family-category-owner:",
              "nsfw:veto:", "nsfw:conflict:", "nsfw:feedback:", "nsfw:model-feedback:",

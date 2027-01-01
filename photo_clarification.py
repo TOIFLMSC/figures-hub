@@ -191,6 +191,8 @@ class Projection:
         self.by_key = defaultdict(list)
         self.by_lot = {}
         self.excluded = {}
+        self._attachments = {}
+        self._posts = {}
         if not keys:
             return
         if reserved is None:
@@ -232,6 +234,7 @@ class Projection:
                 mixed = bool(context or item.get('photo_scope') == 'shared' or len(rows) > 1)
                 protected = bool(blocked or _restricted(c, item, context))
                 local = json.loads(row['files'] or '[]')
+                self._attachments[lot] = local
                 files = _files(c, item, local)
                 order = storage.meta(c, 'owner-gallery-order:' + lot, {})
                 selected = storage.meta(c, 'photo-assignment:' + lot, [])
@@ -275,6 +278,7 @@ class Projection:
             for album in siblings:
                 album.cast = cast
             self._assign(siblings)
+            self._posts[url] = siblings
 
     def visible(self, album):
         """Filter copies in the same family without changing the original album or its journal key."""
@@ -387,7 +391,61 @@ def media_allowed(c, name, *, warnings=None):
     return allowed
 
 
-def _basis(sides):
+def _shared_gallery(projection, sources):
+    """Only original frames common to this publication, never an inferred portrait."""
+    first = sources[0].item
+    url = first['url']
+    siblings = projection._posts[url]
+    fingerprint = first.get('source_fingerprint')
+    if (not fingerprint or not (albums.POST.fullmatch(url) or url.startswith(('https://vk.ru/wall-', 'https://vk.com/wall-')))
+            or any(a.legacy or a.protected or a.conflict or a.item.get('gallery_source') not in (None, '', url)
+                   or a.item.get('shop_id') != first.get('shop_id') or a.item.get('source_url') != first.get('source_url')
+                   for a in siblings)):
+        return None
+    c = projection.connection
+    original = feed_composition.source_album(c, url, source_fingerprint=fingerprint)
+    if not original:
+        if any(a.context or feed_composition.mixed_media(c, a.item) for a in siblings):
+            return []
+        original = projection._attachments[sources[0].lot]
+        if any(set(projection._attachments[a.lot]) != set(original) for a in siblings):
+            return None
+        verified = storage.meta(c, 'review-original-album:' + digest(url), {})
+        if verified and (verified.get('fingerprint') != fingerprint or set(verified.get('files', ())) != set(original)
+                         or verified.get('version') != review_media.feed_version(c, first)):
+            return None
+        if not verified and any(a.item.get('photo_scope') != 'shared' for a in siblings):
+            return None
+    files = set(original)
+    if not files:
+        return []
+    if (len(files) != len(original) or any(not albums.FILE.fullmatch(n) for n in files)
+            or any(a.item.get('source_photo_count') != len(files) or set(a.files) != files for a in siblings)):
+        return None
+    visible = files.copy()
+    compared = {a.lot for a in sources}
+    portraits = set().union(*(a.assigned for a in sources))
+    for album in siblings:
+        visible.intersection_update(album.shown)
+        visible.difference_update(projection.excluded.get(album.lot, ()))
+        if album.lot not in compared:
+            visible.difference_update(album.assigned)
+        visible.difference_update(n for n, label in album.answer.get('labels', {}).items()
+                                  if label in ('accessory', 'ad', 'unsure') or label == 'other' and n not in portraits)
+    return [n for n in original if n in visible]
+
+
+def _named_character(item):
+    """A sculpture title or a studio name alone cannot identify a character."""
+    character = norm(item.get('character') or '')
+    franchise = norm(item.get('franchise') or '')
+    return (franchise not in ('', 'unknown', 'art unknown', 'original', 'оригинал', 'неизвестно')
+            and character not in ('', 'unknown', 'original', 'original character', 'оригинальный персонаж',
+                                  'неизвестно', 'неизвестный персонаж', 'персонаж')
+            and bool(re.search(r'[^\W\d_]', character)))
+
+
+def _basis(sides, *, ordinary=False):
     if len(sides) != 2 or any(len(side) != 1 for side in sides):
         return ''
     left, right = (side[0].item for side in sides)
@@ -399,9 +457,17 @@ def _basis(sides):
     if (jan and jan == edition_checks.barcode(right) and not edition_checks.incompatible(left, right)
             and not edition_checks.release_disagreement(left, right)):
         return 'Совпадает подтверждённый JAN ' + jan
-    if (left.get('variant') and left.get('variant') == right.get('variant')
+    named = (ordinary and all(_named_character(d) for d in (left, right))
+             and norm(left['name']) == norm(right['name']) and norm(left.get('maker') or '') not in ('', 'unknown')
+             and left.get('shop_id') and right.get('shop_id') and left['shop_id'] != right['shop_id']
+             and left.get('source_fingerprint') and right.get('source_fingerprint')
+             and left['source_fingerprint'] != right['source_fingerprint']
+             and not edition_checks.release_disagreement(left, right))
+    if ((left.get('variant') or named) and left.get('variant') == right.get('variant')
             and left.get('height_cm') == right.get('height_cm') and edition_checks.identity(left, right)
             and not edition_checks.incompatible(left, right)):
+        if not left.get('variant'):
+            return 'Совпадают название, производитель, персонаж, тайтл, масштаб и высота'
         return 'Совпадают производитель, персонаж, версия, масштаб и высота'
     return ''
 
@@ -463,14 +529,28 @@ def project(projection, spec, *, allow_suggestions=False, blind_urls=()):
     if not all(sides) or any(a.protected or a.conflict for a in sources):
         return dict(result, step='waiting', reason=PROTECTED)
     mixed = [a for a in sources if a.mixed]
-    result['basis'] = _basis(sides)
+    urls = {a.item['url'] for a in sources}
+    ordinary = not (spec.get('signed_pilot') or spec.get('nightly_control')
+                    or spec.get('reason') == 'Контрольная выборка.' or not urls.isdisjoint(blind_urls))
+    result['basis'] = _basis(sides, ordinary=ordinary)
+    if ordinary and len(urls) == 1 and len(sides) == 2:
+        gallery = _shared_gallery(projection, sources)
+        if gallery:
+            result['basis'] = result['basis'] or 'Один пост. Сверьте состав и условия предложений.'
+            result['proof'].append(sorted(gallery))
+            return dict(result, gallery=gallery)
+        if not result['basis'] and not any(a.common or a.assigned for a in sources):
+            return dict(result, step='waiting', reason=VERSIONS if gallery is None else MISSING)
     references = result['references'] = _references(sources)
     if result['basis'] or all(any(a.assigned or references.get(a.lot) or (not a.mixed and a.shown)
                                   for a in side) for side in sides):
         return result
     # A verified common publication can be reviewed as an entire set.
-    if len({a.item['url'] for a in sources}) == 1 and any(a.common for a in sources):
+    if len(urls) == 1 and any(a.common for a in sources):
         result['basis'] = 'Общий кадр публикации. Сверьте состав и условия предложений.'
+        return result
+    if ordinary and any(not _named_character(a.item) for a in sources):
+        result['basis'] = 'Сверьте название, параметры и условия предложений. Персонаж не подтверждён.'
         return result
     for album in mixed:
         if album.choices and not album.answer and not album.assigned and album.lot not in references:

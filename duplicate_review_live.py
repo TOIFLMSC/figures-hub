@@ -1225,6 +1225,8 @@ def create_app(review, report, token, port, *, advice=False):
                     try:
                         signature=neighbor_inputs(review.database)
                         if signature!=prior or monotonic()-checked>=600:
+                            import publication_review
+                            publication_review.sweep(review.database,review.manifest)
                             changed=identity_merge.auto_sweep(review.database,report_deferred=True)
                             prior=signature if changed is False else None
                             checked=monotonic()

@@ -194,7 +194,8 @@ const badge=d=>'<span class="badge s'+Object.keys(availability).indexOf(availabi
 const facts=d=>[d.maker,d.scale,d.height_cm?d.height_cm+' см':''].filter(Boolean).join(' · ')
 const quoteRange=d=>d.total_range||d.costs?.total
 const cost=d=>d.status==='archive'?(d.price?money(d.price,d.currency):'Справочно'):d.total!=null?(d.price_confidence==='confirmed'?'':'≈ ')+money(d.total):
-  quoteRange(d)?'≈ '+money(quoteRange(d)[0])+' – '+money(quoteRange(d)[1]):d.costs?.known_minimum?'от ≈ '+money(d.costs.known_minimum):d.price?money(d.price,d.currency):'Цена по запросу'
+  quoteRange(d)?'≈ '+money(quoteRange(d)[0])+' – '+money(quoteRange(d)[1]):d.costs?.known_minimum?'от ≈ '+money(d.costs.known_minimum):
+  d.price?money(d.price,d.currency):d.publication_price?'По тексту объявления · '+money(d.publication_price,d.currency):'Цена по запросу'
 const detailCost=d=>d.status==='archive'?'цена из публикации':d.total!=null||quoteRange(d)?'до Москвы':d.costs?.known_minimum?'ориентир до склада, без прочих расходов':d.reference_fx?'≈ '+money(d.reference_fx.amount)+' по ЦБ, без расходов':'без расчёта доставки'
 function proof(text){
   const links=[]
@@ -208,7 +209,8 @@ function showEdition(g,d=g.offers[0],selected='',variants=g.options||[g],allPhot
   const family=g.family_id||d.family_id,variantKey=v=>v.variant_id||v.key
   const position=panel.open?panel.scrollTop:0
   const sharedAvailable=(g.photoOffers||g.offers).some(v=>v.photo_scope==='shared'||v.shared_photos?.length)
-  if(allPhotos===null)allPhotos=!albumFrames(d,g).length&&variants.some(v=>v!==g&&albumFrames(v.offers[0],v).length)
+  if(allPhotos===null)allPhotos=!!d.publication_photos?.length||
+    !albumFrames(d,g).length&&variants.some(v=>v!==g&&albumFrames(v.offers[0],v).length)
   const photoGroup=allPhotos?{...g,includeShared:true,familyPhotoOffers:variants.filter(v=>variantKey(v)!==variantKey(g)).flatMap(v=>v.photoOffers||v.offers)}:g
   const multipleCharacters=new Set(variants.map(v=>v.offers[0].character).filter(Boolean)).size>1
   const optionPicker=variants.length>1?'<fieldset class="configuration"><legend>Комплектация</legend>'+variants.map((v,i)=>{

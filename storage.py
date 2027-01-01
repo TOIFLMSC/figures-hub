@@ -1253,6 +1253,8 @@ def library(c,*,family_ids=None,category_links=None):
             if accessories:
                 d['accessory_photos']=accessories
     presentations=families.library_presentations(c,grouped)
+    import publication_gallery
+    publication_gallery.present(c,by_lot,presentations)
     blocked_covers=photo_attribution.blocked_covers(c,presentations)
     families.annotate(c,[dict(g,offers=g['all']) for g in grouped.values()],presentations)
     sources={}
