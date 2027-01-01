@@ -1,6 +1,7 @@
 """Read-only projection of the existing review journals, within one SQLite snapshot."""
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 import json
 
 import duplicate_review_pilot as pilot
@@ -23,6 +24,7 @@ class Questions:
     groups: dict = field(default_factory=dict)
     archived: set = field(default_factory=set)
     photos: dict = field(default_factory=dict)
+    affected_ids: set = field(default_factory=set)
 
 
 def answers(c):
@@ -62,12 +64,14 @@ def _evidence(c, keys):
     return offers
 
 
-def _components(c, specs, index, related):
+def _components(c, specs, index, related, only=None):
     members = {r[0]: tuple(r[1:]) for r in c.execute(
         'SELECT edition, family, variant, manual FROM family_members')}
     membership = {k: m[0] for k, m in members.items()}
     components = list(related_review.components(
         (specs[cid] for cid in index.comparisons), membership))
+    if only is not None:
+        components = [group for group in components if only in group[0]]
     offers = _evidence(c, {key for _, _, keys in components for key in keys})
     jobs = {tuple(sorted(set(job['cases']) & index.comparisons)): job for job in related}
     proofs = {}
@@ -165,14 +169,29 @@ def _family(c, index, rows, answered):
             index.open_ids.add(cid)
 
 
-def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(), related=(), warnings=None):
+def _uses_source(row, sources):
+    # A legacy screenshot can borrow portraits from another URL of its edition.
+    # Only category_media can determine whether those references actually changed.
+    return any(item.get('url') in sources or
+               (not item.get('source_fingerprint') and 'скриншот' in str(item.get('evidence') or '').casefold())
+               for item in row.get('items') or [row['item']])
+
+
+def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(), related=(), warnings=None, photo_case=None):
     """One ID per journal entry. Groups organize questions but never imply an answer."""
     index = Questions()
     specs = {spec['id']: spec for spec in manifest['cases']}
     if len(specs) != len(manifest['cases']):
         raise ValueError('Повторяется идентификатор сравнения.')
     saved = answers(c)
-    priorities = queue.ReviewPriorities(c)
+    scope_keys = None
+    if photo_case is not None:
+        # Photo answers are identity-only. Keep the complete identity graph for
+        # signed component evidence, manual neighbours and shared blind controls.
+        specs = {cid: spec for cid, spec in specs.items() if spec.get('kind') != 'nsfw'}
+        scope_keys = {k for cid, spec in specs.items() if not spec.get('superseded')
+                      and saved.get(cid, {}).get('status') != 'applied' for k in spec.get('keys', ())}
+    priorities = queue.ReviewPriorities(c, scope_keys=scope_keys)
     index.archived = queue.archived_cases(c, specs.values(), priorities)
     for cid, spec in specs.items():
         category = spec.get('kind') == 'nsfw'
@@ -186,7 +205,7 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
                         'Система', 'Проверить актуальную карточку при изменении источника.')
         elif cid not in index.archived and not category:
             index.comparisons.add(cid)
-    proofs = _components(c, specs, index, related)
+    proofs = _components(c, specs, index, related, photo_case)
     family_rows = list(family_rows)
     family_reserved = set(family_reserved) | {rid for row in family_rows for rid in row.get('review_ids', [])}
     controls, held, reviews = _controls(c, specs, index, family_reserved)
@@ -194,10 +213,33 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
     import category_sample
     independent = category_sample.questions(c, specs, held, reviews, records)
     controls.update(independent)
-    manual = manual_review.current(c, specs, held, reviews, answered=saved, priorities=priorities)
-    ordinary = manual_review.ordinary(c, specs, held | saved.keys() | records.keys(), reviews, priorities)
-    projection = photo_clarification.Projection(c, {key for cid in index.comparisons
+    manual = {}
+    if photo_case is None or photo_case in records:
+        manual = manual_review.current(c, specs, held, reviews, answered=saved, priorities=priorities,
+                                       only=photo_case)
+    selected = specs if photo_case is None else {cid: s for cid, s in specs.items() if cid == photo_case}
+    ordinary = manual_review.ordinary(c, selected, held | saved.keys() | records.keys(), reviews, priorities)
+    needed = index.comparisons
+    if photo_case is not None:
+        needed = needed.intersection({photo_case, *controls})
+    projection = photo_clarification.Projection(c, {key for cid in needed
                                                      for key in specs[cid]['keys']}, warnings=warnings)
+    if photo_case is not None:
+        # Projection includes *all* siblings in each source post, even editions
+        # with a different key, family or character than the selected one.
+        sources = {a.item['url'] for key in specs.get(photo_case, {}).get('keys', ())
+                   for a in projection.by_key[key]}
+        siblings = {a.key for a in projection.by_lot.values() if a.item['url'] in sources}
+        index.affected_ids = {cid for cid in index.comparisons if siblings.intersection(specs[cid]['keys'])}
+        categories = defaultdict(set)
+        for card in manifest['cases']:
+            if card.get('kind') == 'nsfw' and not card.get('superseded') and card['id'] not in saved:
+                categories[card['review_id']].add(card['id'])
+        if categories:
+            for rid, raw in c.execute("""SELECT id,value FROM records WHERE kind='nsfw_reviews'
+                    AND json_extract(value,'$.state')='pending'"""):
+                if rid in categories and _uses_source(json.loads(raw), sources):
+                    index.affected_ids.update(categories[rid])
     # Reserve the album across pairs, including ordinary questions listed first.
     blind_urls, blind_steps = set(), set()
     for cid, spec in specs.items():
@@ -215,7 +257,10 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
                 if blind and blind['step'] == 'photos':
                     blind_steps.update(a.journal_key for side in blind['sides'] for a in side
                                        if a.mixed and a.choices and not a.answer and not a.assigned)
-    for cid, spec in specs.items():
+    clarified = {row[0] for row in c.execute(
+        "SELECT json_extract(value,'$.source') FROM metadata WHERE key GLOB 'photo-clarification:*'"
+    )} if photo_case is None else set()
+    for cid, spec in selected.items():
         if cid in saved:
             continue
         question = index.questions[cid]
@@ -259,7 +304,8 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
                     'Проверить недостающие предложения, прежние ответы и ограничения.')
             continue
         source = card or spec
-        allow_suggestions = route != 'control' and not source.get('nightly_control') and not source.get('signed_pilot')
+        allow_suggestions = (photo_case is None and route != 'control'
+                             and not source.get('nightly_control') and not source.get('signed_pilot'))
         photos = (photo_clarification.project(projection, source, allow_suggestions=allow_suggestions,
                                                blind_urls=blind_urls)
                   if rid is None else None)
@@ -283,6 +329,13 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
             _status(question, 'recovery', 'worker', photo_clarification.PROTECTED,
                     'Обработчик', 'Проверить ограничения показа исходной публикации.')
             continue
+        if (rid is not None and spec.get('media_revision') and clarified
+                and _uses_source(row, clarified)):
+            folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+            if queue.category_media(c, row, folder)[2] != spec['media_revision']:
+                _status(question, 'recovery', 'worker', 'Изменилась привязка фотографий.',
+                        'Обработчик', 'Обновить фотографии перед сверкой категории.')
+                continue
         if photos:
             index.photos[cid] = photos
             question['step'] = photos['step']
@@ -292,6 +345,8 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
         step = ('Уточнить категорию по фотографиям и описанию.' if rid is not None else
                 'Сравнить комплектации и указать связь между позициями.')
         _status(question, 'open', route, reason, 'Владелец', step)
+        if photo_case is not None:
+            continue  # POST validates the step and revision without rendering any HTML.
         if photos:
             card = queue.photo_card(source, photos, question['revision'])
             if photos['step'] == 'photos':

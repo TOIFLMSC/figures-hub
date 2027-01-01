@@ -68,6 +68,138 @@ finally:
     test.doCleanups()
 `;
 
+async function checkFastPhotos(browser, report, queues, mode='normal') {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(3000);
+    const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
+    const other = {id:'CD', html:queues.open.cases[0].html.replace('data-id="AB"', 'data-id="CD"')};
+    const open = {...queues.open, cases:[...queues.open.cases, other], controls:['AB','CD'],
+        question_revisions:{...queues.open.question_revisions, CD:'sibling'}};
+    const independent = {id:'EF', html:other.html.replace('data-id="CD"', 'data-id="EF"')};
+    const preserve = ['legacy','conflict','neighbor'].includes(mode);
+    if (mode === 'busy' || preserve) {
+        open.cases.push(independent);
+        open.controls.push('EF');
+        open.question_revisions.EF = 'independent';
+    }
+    let saved = false, requests = 0, ackTime = 0;
+    let release, releaseOld, releaseAck;
+    const ackGate = new Promise(resolve => { releaseAck = resolve; });
+    const gate = new Promise(resolve => { release = resolve; });
+    const oldGate = new Promise(resolve => { releaseOld = resolve; });
+    let delayOld = false;
+    let polls = 0;
+    await page.route('http://**/*', async route => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (request.method() === 'OPTIONS') return route.fulfill({headers});
+        let json = {};
+        if (url.pathname.endsWith('/photos')) {
+            requests++;
+            if (mode === 'moved') await ackGate;
+            saved = true;
+            if (mode === 'conflict') return route.fulfill({headers, status:409, json:{detail:'changed'}});
+            json = {saved:true, case_id:'AB', affected_ids:['AB','CD']};
+            if (mode === 'legacy') delete json.affected_ids;
+            ackTime = performance.now();
+        } else if (url.pathname.endsWith('/state') && url.port === '8794' && ['saved','moved'].includes(mode)) {
+            json = Object.fromEntries(['F0','F1','F2'].map(id =>
+                [id, {decision:'adult', note:'', status:'applied'}]));
+        } else if (url.pathname.endsWith('/queue')) {
+            if (url.port === '8794') json = {cases:[]};
+            else if (!saved) {
+                json = open;
+                if (delayOld) await oldGate;
+            }
+            else {
+                polls++;
+                await gate;
+                json = {...queues.plain, archived:['CD'], deferred:['CD']};
+                if (mode === 'busy' || preserve) json = {...json, cases:[...json.cases, independent],
+                    controls:['AB','EF'], question_revisions:{...json.question_revisions, EF:'independent'}};
+                if (mode === 'conflict') json = open;
+                if (mode === 'neighbor') json = {...json, cases:[...json.cases, other], archived:[], deferred:[],
+                    controls:['AB','CD','EF'], question_revisions:{...json.question_revisions, CD:'sibling'}};
+            }
+        }
+        await route.fulfill({headers, json});
+    });
+    const current = page.locator('.case:visible');
+    try {
+        await page.goto(pathToFileURL(report).href+'?case=AB');
+        await page.waitForFunction(() => questionsLoaded && !queueRefreshing);
+        if (preserve) {
+            const id = mode === 'neighbor' ? 'CD' : 'EF';
+            await page.locator('#queue-next').click();
+            if (id === 'EF') await page.locator('#queue-next').click();
+            assert.equal(await current.getAttribute('data-id'), id);
+            await current.locator('.photo-check').first().check();
+            if (id === 'EF') await page.locator('#queue-previous').click();
+            await page.locator('#queue-previous').click();
+        }
+        if (mode === 'busy') {
+            delayOld = true;
+            const oldPoll = page.waitForRequest(request => request.url().includes('/api/queue?controls='));
+            await page.evaluate(() => { refreshQueue(); });
+            await oldPoll;
+        }
+        await current.locator('.photo-check').evaluateAll(inputs => inputs.forEach(input => input.click()));
+        const ack = page.waitForResponse(response => response.url().endsWith('/api/photos'));
+        await current.locator('.photo-submit').click();
+        if (mode === 'moved') {
+            await page.locator('#queue-next').click();
+            await page.locator('#queue-next').click();
+            assert.equal(await current.getAttribute('data-id'), 'F0');
+            releaseAck();
+        }
+        await ack;
+        assert.equal(requests, 1);
+        const expected = ['busy','neighbor'].includes(mode) ? 'EF' : mode === 'only' ? '' :
+            mode === 'saved' ? 'F3' : 'F0';
+        await page.waitForFunction(id => (document.querySelector('.case:not([hidden])')?.dataset.id || '') === id,
+            expected, {timeout:1000});
+        if (mode === 'normal') console.log('ACK to next card in Chrome (ms)', Math.round(performance.now()-ackTime));
+        assert.equal(await page.locator('#review-progress').getAttribute('value'), ['saved','moved'].includes(mode) ? '3' : '0');
+        if (['saved','moved'].includes(mode)) assert.equal(await page.locator('#undecided').isChecked(), false);
+        await page.locator('[data-id=AB] .photo-form').evaluate(form => form.dispatchEvent(new Event('submit')));
+        assert.equal(requests, 1);
+        if (mode === 'only') {
+            assert.match(await page.locator('#empty-queue h2').textContent(), /Привязка сохранена/);
+        } else if (mode === 'busy') {
+            await current.locator('.photo-check').first().check();
+            releaseOld();
+            await page.waitForFunction(() => !refreshAgain && queueRefreshing);
+            assert.equal(await current.getAttribute('data-id'), 'EF');
+        } else if (mode !== 'neighbor' && mode !== 'moved') {
+            await current.locator('.comment').fill('Текущий выбор');
+        }
+        assert.equal(await page.locator('.case[data-id=CD]:visible').count(), 0);
+        release();
+        await page.waitForFunction(() => !queueRefreshing);
+        assert.equal(polls, 1);
+        assert.equal(await current.getAttribute('data-id'), expected || 'AB');
+        if (mode === 'busy') assert.equal(await current.locator('.photo-check').first().isChecked(), true);
+        else if (mode === 'neighbor') assert.equal(await page.locator('[data-id=CD] .photo-check').first().isChecked(), true);
+        else if (expected && mode !== 'moved') assert.equal(await current.locator('.comment').inputValue(), 'Текущий выбор');
+        if (mode === 'legacy' || mode === 'conflict') {
+            assert.equal(await page.locator('[data-id=EF] .photo-check').first().isChecked(), true);
+        }
+        if (mode === 'conflict') {
+            assert.equal(await page.locator('[data-id=AB] .photo-check').first().isEnabled(), true);
+        } else {
+            assert.equal(await page.locator('[data-id=AB] .decision').count(), 1);
+        }
+        if (mode === 'only') assert.equal(await page.locator('#filter option[value=all]').textContent(), 'Все (1)');
+        assert.equal(await page.locator('.case[data-id=AB]').count(), 1);
+        assert.equal(await page.locator('.case[data-id=CD]:visible').count(), 0);
+    } finally {
+        releaseAck();
+        releaseOld();
+        release();
+        await page.close();
+    }
+}
+
 async function checkTarget(browser, report, queues, target, failure) {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
@@ -253,6 +385,14 @@ async function check(browser, report, queues) {
             queues.open.cases[0].html+'<dialog id="photo-dialog">');
         const targeted = path.join(folder, 'targeted.html');
         fs.writeFileSync(targeted, selected);
+        await checkFastPhotos(browser, targeted, queues);
+        await checkFastPhotos(browser, targeted, queues, 'busy');
+        await checkFastPhotos(browser, targeted, queues, 'legacy');
+        await checkFastPhotos(browser, targeted, queues, 'conflict');
+        await checkFastPhotos(browser, targeted, queues, 'neighbor');
+        await checkFastPhotos(browser, targeted, queues, 'saved');
+        await checkFastPhotos(browser, targeted, queues, 'moved');
+        await checkFastPhotos(browser, path.join(folder, 'pilot.html'), queues, 'only');
         await checkTarget(browser, targeted, queues, 'explicit');
         await checkTarget(browser, targeted, queues, 'stored');
         await checkTarget(browser, targeted, queues, 'stored', 'queue');

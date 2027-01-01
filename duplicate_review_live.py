@@ -65,6 +65,7 @@ class Review:
         self.history_lock=RLock()
         self.history_observer=None
         self.history_version=None
+        self.photo_manifest=None
         self.replace_manifest(manifest)
         with storage.db(database) as c:
             c.execute(SCHEMA)
@@ -122,14 +123,15 @@ class Review:
                         deferred=sorted(deferred),
                         replacements={spec['supersedes']:spec['id'] for spec in specs if spec.get('supersedes')},learning=learning.load(c).stats(),nsfw_benchmark=benchmark)
 
-    def questions(self, c, manifest, *, warnings=None):
+    def questions(self, c, manifest, *, warnings=None, photo_case=None):
         import review_questions
         folder=Path(self.database).resolve().parent
         family_reserved=set()
         if (folder/'nsfw-retrained-audit.sqlite').is_file():
             from nightly_family_forecasts import reserved_family_reviews
             family_reserved=reserved_family_reviews(folder)[1]
-        return review_questions.build(c,manifest,family_reserved=family_reserved,warnings=warnings)
+        return review_questions.build(c,manifest,family_reserved=family_reserved,warnings=warnings,
+                                      photo_case=photo_case)
 
     def live_questions(self, known):
         """Refresh ordinary and control cards using their evidence, independent of page offsets."""
@@ -239,22 +241,52 @@ class Review:
             return self._submit(decisions,acknowledge)
 
     def current_questions(self,c):
-        path=Path(self.database).resolve().with_name('duplicate-review-current.json')
-        latest=json.loads(path.read_text('utf-8')) if path.is_file() else self.manifest
+        _,_,latest=self._photo_manifest()
         return self.questions(c,latest),{spec['id']:spec for spec in latest['cases']}
 
+    def _photo_manifest(self):
+        # replace_report atomically replaces the file. Cache only parsed source
+        # specs, never a permission, an answer, or a decision about a photograph.
+        path=Path(self.database).resolve().with_name('duplicate-review-current.json')
+        stamp=self._file_stamp(path)
+        if stamp is None:
+            return path,stamp,self.manifest
+        cached=self.photo_manifest
+        if not cached or cached[0]!=stamp:
+            latest=json.loads(path.read_bytes())
+            if stamp!=self._file_stamp(path):
+                raise ValueError(photo_clarification.CHANGED)
+            cached=(stamp,latest)
+            self.photo_manifest=cached
+        return path,stamp,cached[1]
+
+    @staticmethod
+    def _file_stamp(path):
+        try:
+            info=path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev,info.st_ino,info.st_mtime_ns,info.st_ctime_ns,info.st_size
+
     def clarify_photos(self, payload):
-        with self.lock, storage.db(self.database) as c:
-            index,current=self.current_questions(c)
-            cid=payload.get('case_id')
-            if not isinstance(cid,str) or cid not in self.cases or cid not in current:
+        cid=payload.get('case_id') if isinstance(payload,dict) else None
+        if not isinstance(cid,str):
+            raise ValueError(photo_clarification.CHANGED)
+        with self.lock:
+            if cid not in self.cases:
                 raise ValueError(photo_clarification.CHANGED)
-            question=index.questions[cid]
-            if (question['keys']!=self.cases[cid] or self.specs[cid].get('identity_revision')
-                    != current[cid].get('identity_revision')):
+            path,stamp,latest=self._photo_manifest()
+            spec=next((s for s in latest['cases'] if s['id']==cid),None)
+            if (not spec or spec.get('kind')=='nsfw' or sorted(spec.get('keys',[]))!=self.cases[cid]
+                    or spec.get('identity_revision')!=self.specs[cid].get('identity_revision')):
                 raise ValueError(photo_clarification.CHANGED)
-            self.check_control(c,question,None)
-            return photo_clarification.save(c,index,payload)
+            with storage.db(self.database) as c:
+                index=self.questions(c,latest,photo_case=cid)
+                self.check_control(c,index.questions[cid],None)
+                reply=photo_clarification.save(c,index,payload)
+                if stamp!=self._file_stamp(path):
+                    raise ValueError(photo_clarification.CHANGED)
+                return dict(reply,affected_ids=sorted(index.affected_ids | {cid}))
 
     def check_control(self,c,question,groups):
         if question['kind']=='identity' and question.get('control_revision'):
@@ -1311,8 +1343,12 @@ if __name__ == '__main__':
     parser.add_argument('token', type=Path)
     parser.add_argument('--port', type=int, default=8792)
     args = parser.parse_args()
-    manifest = json.loads(args.report.with_suffix('.json').read_text('utf-8'))
+    manifest_path = args.report.with_suffix('.json')
+    stamp = Review._file_stamp(manifest_path)
+    manifest = json.loads(manifest_path.read_bytes())
     review = Review(args.database, manifest)
+    if manifest_path.resolve() == args.database.resolve().with_name('duplicate-review-current.json'):
+        review.photo_manifest = stamp, manifest
     token=args.token.read_text('ascii').strip()
     if not token:raise ValueError('Не задан ключ локального отчёта')
     if not args.report.is_file() or any('html' not in spec for spec in manifest['cases']):

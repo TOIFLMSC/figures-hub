@@ -34,7 +34,8 @@ CATEGORY_OPTIONS={'adult':'Подтвердить категорию (взрос
 
 class ReviewPriorities:
     """Read scheduling state once per operation, outside signed evidence and manifests."""
-    def __init__(self,c):
+    def __init__(self,c,*,scope_keys=None):
+        self.scope_keys=scope_keys
         self.connection=c
         self.editions=review_priority.ranks(c)
 
@@ -44,7 +45,12 @@ class ReviewPriorities:
 
     @cached_property
     def scope(self):
-        eligible={r[0] for r in self.connection.execute('SELECT edition,value FROM listings')
+        sql='SELECT edition,value FROM listings'
+        args=()
+        if self.scope_keys is not None:
+            sql+=' WHERE edition IN (SELECT value FROM json_each(?))'
+            args=(json.dumps(sorted(self.scope_keys)),)
+        eligible={r[0] for r in self.connection.execute(sql,args)
                   if sale_policy.supported(json.loads(r[1]))}
         category=bool(self.connection.execute("""SELECT 1 FROM records WHERE kind='interests'
             AND json_extract(value,'$.kind')='NSFW' AND coalesce(json_extract(value,'$.paused'),0)=0""").fetchone())
@@ -88,7 +94,7 @@ def archived_cases(c,cases,priorities=None):
     from offer_groups import reviewed_choice_cases
     priorities=priorities or ReviewPriorities(c)
     keys,eligible,category=priorities.scope
-    replaced={r[0].removeprefix('review-identity-replacement:') for r in c.execute("SELECT key FROM metadata WHERE key LIKE 'review-identity-replacement:%'")}
+    replaced={r[0].removeprefix('review-identity-replacement:') for r in c.execute("SELECT key FROM metadata WHERE key GLOB 'review-identity-replacement:*'")}
     result={case['id'] for case in cases if case['id'] in replaced or case.get('superseded') or
             (not category and priorities.case(case)>=2 if case.get('kind')=='nsfw'
              else not eligible_pair(case.get('keys',[]),keys,eligible,priorities))}
@@ -120,7 +126,7 @@ def archived_cases(c,cases,priorities=None):
 
 def unpublished_identity_replacements(c,case_ids):
     """A replaced case is hidden, but its relationship stays unresolved until its replacement is visible."""
-    return {old for key,value in c.execute("SELECT key,value FROM metadata WHERE key LIKE 'review-identity-replacement:%'")
+    return {old for key,value in c.execute("SELECT key,value FROM metadata WHERE key GLOB 'review-identity-replacement:*'")
             if (old:=key.removeprefix('review-identity-replacement:')) in case_ids and json.loads(value) not in case_ids}
 
 

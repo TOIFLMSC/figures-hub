@@ -633,6 +633,81 @@ class PhotoTests(TestCase):
             self.review.retry()
             retry.assert_not_called()
 
+    def test_post_checks_live_component_without_rendering_other_cards(self):
+        with storage.db(self.path) as c:
+            q = storage.rows(c, 'interests')[0]
+            third, = storage.transfer(c, 'interests', q, [dict(
+                name='Hero', character='Hero', maker='Studio', scale='1/6', franchise='Story',
+                date=now()[:10], price=100, status='stock', vendor='Seller', currency='RUB',
+                url='https://t.me/third/123', height_cm=33)])[0]
+            albums.attach(c, third['lot'], [self.files[-1]])
+        self.review.replace_manifest(dict(cases=[self.spec, dict(id='AC', kind='review',
+            keys=sorted([self.a['key'], third['key']]), html='<div class="cards"></div>')]))
+        payload = self.payload()
+        with storage.db(self.path) as c:
+            original = c.execute('SELECT value FROM listings WHERE lot=?', (third['lot'],)).fetchone()[0]
+            c.execute("UPDATE listings SET value=json_set(value,'$.price',200) WHERE lot=?", (third['lot'],))
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 409)
+        with storage.db(self.path) as c:
+            c.execute('UPDATE listings SET value=? WHERE lot=?', (original, third['lot']))
+        with patch.object(queue, 'photo_card', side_effect=AssertionError('unneeded HTML')):
+            reply = self.client.post('/api/photos', json=payload).json()
+            self.assertTrue(reply['saved'])
+            self.assertEqual(reply['affected_ids'], ['AB', 'AC'])
+            self.assertEqual(self.client.post('/api/photos', json=payload).json(), reply)
+
+    def test_legacy_screenshot_uses_gallery_from_another_url(self):
+        from review_questions import _uses_source
+        screenshot = dict(url='https://t.me/other/33', evidence='Скриншот')
+        self.assertTrue(_uses_source(dict(item=screenshot), {self.url}))
+        screenshot['source_fingerprint'] = 'current'
+        self.assertFalse(_uses_source(dict(item=screenshot), {self.url}))
+
+    def test_category_waits_for_fresh_gallery_after_photo_answer(self):
+        with storage.db(self.path) as c:
+            row = dict(item=self.a, items=[self.a], key=nsfw_policy.identity(self.a), state='pending')
+            row['id'] = storage.save(c, 'nsfw_reviews', row)
+            category = dict(id=queue.nsfw_revision(c, row), kind='nsfw', review_id=row['id'],
+                            review_key=row['key'], media_revision='old-shared-gallery',
+                            html='<div class="cards">old album</div>', media_ready=True)
+            c.execute('UPDATE editions SET favorite=1 WHERE key=?', (self.a['key'],))
+        self.review.replace_manifest(dict(cases=[self.spec, category]))
+        payload = self.payload()
+        with patch.object(photo_clarification, '_suggestions', side_effect=AssertionError('hints on POST')):
+            reply = self.review.clarify_photos(payload)
+        self.assertIn(category['id'], reply['affected_ids'])
+        self.assertIn(category['id'], self.review.live_questions(set())['deferred'])
+        with storage.db(self.path, read_only=True) as c:
+            category['media_revision'] = queue.category_media(c, row, self.folder)[2]
+        self.assertIn(category['id'], self.review.live_questions(set())['question_revisions'])
+
+    def test_photo_post_rechecks_family_signature(self):
+        self.control()
+        payload = self.payload()
+        with closing(sqlite3.connect(self.path.with_name('nsfw-retrained-audit.sqlite'))) as c, c:
+            c.execute("UPDATE family_review_plan SET signature='broken'")
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 409)
+
+    def test_manifest_replacement_invalidates_photo_validation_and_rolls_back(self):
+        path = self.path.with_name('duplicate-review-current.json')
+        path.write_text(json.dumps(self.manifest), encoding='utf-8')
+        payload = self.payload()
+        self.review._photo_manifest()
+        replacement = path.with_suffix('.tmp')
+        replacement.write_text(json.dumps(dict(cases=[dict(self.spec, superseded=True)])), encoding='utf-8')
+        original = photo_clarification.save
+
+        def swap(*args):
+            answer = original(*args)
+            replacement.replace(path)
+            return answer
+
+        with patch.object(photo_clarification, 'save', side_effect=swap):
+            self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 409)
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 409)
+        with storage.db(self.path, read_only=True) as c:
+            self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*'").fetchone())
+
     def test_stale_tab_and_partial_payload_cannot_change_assignments(self):
         payload = self.payload()
         incomplete = dict(payload, labels={self.files[0]: 'character'})
