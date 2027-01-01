@@ -235,3 +235,38 @@ class VariantPricesTests(TestCase):
         versions = local_extract.versioned_preorder(post, item)
         self.assertEqual([v['variant'] for v in versions], list(EXPECTED))
         self.assertEqual(versions[0]['name'], item['name'])
+
+    def test_legacy_suffix_requires_the_exact_unique_price(self):
+        legacy = anchor(name='Mira (В одежде + голое тело)', variant='', source_fingerprint='',
+                        model_family='', evidence='Другая комплектация — 31900 ₽.')
+        self.assertFalse(variant_prices.matches(POST, legacy))
+        self.assertFalse(variant_prices.matches(POST, dict(legacy, currency='CNY', price=31900)))
+        self.assertFalse(variant_prices.matches(POST.replace('24500', '31900'), dict(legacy, price=31900)))
+        self.assertTrue(variant_prices.matches(POST, dict(legacy, name='Mira (В одежде)')))
+        self.assertTrue(variant_prices.matches(POST, dict(legacy, price=31900, evidence='Другая комплектация — 24500 ₽.')))
+        self.assertFalse(variant_prices.matches(POST, dict(legacy, name='Mira — В одежде + дополнительное тело')))
+
+    def test_evidence_cannot_claim_the_other_variant_for_the_current_price(self):
+        post = dict(url=URL, source=SOURCE, text=POST)
+        for evidence in ('В одежде + голое тело. Полная стоимость 24500 рублей.',
+                         'В одежде + дополнительное тело — 24500 ₽.', 'Сохранено. В одежде + голое тело.',
+                         'Без одежды.', 'В одежде с дополнительным телом.', 'В одежде с голым телом.',
+                         'В одежде + сменное тело.', 'Голое тело.', 'Обнажённая версия.',
+                         'В одежде, но с дополнительным телом.', 'Комплектация с обнажённым телом.'):
+            with self.subTest(evidence=evidence):
+                item = anchor(evidence=evidence)
+                self.assertFalse(local_extract.versioned_preorder(post, item))
+                self.assertFalse(variant_prices.matches(POST, dict(item, variant='', name='Mira')))
+        item = anchor(evidence='В одежде. Полная стоимость 24500 рублей.')
+        self.assertTrue(local_extract.versioned_preorder(post, item))
+
+    def test_complete_clothed_quote_with_delivery_and_no_deposit(self):
+        text = POST.replace('24500', '27315')
+        item = anchor(price=27315, source_fingerprint=digest(text),
+                      evidence='Полная стоимость комплектации в одежде 27315 ₽. Депозит не указан. '
+                               'Высота 28 см, масштаб 1/6. Доставка из Тайваня оплачивается отдельно. '
+                               'Плановый релиз в I квартале 2027 года.')
+        self.assertTrue(variant_prices.matches(text, item))
+        versions = local_extract.versioned_preorder(dict(url=URL, source=SOURCE, text=text), item)
+        self.assertEqual(versions[0], item)
+        self.assertEqual(versions[1]['price'], 31900)

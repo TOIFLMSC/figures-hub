@@ -386,7 +386,7 @@ def auto_sweep(path,focus=None,*,report_deferred=False):
         return None if report_deferred else False
 
 
-def _blocked_offers(c, offers, keys):
+def _blocked_offers(c, offers, keys, *, bound_heading=None):
     """Recheck decisions and publication status under the same lock as the merge."""
     import collection_sources
     import storage as s
@@ -395,8 +395,13 @@ def _blocked_offers(c, offers, keys):
     revisions = edition_checks.source_revisions(c)
     for d in offers:
         latest = revisions.get(d['url'])
+        fingerprint = d.get('source_fingerprint')
+        # Only a legacy row whose exact bytes were bound during parsing
+        # may borrow the current sibling's revision. Keep all other checks.
+        if not fingerprint and bound_heading and d['lot'] == bound_heading:
+            fingerprint = offers[0].get('source_fingerprint')
         if (not collection_sources.allows(rule, d) or not sale_policy.active_result(c, d)
-                or latest is not None and latest != {d.get('source_fingerprint')}
+                or latest is not None and latest != {fingerprint}
                 or s.meta(c, 'edition:ambiguous:' + d['key'])
                 or s.meta(c, 'manual-edition:' + d['lot'])
                 or s.meta(c, 'post-identity-review:' + digest(d['url'], d.get('source_fingerprint')))):

@@ -35,7 +35,8 @@ def _inventory(c, url, plan):
               WHERE edition IN (SELECT value FROM json_each(?)) ORDER BY lot""", (json.dumps(keys),))]
     current = [d for d in offers if d['url'] == url]
     current.sort(key=lambda d: not d.get('source_fingerprint'))
-    if (publication_family._protected(c, current, keys, ids, carry_photos=True)
+    if (publication_family._protected(c, current, keys, ids, carry_photos=True,
+                                      bound_heading=plan.get('bound_heading'))
             or publication_family._category_evidence(c, current, ids) is None):
         raise ValueError('У объявления есть отдельное решение или ограничение.')
     # A second shop or channel is not evidence for the match. Keep it only if it
@@ -99,12 +100,12 @@ def proposals(c, manifest):
             yield url, plan
 
 
-def apply(c, manifest, url, plan, *, text=''):
+def apply(c, manifest, url, plan, *, observation=None):
     if not c.in_transaction:
         raise ValueError('Нужна транзакция для сверки.')
     c.execute('SAVEPOINT seller_quotes')
     try:
-        return _apply(c, manifest, url, plan, text)
+        return _apply(c, manifest, url, plan, observation)
     except Exception:
         c.execute('ROLLBACK TO seller_quotes')
         raise
@@ -112,10 +113,10 @@ def apply(c, manifest, url, plan, *, text=''):
         c.execute('RELEASE seller_quotes')
 
 
-def _apply(c, manifest, url, plan, text):
+def _apply(c, manifest, url, plan, observation):
     keys = plan['keys']
     pair = plan.get('pair')
-    expected = variant_recovery.plan(c, url, text) if pair else same_post_identity.plan(c, url)
+    expected = variant_recovery.plan(c, url, observation) if pair else same_post_identity.plan(c, url)
     if not publication_review.reserved(c, manifest).isdisjoint(keys) or expected != plan:
         raise ValueError('Изменились данные объявления или контрольная выборка.')
     families, offers, before, anchor = _inventory(c, url, plan)

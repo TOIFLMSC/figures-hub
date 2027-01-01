@@ -86,7 +86,6 @@ review_media.py
 review_priority.py
 sale_policy.py
 same_post_options.py
-variant_prices.py
 same_post_quotes.py
 sample.py
 schedule.py
@@ -117,6 +116,7 @@ stores.py
 tariffs.py
 telegram_bridge.py
 tg_history.py
+variant_prices.py
 verified_source_family_link.py
 vk_bridge.py
 vk_dataset.py

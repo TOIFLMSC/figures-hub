@@ -3,7 +3,8 @@ import json
 import re
 
 import albums
-from domain import Item, digest, norm
+from domain import Item, digest
+import discovery
 import edition_checks
 import feed_composition
 import feed_queue
@@ -16,9 +17,9 @@ import stores
 import variant_prices as prices
 
 
-def _source(c, url, items, fingerprint, text):
+def _source(c, url, items, fingerprint, observation):
     source = next((d['source_url'] for d in items if d.get('source_url')), '')
-    post = dict(url=url, source=source, text=text)
+    post = dict(url=url, source=source)
     latest = storage.meta(c, feed_queue.latest_key(post))
     reports = [json.loads(row[0]) for row in c.execute("""
         SELECT value FROM metadata WHERE key GLOB 'feed-composition:*'
@@ -51,7 +52,18 @@ def _source(c, url, items, fingerprint, text):
         return table, latest, r
     # For the historical audit the caller supplies the seller's exact original.
     # Do not infer a lost heading from the shortened notes on the listing.
-    if not text or digest(text) != fingerprint or not all(prices.matches(text, d) for d in items):
+    if not observation or observation.get('url') != url or observation.get('source') != source:
+        return None
+    text = observation.get('text')
+    ids = observation.get('photo_ids')
+    if (not text or digest(text) != fingerprint or not isinstance(ids, list)
+            or not ids or not all(type(n) is int and n > 0 for n in ids) or ids != sorted(set(ids))
+            or not any(i.get('source_photo_count') == len(ids) for i in items if i.get('source_fingerprint'))
+            or 'edited' not in observation or latest != discovery.fingerprint(observation)
+            or not all(prices.matches(text, d) for d in items)):
+        return None
+    post.update(text=text, photo_ids=ids, edited=observation['edited'])
+    if local_extract.publication_products(text):
         return None
     report = local_extract.offer_coverage(post, [d for d in items if d.get('variant')])
     if report.get('variant_prices') and not nsfw_policy.explicit_age_conflict(dict(nsfw_reason=text)):
@@ -83,6 +95,25 @@ def _recover(c, text, named, table):
             or storage.meta(c, 'nsfw:review:'+nsfw_policy.identity(raw))):
         return None
     new = Item.model_validate(stores.prepare(raw, storage.rows(c,'shops'))).normalized()
+    key, lot = new['key'], new['lot']
+    # A deleted listing may still have an owner binding, a pending review or
+    # a delivery history. Never silently resurrect it as a new option.
+    protected = [prefix + nsfw_policy.identity(new) for prefix in (
+        'nsfw:feedback:', 'nsfw:model-feedback:', 'nsfw:review:', 'nsfw:review-alias:',
+        'nsfw:veto:', 'nsfw:conflict:')]
+    protected.extend(prefix + lot for prefix in (
+        'manual-edition:', 'verified-source-edition:', 'owner-photo-scope:', 'owner-gallery-order:',
+        'photo-assignment:', 'photo-assignment-proof:', 'owner-shared-quote:'))
+    protected.extend(prefix + key for prefix in (
+        'owner-variant-label:', 'edition:ambiguous:', 'family-category-owner:', 'owner-family-presentation:'))
+    if (any(storage.meta(c,k) is not None for k in protected) or feed_composition._blocked(c,new)
+            or any(c.execute(f'SELECT 1 FROM {table} WHERE lot=?',(lot,)).fetchone()
+                   for table in ('albums','price_events','notices','matches'))
+            or c.execute('SELECT 1 FROM duplicate_feedback WHERE left_key=? OR right_key=?',(key,key)).fetchone()
+            or c.execute('SELECT 1 FROM duplicate_identity WHERE edition=?',(key,)).fetchone()
+            or c.execute('SELECT 1 FROM family_members WHERE edition=? OR family=?',(key,key)).fetchone()
+            or c.execute("SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*' AND json_extract(value,'$.lot')=?",(lot,)).fetchone()):
+        return None
     if (new.get('shop_id') != named['shop_id'] or new['price'] != table.get(new['variant'])
             or c.execute('SELECT 1 FROM editions WHERE key=?', (new['key'],)).fetchone()
             or c.execute('SELECT 1 FROM listings WHERE lot=?', (new['lot'],)).fetchone()):
@@ -90,7 +121,7 @@ def _recover(c, text, named, table):
     return new
 
 
-def plan(c, url, text=''):
+def plan(c, url, observation=None):
     if not (albums.POST.fullmatch(url) or identity._POST.fullmatch(url)):
         return None
     rows = [dict(r) for r in c.execute("""SELECT l.lot,l.edition,l.value,a.files,m.family,m.variant,
@@ -118,7 +149,7 @@ def plan(c, url, text=''):
                    or bool(d.get('nsfw')) != (d['nsfw_status'] == 'adult')
                    or edition_checks.category_differs(named[0], d) for d,r in zip(items,rows))):
         return None
-    source = _source(c, url, items, fingerprint, text)
+    source = _source(c, url, items, fingerprint, observation)
     if not source:
         return None
     table = source[0]
@@ -140,12 +171,13 @@ def plan(c, url, text=''):
         return None
     extra = None
     if len(named) < len(table):
-        if source[2] or not text:
+        if source[2] or not observation:
             return None
-        extra = _recover(c, text, primary, table)
+        extra = _recover(c, observation['text'], primary, table)
         if not extra:
             return None
     return dict(keys=sorted(d['key'] for d in items), lots=sorted(d['lot'] for d in items),
+                bound_heading=heading['lot'] if source[2] else None,
                 pair=[heading['key'],primary['key']], repeated=[heading['lot'],primary['lot']],
                 primary=primary['lot'], extra=extra, fingerprint=fingerprint, files=files,
                 title=primary['model_family'], revision=digest('seller-table-v1',
