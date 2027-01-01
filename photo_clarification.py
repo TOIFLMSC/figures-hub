@@ -88,11 +88,17 @@ def _restricted(c, item, context):
                 or (not context and storage.meta(c, feed_composition._context_key(item['url']))))
 
 
+def _history_warning(c, item):
+    fingerprint = item.get('source_fingerprint')
+    values = (fingerprint,) if fingerprint else (None, '')
+    return any(storage.meta(c, 'photo-history-warning:' + digest(item['url'], value)) for value in values)
+
+
 def _history_hold(c, item, context, warnings):
     if context or item.get('photo_scope') != 'shared':
         return False
     url = item['url']
-    if not storage.meta(c, 'photo-history-warning:' + digest(url, item.get('source_fingerprint'))):
+    if not _history_warning(c, item):
         if warnings is None:
             warnings = historical_photos.warnings_by_url(c)
         if url not in warnings:
@@ -212,7 +218,9 @@ class Projection:
         self.excluded = {}
         self._attachments = {}
         self._posts = {}
-        self._legacy_permissions = {}
+        self._legacy_names = set()
+        self._legacy_permissions = None
+        self._warnings = warnings
         if not keys:
             return
         if reserved is None:
@@ -302,6 +310,11 @@ class Projection:
                 album.named_cast = named_cast
             self._assign(siblings)
             self._posts[url] = siblings
+            if old_row and not any(a.protected or a.conflict for a in siblings):
+                selected = {a.legacy for a in siblings if a.key in keys}
+                if selected == {False, True}:
+                    self._legacy_names.update(self._attachments[siblings[0].lot])
+        self._warnings = warnings
 
     def visible(self, album):
         """Filter copies in the same family without changing the original album or its journal key."""
@@ -461,14 +474,13 @@ def media_allowed(c, name, *, warnings=None):
 
 
 def _legacy_visible(projection, album):
-    """Check permissions once per post, including the individually assigned fallback."""
-    url = album.item['url']
-    if url not in projection._legacy_permissions:
+    """Check all participating posts once, only when rendering a legacy comparison."""
+    if projection._legacy_permissions is None:
         c = projection.connection
         folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-        allowed = allowed_frames(c, projection._attachments[album.lot])
-        projection._legacy_permissions[url] = {n for n in allowed if albums.cached(folder, n)}
-    return projection._legacy_permissions[url]
+        allowed = allowed_frames(c, projection._legacy_names, warnings=projection._warnings)
+        projection._legacy_permissions = {n for n in allowed if albums.cached(folder, n)}
+    return projection._legacy_permissions.intersection(projection._attachments[album.lot])
 
 
 def legacy_gallery(projection, sources):
@@ -501,7 +513,7 @@ def legacy_gallery(projection, sources):
                 or (a.owner and a.owner | a.common != set(original))
                 or (a.lot not in compared and a.assigned)
                 or any(label not in ('character', 'shared') for label in a.answer.get('labels', {}).values())
-                or storage.meta(c, 'photo-history-warning:' + digest(url, item.get('source_fingerprint')))):
+                or _history_warning(c, item)):
             return []
     verified = storage.meta(c, 'review-original-album:' + digest(url), {})
     if verified and (verified.get('fingerprint') != current.item.get('source_fingerprint')

@@ -8,12 +8,14 @@ import duplicate_review_live
 import duplicate_review_queue
 import families
 import forum
+import identity_merge
 import identity_text_learning
+from fh_web.hub import project
 import photo_clarification as photos
 import same_post_quotes
 import same_post_review as review
 import storage
-from domain import Item
+from domain import Item, digest
 from tests.test_same_post_identity import BASE, URL, offers
 
 
@@ -88,6 +90,32 @@ class Reconciliation(unittest.TestCase):
         self.assertFalse(owner)
         self.assertFalse([1 for a,b in combinations(self.keys,2) if tuple(sorted((a,b))) not in feedback])
 
+    def test_favorite_does_not_replay_siblings_after_a_real_price_update(self):
+        star = self.items[2]
+        with storage.db(self.path) as c:
+            c.execute('UPDATE editions SET favorite=(key=?)', (star['key'],))
+            extra = Item(**(BASE | offers()[1] | dict(url='https://vk.ru/wall-100_1', shop_id=10,
+                         source_fingerprint='second-channel'))).normalized()
+            storage.store_item(c, extra)
+            albums.attach(c, extra['lot'], self.files[:2])
+            topics, desired = forum.inventory(c)
+            for k, title in topics.items():
+                c.execute("INSERT INTO forum_topics(route,title,thread,state) VALUES(?,?,7,'ready')", (k, title))
+            snapshot = {k: e['d'] for k, e in forum._snapshot(desired[forum.FAVORITES, star['key']]).items()}
+            c.execute("""INSERT INTO forum_posts(route,family,state,root,snapshot)
+                         VALUES(?,?,'sent',32,?)""", (forum.FAVORITES, star['key'], json.dumps(snapshot)))
+        self.assertEqual(self.sweep(), 1)
+        with storage.db(self.path) as c:
+            self.assertIsNone(forum._plan(c))
+            for item, price in [(star, 22222), (extra, 23333), (star, star['price']), (extra, extra['price'])]:
+                c.execute("UPDATE listings SET value=json_set(value,'$.price',?) WHERE lot=?", (price, item['lot']))
+                kind, route, _, _, _, changed, previous, root = forum._plan(c)
+                self.assertEqual((kind, route, root), ('send', forum.FAVORITES, 32))
+                self.assertEqual([(e['d']['lot'],e['d']['price']) for e in changed.values()], [(item['lot'],price)])
+                previous.update({k: e['d'] for k,e in changed.items()})
+                c.execute("UPDATE forum_posts SET snapshot=? WHERE root=32", (json.dumps(previous),))
+                self.assertIsNone(forum._plan(c))
+
     def test_veto_revision_reservation_and_rollback(self):
         with patch('publication_review.reserved', return_value={self.keys[0]}):
             self.assertEqual(self.sweep(), 0)
@@ -104,6 +132,60 @@ class Reconciliation(unittest.TestCase):
             c.rollback()
         self.report.write_text('{"cases":[]}')
         self.assertEqual(self.sweep(), 0)
+
+    def test_purchased_options_are_not_one_quote_even_with_the_same_gallery(self):
+        for field, left, right in (('evidence', 'С подсветкой', 'Без подсветки'),
+                                   ('evidence', 'С открытыми глазами', 'С закрытыми глазами'),
+                                   ('evidence', 'Сидя', 'Стоя'),
+                                   ('tags', ['с подсветкой'], ['без подсветки'])):
+            with self.subTest(field=field, left=left):
+                with storage.db(self.path) as c:
+                    for item, value in zip(self.items, (left, right)):
+                        c.execute('UPDATE listings SET value=? WHERE lot=?',
+                                  (storage.dump(item | {field: value}), item['lot']))
+                self.assertEqual(self.sweep(), 0)
+                with storage.db(self.path, read_only=True) as c:
+                    self.assertEqual(c.execute('SELECT count(DISTINCT variant) FROM family_members').fetchone()[0], 3)
+                    self.assertFalse(list(same_post_quotes.current(c)))
+
+    def test_original_gallery_evidence_is_required(self):
+        for scenario in ('unknown', 'legacy', 'short', 'warning'):
+            with self.subTest(scenario=scenario):
+                with storage.db(self.path) as c:
+                    for i, item in enumerate(self.items):
+                        count = (0 if scenario == 'unknown' else 6 if scenario == 'legacy' and i == 0
+                                 else 0 if scenario == 'legacy' else item.get('source_photo_count'))
+                        c.execute('UPDATE listings SET value=? WHERE lot=?',
+                                  (storage.dump(dict(item, source_photo_count=count)), item['lot']))
+                        albums.attach(c, item['lot'], self.files[:2] if scenario == 'unknown' else self.files)
+                    c.execute("DELETE FROM metadata WHERE key GLOB 'review-original-album:*'")
+                    if scenario == 'short':
+                        storage.remember(c, 'review-original-album:'+digest(URL), dict(
+                            fingerprint='fingerprint', version='', files=self.files[:3]))
+                    if scenario == 'warning':
+                        storage.remember(c, 'photo-history-warning:'+digest(URL, ''), True)
+                self.assertEqual(self.sweep(), 0)
+
+    def test_group_does_not_promote_shared_frames_and_restriction_revokes_album(self):
+        def trusted():
+            editions, _ = identity_merge.read_snapshot(self.path)
+            return sum(len(e.trusted) for e in editions.values())
+        self.assertEqual(trusted(), 0)
+        self.assertEqual(self.sweep(), 1)
+        self.assertEqual(trusted(), 0)
+        with storage.db(self.path) as c:
+            grants = {}
+            project(storage.library(c), grants)
+            self.assertEqual(len(grants), 6)
+            self.assertEqual(len(same_post_quotes.archived(c, self.manifest['cases'])), 3)
+            storage.remember(c, 'feed-composition:case', dict(url=URL, fingerprint='post',
+                source_fingerprint='fingerprint', complete=False, separate_products=True, category_restriction=True))
+            self.assertFalse(photos.allowed_frames(c, self.files))
+            self.assertFalse(same_post_quotes.archived(c, self.manifest['cases']))
+            grants = {}
+            project(storage.library(c), grants)
+            self.assertFalse(grants)
+        self.assertEqual(trusted(), 0)
 
     def test_partial_assignment_cannot_merge_the_post(self):
         with storage.db(self.path) as c:

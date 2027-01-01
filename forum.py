@@ -383,8 +383,14 @@ def _existing_favorite(c, family, post, item):
     # A merge can expose another stored quote to an already delivered star.
     # Never silence a later price change or another Telegram root.
     baseline = s.meta(c, 'same-post-favorite:'+family, {})
-    return (baseline.get('root') == post['root'] and baseline.get('snapshot') == post['snapshot']
-            and baseline.get('offers', {}).get(item['lot']) == legacy.offer_signature(item))
+    if (baseline.get('root') != post['root']
+            or baseline.get('offers', {}).get(item['lot']) != legacy.offer_signature(item)):
+        return False
+    # Each seller advances independently. Once this slot has a new delivered
+    # price, a return to its original price is a genuine update as well.
+    key = baseline['variant'] + '|' + legacy.seller(item)
+    saved = json.loads(post['snapshot']).get(key)
+    return baseline['previous'].get(key) == (legacy.offer_signature(saved) if saved else None)
 
 
 def _plan(c):

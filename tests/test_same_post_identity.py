@@ -120,6 +120,40 @@ class SamePostTests(TestCase):
                 self.c.execute('ROLLBACK TO changed')
                 self.c.execute('RELEASE changed')
 
+    def test_reject_implicit_appearance_and_accessory_options(self):
+        pairs = (
+            ('С подсветкой', 'Без подсветки'), ('С открытыми глазами', 'С закрытыми глазами'),
+            ('Сидя', 'Стоя'), ('С открыткой', 'Без открытки'), ('Фигурка', 'Фигурка с гобеленом'),
+            ('Без связывания', 'Со связанными руками'), ('С чёлкой', 'Без чёлки'),
+            ('Стеклянные глаза', 'Глаза-декали'), ('Открытые глаза', 'Закрытые глаза'),
+            ('Босая', 'В чулках'), ('TF Edition', 'Simple Edition'), ('Transparent', 'Electroplating'),
+            ('Светлые волосы', 'Тёмные волосы'), ('С подсветкой', 'Подсветка не включена'),
+        )
+        for left, right in pairs:
+            with self.subTest(left=left, right=right):
+                self.c.execute('SAVEPOINT variants')
+                self.change(0, evidence=left)
+                self.change(1, evidence=right)
+                self.assertEqual(identity.inspect(self.c, URL), (None, 'option'))
+                self.c.execute('ROLLBACK TO variants')
+                self.c.execute('RELEASE variants')
+        self.change(0, tags=['с подсветкой'])
+        self.change(1, tags=['без подсветки'])
+        self.assertEqual(identity.inspect(self.c, URL), (None, 'option'))
+
+    def test_option_markers_in_original_post_and_title(self):
+        for text in ('Можно выбрать фигурку с подсветкой или без неё.', 'Вторая поза — сидя.',
+                     'Подсветка не предусмотрена.', 'Выбор глаз: открытые или закрытые.'):
+            with self.subTest(text=text):
+                self.c.execute('SAVEPOINT variants')
+                for i in range(3):
+                    self.change(i, source_fingerprint=digest(text), source_text=text)
+                self.assertEqual(identity.inspect(self.c, URL), (None, 'option'))
+                self.c.execute('ROLLBACK TO variants')
+                self.c.execute('RELEASE variants')
+        self.change(2, name='Mira — с открытыми глазами')
+        self.assertEqual(identity.inspect(self.c, URL), (None, 'option'))
+
     def test_identical_terms_and_complete_album_without_a_legacy_row(self):
         for i in range(3):
             self.change(i, source_fingerprint='fingerprint', scale='1/4', production='studio', condition='new',
@@ -170,6 +204,32 @@ class SamePostTests(TestCase):
         self.assertIsNotNone(identity.plan(self.c, URL))
         (self.folder/'media'/self.files[0]).write_bytes(b'changed')
         self.assertIsNone(identity.plan(self.c, URL))
+
+    def test_current_album_requires_a_confirmed_count_and_matching_original(self):
+        c = self.c
+        key = 'review-original-album:'+digest(URL)
+        original = dict(fingerprint='fingerprint', version='', files=sorted(self.files))
+        storage.remember(c, key, original)
+        self.assertIsNotNone(identity.plan(c, URL))
+        for fields in (dict(files=self.files[:3]), dict(version='stale'), dict(fingerprint='old'),
+                       dict(files=self.files+[self.files[0]])):
+            with self.subTest(fields=fields):
+                storage.remember(c, key, original | fields)
+                self.assertEqual(identity.inspect(c, URL), (None, 'album'))
+        c.execute('DELETE FROM metadata WHERE key=?', (key,))
+        for fingerprint in ('', 'fingerprint'):
+            key = 'photo-history-warning:'+digest(URL, fingerprint)
+            storage.remember(c, key, True)
+            self.assertEqual(identity.inspect(c, URL), (None, 'album'))
+            c.execute('DELETE FROM metadata WHERE key=?', (key,))
+        self.change(2, source_photo_count=0)
+        self.assertEqual(identity.inspect(c, URL), (None, 'album'))
+        self.change(0, source_photo_count=len(self.files))
+        self.assertEqual(identity.inspect(c, URL), (None, 'album'))
+        self.change(0, source_photo_count=0)
+        for d in self.items:
+            albums.attach(c, d['lot'], self.files[:2])
+        self.assertEqual(identity.inspect(c, URL), (None, 'album'))
 
     def test_vendor_alias_requires_one_registered_owner_of_the_channel(self):
         c = self.c

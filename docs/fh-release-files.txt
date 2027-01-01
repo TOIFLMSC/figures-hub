@@ -77,7 +77,6 @@ pilot_answers.py
 private_config.py
 public_media.py
 publication_gallery.py
-same_post_quotes.py
 qr_auth.py
 repost_composition.py
 reposts.py
@@ -85,6 +84,7 @@ requirements.txt
 review_media.py
 review_priority.py
 sale_policy.py
+same_post_quotes.py
 sample.py
 schedule.py
 sfw_media.py

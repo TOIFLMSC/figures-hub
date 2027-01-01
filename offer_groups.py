@@ -110,6 +110,8 @@ def annotate_repeats(c,groups):
         primary = offers[proof['primary']]
         if not primary.get('photos') and any(d.get('photos') for d in members):
             continue
+        if not primary.get('photos'):
+            primary['publication_photos'] = ['/api/media/'+n for n in proof['files']]
         for item in members:
             item['confirmed_quote_member'] = True
         _attach(primary, members)

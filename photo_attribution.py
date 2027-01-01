@@ -78,6 +78,10 @@ def _current(c, items, *, delivery=False):
     # impersonate a portrait when the common publication has been grouped.
     import publication_gallery
     answered_sources.update(p['source'] for p in publication_gallery.records(c))
+    # Several aliases becoming one variant must never promote a common
+    # album to portrait evidence, even after its display proof expires.
+    import same_post_quotes
+    answered_sources.update(p['url'] for p in same_post_quotes.records(c))
     holds = {k.split(':',1)[1] for k, in c.execute(
         "SELECT key FROM metadata WHERE key GLOB 'photo-history-warning:*'")}
     items = list(items)

@@ -14,6 +14,7 @@ import feed_queue
 import local_extract
 import nsfw_policy
 import photo_clarification
+import review_media
 import sale_policy
 import storage
 import vk_dataset
@@ -28,6 +29,13 @@ _OPTION = re.compile(r'\b(?:верси\w*|вариант\w*|комплектац
                      r'син\w*|розов\w*|цвет\w*|version|ver|edition|type|deluxe|standard|'
                      r'regular|bonus|exclusive|dx|ex|summer|winter|red|blue|black|white|'
                      r'pink|green|bundle|set|bust|dress|outfit|variant|color)\b')
+_APPEARANCE = re.compile(
+    r'\b(?:подсвет\w*|светодиод\w*|глаз\w*|декал\w*|челк\w*|волос\w*|связыван\w*|'
+    r'связанн\w* рук\w*|бос\w*|чулк\w*|колгот\w*|гобелен\w*|открытк\w*|'
+    r'сидя|стоя|сидящ\w*|стоящ\w*|поз[аыауе]|плать\w*|наряд\w*|накидк\w*|облик\w*|'
+    r'белье|купальник\w*|костюм\w*|пеньюар\w*|шикиши|рубашк\w*|'
+    r'transparent|electroplating|eyes?|hair|led|lighting|light up|sitting|seated|standing|'
+    r'pose|stockings?|pantyhose|shirt|legs?|base)\b')
 _RELEASE = re.compile(r'\b(?:'+vk_dataset._RELEASE_Q+r'\s*[-–—]\s*)?'+vk_dataset._RELEASE_Q+
                       r'\s*(?:квартал(?:ах|е)?|кв\.?|quarter|q)\s*20\d{2}\b', re.I)
 _MONEY = re.compile(r'(?<!\d)(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*'
@@ -99,10 +107,10 @@ def _one_option(items):
            or preorder_bonus(d) for d in items):
         return False
     for d in items:
-        text = sale_policy.text_of(d)
-        if (_OPTION.search(norm(text)) or any(feed_composition.SEPARATE_PRODUCTS.search(norm(line))
-                                             for line in text.splitlines())
-                or sale_policy.FIGURE_SET.search(text)):
+        text = '\n'.join((sale_policy.text_of(d), d.get('source_text') or ''))
+        words = norm(text)
+        if (_OPTION.search(words) or _APPEARANCE.search(words) or sale_policy.FIGURE_SET.search(text)
+                or any(feed_composition.SEPARATE_PRODUCTS.search(norm(line)) for line in text.splitlines())):
             return False
         if any(re.fullmatch(r'[a-dа-г]', norm(tag)) for tag in d.get('tags', ())):
             return False
@@ -188,9 +196,21 @@ def _album(c, items, rows):
             or any(not isinstance(name, str) or not albums.FILE.fullmatch(name) for name in files)
             or len({name.split('.')[0] for name in files}) != len(files)):
         return None
+    current = [d for d in items if d.get('source_fingerprint') and d.get('source_photo_count') == len(files)]
+    if not current:
+        return None
+    url = items[0]['url']
+    original = storage.meta(c, 'review-original-album:'+digest(url))
+    if original is not None:
+        # The original record stores sorted names, while every attached album must retain its order.
+        if (original.get('fingerprint') != current[0]['source_fingerprint']
+                or original.get('version') != review_media.feed_version(c, current[0])
+                or sorted(original.get('files') or []) != sorted(files)):
+            return None
     for d, row in zip(items, rows):
         if (json.loads(row['files'] or '[]') != files or d.get('source_photo_count') not in (None, 0, len(files))
-                or d.get('gallery_source') not in (None, '', d['url'])):
+                or d.get('gallery_source') not in (None, '', url)
+                or storage.meta(c, 'photo-history-warning:'+digest(url, d.get('source_fingerprint')))):
             return None
         remote = d.get('gallery_urls') or []
         cache = d.get('gallery_cache') or {}

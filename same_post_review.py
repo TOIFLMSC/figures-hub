@@ -11,6 +11,7 @@ import identity_merge
 import notifications
 import photo_clarification as photos
 import publication_family
+import publication_gallery
 import publication_review
 import same_post_identity
 import same_post_quotes
@@ -114,10 +115,16 @@ def apply(c, manifest, url, plan):
         if post and post['state'] == 'sent' and post['root']:
             existing = {d['lot']: notifications.offer_signature(edition_checks.annotate(d)) for d in offers
                         if families[d['key']] not in starred}
+            previous = {k: notifications.offer_signature(v) for k,v in json.loads(post['snapshot']).items()}
+            variant = c.execute('SELECT variant FROM family_members WHERE edition=?', (keys[0],)).fetchone()[0]
             storage.remember(c, 'same-post-favorite:'+family, dict(
-                root=post['root'], snapshot=post['snapshot'], offers=existing))
-    storage.remember(c, 'same-post-quote:'+digest(url), dict(url=url, keys=keys, lots=plan['lots'],
-        primary=primary, family=family, revision=plan['revision'], stamp=same_post_quotes.stamp(c, url)))
+                root=post['root'], variant=variant, previous=previous, offers=existing))
+    proof = dict(url=url, keys=keys, lots=plan['lots'], files=plan['files'],
+                 fingerprint=plan['fingerprint'], primary=primary, family=family,
+                 revision=plan['revision'], stamp=same_post_quotes.stamp(c, url))
+    proof['latest'] = same_post_quotes.latest(c, url)
+    proof['composition'] = publication_gallery.compositions(c, {url: proof})[url]
+    storage.remember(c, 'same-post-quote:'+digest(url), proof)
     return family
 
 
@@ -125,14 +132,21 @@ def sweep(database, manifest):
     path = Path(database).resolve().with_name('duplicate-review-current.json')
     with storage.db(database, read_only=True) as c:
         pending = list(proposals(c, manifest))
+    if not pending:
+        return 0
+    # The manifest can be tens of MB. Parse it once outside the write lock.
+    from duplicate_review_live import Review
+    stamp = Review._file_stamp(path)
+    if not stamp or json.loads(path.read_bytes()) != manifest:
+        return 0
     done = 0
     for url, plan in pending:
         try:
             with forum._guard, storage.db(database) as c:
-                if not path.is_file() or json.loads(path.read_bytes()) != manifest:
+                if stamp != Review._file_stamp(path):
                     break
                 apply(c, manifest, url, plan)
-                if not path.is_file() or json.loads(path.read_bytes()) != manifest:
+                if stamp != Review._file_stamp(path):
                     raise ValueError('Обновилась очередь.')
             done += 1
         except ValueError:

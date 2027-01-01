@@ -2,12 +2,17 @@
 import json
 
 from domain import digest
-import review_media
+import feed_queue
 
 
 def records(c):
     for value, in c.execute("SELECT value FROM metadata WHERE key GLOB 'same-post-quote:*'"):
         yield json.loads(value)
+
+
+def latest(c, url):
+    from storage import meta
+    return meta(c, feed_queue.latest_key(dict(url=url)))
 
 
 def stamp(c, url):
@@ -16,16 +21,28 @@ def stamp(c, url):
           FROM listings l JOIN family_members m ON l.edition=m.edition
           LEFT JOIN albums a ON l.lot=a.lot
           WHERE json_extract(l.value,'$.url')=? ORDER BY l.lot""", (url,))
-    return digest(json.dumps([(json.loads(raw), files, family, variant, manual,
-                               review_media.feed_version(c, json.loads(raw)))
-                              for raw, files, family, variant, manual in rows],
-                             sort_keys=True, ensure_ascii=False))
+    from storage import meta
+    state = [tuple(row) for row in rows]
+    state.append(meta(c, 'review-original-album:'+digest(url)))
+    return digest(json.dumps(state, sort_keys=True, ensure_ascii=False))
 
 
 def current(c):
-    for proof in records(c):
-        if stamp(c, proof['url']) == proof['stamp']:
-            yield proof
+    import publication_gallery
+    from photo_clarification import allowed_frames
+    from storage import meta
+
+    proofs = {p['url']: p for p in records(c) if p['latest'] == latest(c, p['url'])
+              and p['stamp'] == stamp(c, p['url'])}
+    if not proofs:
+        return
+    reports = publication_gallery.compositions(c, proofs)
+    allowed = allowed_frames(c, {n for p in proofs.values() for n in p['files']})
+    for url, p in proofs.items():
+        if (p['composition'] == reports[url] and allowed.issuperset(p['files'])
+                and not any(meta(c, 'photo-history-warning:'+digest(url, fp))
+                            for fp in (None, '', p['fingerprint']))):
+            yield p
 
 
 def archived(c, cases):

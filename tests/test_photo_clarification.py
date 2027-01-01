@@ -814,6 +814,58 @@ class PhotoTests(TestCase):
         self.assertNotIn(self.files[0], html)
         self.assertIn('Общий альбом не подтверждён', html)
 
+    def test_legacy_permissions_are_batched_once_for_requested_pairs_only(self):
+        self.legacy_pair()
+        with storage.db(self.path) as c:
+            pairs = [self.keys]
+            files = [self.files]
+            for i in (1, 2):
+                image = BytesIO()
+                Image.new('RGB', (80, 80), (10, 20, i)).save(image, 'PNG')
+                frames = [*self.files[:5], albums.cache(self.folder, image.getvalue())]
+                files.append(frames)
+                keys = []
+                for suffix, fingerprint in [('new', self.fingerprint), ('old', '')]:
+                    key = f'{suffix}{i}'
+                    item = dict(self.a, lot=key, key=key, source_fingerprint=fingerprint,
+                                 url=f'{self.source}/{100+i}', source_photo_count=6)
+                    c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                              (key, key, storage.dump(item)))
+                    albums.attach(c, key, frames)
+                    keys.append(key)
+                pairs.append(keys)
+            warnings = {}
+            with patch.object(photo_clarification, 'allowed_frames', wraps=photo_clarification.allowed_frames) as check, \
+                    patch.object(historical_photos, 'warnings_by_url', wraps=historical_photos.warnings_by_url) as history:
+                projection = photo_clarification.Projection(c, set(pairs[0]+pairs[1]+[pairs[2][0]]), warnings=warnings)
+                for keys, expected in zip(pairs[:2], files):
+                    step = photo_clarification.project(projection, dict(keys=keys))
+                    self.assertEqual(step['gallery'], expected)
+                check.assert_called_once()
+                self.assertEqual(set(check.call_args.args[1]), set(files[0]+files[1]))
+                self.assertIs(check.call_args.kwargs['warnings'], warnings)
+                history.assert_not_called()
+                check.reset_mock()
+                narrow = photo_clarification.Projection(c, self.keys)
+                self.assertEqual(photo_clarification.project(narrow, self.spec)['gallery'], self.files)
+                check.assert_called_once()
+                self.assertEqual(set(check.call_args.args[1]), set(self.files))
+                history.assert_called_once()
+
+    def test_legacy_history_warning_matches_both_empty_fingerprint_encodings(self):
+        self.legacy_pair()
+        with storage.db(self.path) as c:
+            for stored, marker in ((None, ''), ('', None)):
+                with self.subTest(stored=stored, marker=marker):
+                    c.execute("UPDATE listings SET value=json_set(value,'$.source_fingerprint',?) WHERE lot=?",
+                              (stored, self.b['lot']))
+                    key = 'photo-history-warning:' + digest(self.url, marker)
+                    storage.remember(c, key, True)
+                    projection = photo_clarification.Projection(c, self.keys)
+                    step = photo_clarification.project(projection, self.spec)
+                    self.assertNotIn('gallery', step)
+                    c.execute('DELETE FROM metadata WHERE key=?', (key,))
+
     def test_legacy_album_does_not_change_blind_sample(self):
         self.legacy_pair()
         self.control()
