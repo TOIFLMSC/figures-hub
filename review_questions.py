@@ -1,6 +1,7 @@
 """Read-only projection of the existing review journals, within one SQLite snapshot."""
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 import json
 
@@ -8,6 +9,8 @@ import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
 import choice_offers
 import choice_review
+import families
+import historical_photos
 import manual_review
 import nightly_review as nightly
 import photo_clarification
@@ -186,15 +189,18 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
     if len(specs) != len(manifest['cases']):
         raise ValueError('Повторяется идентификатор сравнения.')
     saved = answers(c)
-    scope_keys = None
+    if warnings is None:
+        warnings = historical_photos.WarningSources(c)
     if photo_case is not None:
         # Photo answers are identity-only. Keep the complete identity graph for
         # signed component evidence, manual neighbours and shared blind controls.
         specs = {cid: spec for cid, spec in specs.items() if spec.get('kind') != 'nsfw'}
-        scope_keys = {k for cid, spec in specs.items() if not spec.get('superseded')
-                      and saved.get(cid, {}).get('status') != 'applied' for k in spec.get('keys', ())}
+    scope_keys = {k for cid, spec in specs.items() if not spec.get('superseded')
+                  and spec.get('kind') != 'nsfw'
+                  and (photo_case is None or saved.get(cid, {}).get('status') != 'applied')
+                  for k in spec.get('keys', ())}
     priorities = queue.ReviewPriorities(c, scope_keys=scope_keys)
-    index.archived = queue.archived_cases(c, specs.values(), priorities)
+    index.archived = queue.archived_cases(c, specs.values(), priorities, warnings=warnings)
     for cid, spec in specs.items():
         category = spec.get('kind') == 'nsfw'
         question = index.questions[cid] = dict(id=cid, kind='nsfw' if category else 'identity',
@@ -218,9 +224,11 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
     manual = {}
     if photo_case is None or photo_case in records:
         manual = manual_review.current(c, specs, held, reviews, answered=saved, priorities=priorities,
-                                       only=photo_case)
+                                       only=photo_case, archived=index.archived)
     selected = specs if photo_case is None else {cid: s for cid, s in specs.items() if cid == photo_case}
-    ordinary = manual_review.ordinary(c, selected, held | saved.keys() | records.keys(), reviews, priorities)
+    ordinary = manual_review.ordinary(c, selected, held | saved.keys() | records.keys(), reviews, priorities,
+                                      archived=index.archived)
+    separations = cache(lambda: families.separations(c))
     needed = index.comparisons
     if photo_case is not None:
         needed = needed.intersection({photo_case, *controls})
@@ -334,7 +342,7 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
         if (rid is not None and spec.get('media_revision') and clarified
                 and _uses_source(row, clarified)):
             folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-            if queue.category_media(c, row, folder)[2] != spec['media_revision']:
+            if queue.category_media(c, row, folder, warnings=warnings)[2] != spec['media_revision']:
                 _status(question, 'recovery', 'worker', 'Изменилась привязка фотографий.',
                         'Обработчик', 'Обновить фотографии перед сверкой категории.')
                 continue
@@ -344,7 +352,7 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
             evidence = [evidence, photos['proof'], photos['step'], photos['basis']]
         if (photo_case is None and rid is None and allow_suggestions
                 and (not photos or photos['step'] == 'comparison')):
-            proposal = choice_offers.candidate(c, question['keys'])
+            proposal = choice_offers.candidate(c, question['keys'], separations=separations)
             if proposal and choice_review.compatible([album for key in question['keys']
                                                        for album in projection.by_key[key]]):
                 question['choice_revision'] = proposal['revision']

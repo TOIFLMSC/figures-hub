@@ -1,0 +1,152 @@
+"""Reconcile an unlabelled copy with one line of a verified seller price list."""
+import json
+import re
+
+import albums
+from domain import Item, digest, norm
+import edition_checks
+import feed_composition
+import feed_queue
+import local_extract
+import nsfw_policy
+import same_post_identity as identity
+import same_post_options
+import storage
+import stores
+import variant_prices as prices
+
+
+def _source(c, url, items, fingerprint, text):
+    source = next((d['source_url'] for d in items if d.get('source_url')), '')
+    post = dict(url=url, source=source, text=text)
+    latest = storage.meta(c, feed_queue.latest_key(post))
+    reports = [json.loads(row[0]) for row in c.execute("""
+        SELECT value FROM metadata WHERE key GLOB 'feed-composition:*'
+        AND json_extract(value,'$.url')=?""", (url,))]
+    if (not source or storage.meta(c, feed_composition._context_key(url))
+            or storage.meta(c, 'feed-composition-mixed:'+digest(url, fingerprint))):
+        return None
+    if reports:
+        active = [r for r in reports if r.get('fingerprint') == latest]
+        if len(active) != 1:
+            return None
+        r = active[0]
+        if (r.get('source_fingerprint') != fingerprint or r.get('source') != source
+                or r.get('complete') is not True or r.get('verified_variants') is not True
+                or r.get('last_attempt') or r.get('unresolved_revision') or r.get('products')
+                or r.get('mixed_reason') or r.get('separate_products') is not False
+                or feed_composition.has_category_restriction(r)):
+            return None
+        table = r.get('variant_prices')
+        if not table or len(r['offers']) != len(table):
+            return None
+        for d in items:
+            if not d.get('variant'):
+                if digest(storage.dump(d)) not in r.get('variant_headings', []):
+                    return None
+            elif not any(feed_composition._quote(d) == feed_composition._quote(o)
+                         and all(d.get(k) == o.get(k) for k in ('maker','name','character','franchise','scale'))
+                         for o in r['offers']):
+                return None
+        return table, latest, r
+    # For the historical audit the caller supplies the seller's exact original.
+    # Do not infer a lost heading from the shortened notes on the listing.
+    if not text or digest(text) != fingerprint or not all(prices.matches(text, d) for d in items):
+        return None
+    report = local_extract.offer_coverage(post, [d for d in items if d.get('variant')])
+    if report.get('variant_prices') and not nsfw_policy.explicit_age_conflict(dict(nsfw_reason=text)):
+        return report['variant_prices'], latest, None
+
+
+def _legacy_terms(c, heading, named, table):
+    # Only the explicitly marked alternative price is independent of this quote.
+    other = [amount for amount in table.values() if amount != named['price']]
+    evidence = heading.get('evidence', '')
+    if len(other) == 1:
+        evidence, count = re.subn(r'(?i)\bдругая комплектация\s*[—:-]\s*'+str(other[0])+
+                                  r'\s*₽(?=\.|$)', '', evidence)
+        if not heading.get('source_fingerprint') and count != 1:
+            return False
+    if (heading.get('model_family') or heading.get('photo_scope') or
+            same_post_options.possible(' '.join([evidence, *heading.get('tags', [])]))):
+        return False
+    return identity._terms(c, [dict(heading, evidence=evidence), named])
+
+
+def _recover(c, text, named, table):
+    post = dict(text=text, url=named['url'], source=named['source_url'])
+    recovered = local_extract.versioned_preorder(post, named)
+    if len(recovered) != len(table) or len(recovered) != 2:
+        return None
+    raw = nsfw_policy.apply_source_prior(c, recovered[1], post)
+    if (not nsfw_policy.confirmed(raw) or raw.get('nsfw_status') != named.get('nsfw_status')
+            or storage.meta(c, 'nsfw:review:'+nsfw_policy.identity(raw))):
+        return None
+    new = Item.model_validate(stores.prepare(raw, storage.rows(c,'shops'))).normalized()
+    if (new.get('shop_id') != named['shop_id'] or new['price'] != table.get(new['variant'])
+            or c.execute('SELECT 1 FROM editions WHERE key=?', (new['key'],)).fetchone()
+            or c.execute('SELECT 1 FROM listings WHERE lot=?', (new['lot'],)).fetchone()):
+        return None
+    return new
+
+
+def plan(c, url, text=''):
+    if not (albums.POST.fullmatch(url) or identity._POST.fullmatch(url)):
+        return None
+    rows = [dict(r) for r in c.execute("""SELECT l.lot,l.edition,l.value,a.files,m.family,m.variant,
+            m.manual,e.manual AS saved,e.favorite,i.confirmed
+        FROM listings l JOIN family_members m ON m.edition=l.edition
+        JOIN editions e ON e.key=l.edition LEFT JOIN albums a ON a.lot=l.lot
+        LEFT JOIN duplicate_identity i ON i.edition=l.edition
+        WHERE json_extract(l.value,'$.url')=? ORDER BY l.lot""", (url,))]
+    if len(rows) not in (2,3) or len({r['family'] for r in rows}) < 2:
+        return None
+    items = [json.loads(r['value']) for r in rows]
+    unnamed = [d for d in items if not d.get('variant')]
+    named = [d for d in items if d.get('variant')]
+    if len(unnamed) != 1 or len({d['key'] for d in items}) != len(items):
+        return None
+    heading = unnamed[0]
+    fingerprint = named[0].get('source_fingerprint')
+    if (not fingerprint or any(d.get('source_fingerprint') != fingerprint for d in named)
+            or any((d['key'], d['lot']) != (r['edition'], r['lot']) or not r['variant']
+                   or d.get('source_fingerprint') not in (None, '', fingerprint)
+                   or d.get('status') != 'preorder' or d.get('currency') != 'RUB' or d.get('deposit') is not None
+                   or d.get('defects') or d.get('jan') or d.get('sku') or local_extract.article_codes(d)
+                   or d.get('identity_ambiguous') or d.get('source_disabled') or d.get('source_superseded')
+                   or d.get('source_replaced') or d.get('nsfw_status') not in ('adult','excluded')
+                   or bool(d.get('nsfw')) != (d['nsfw_status'] == 'adult')
+                   or edition_checks.category_differs(named[0], d) for d,r in zip(items,rows))):
+        return None
+    source = _source(c, url, items, fingerprint, text)
+    if not source:
+        return None
+    table = source[0]
+    if len(table) != 2 or len(set(table.values())) != 2:
+        return None
+    labels = [prices.resolve(table, d['price'], d['currency']) for d in named]
+    if (not all(labels) or len(set(labels)) != len(named) or
+            any(not prices.equivalent(d['variant'], label) for d,label in zip(named, labels))):
+        return None
+    target = prices.resolve(table, heading.get('price'), heading['currency'])
+    if target not in labels:
+        return None
+    primary = named[labels.index(target)]
+    if (not _legacy_terms(c, heading, primary, table) or identity._protected(c,items,rows,fingerprint)
+            or any(d.get('shop_id') != primary['shop_id'] or d.get('date') != primary['date'] for d in items)):
+        return None
+    files = identity._album(c, items, rows)
+    if not files:
+        return None
+    extra = None
+    if len(named) < len(table):
+        if source[2] or not text:
+            return None
+        extra = _recover(c, text, primary, table)
+        if not extra:
+            return None
+    return dict(keys=sorted(d['key'] for d in items), lots=sorted(d['lot'] for d in items),
+                pair=[heading['key'],primary['key']], repeated=[heading['lot'],primary['lot']],
+                primary=primary['lot'], extra=extra, fingerprint=fingerprint, files=files,
+                title=primary['model_family'], revision=digest('seller-table-v1',
+                json.dumps([source, rows, table, extra], ensure_ascii=False, sort_keys=True)))

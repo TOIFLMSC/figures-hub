@@ -144,7 +144,7 @@ def _protected(c, item, family):
     return any(get(c, prefix+key) for prefix in ('nsfw:veto:', 'nsfw:conflict:', 'nsfw:feedback:', 'nsfw:model-feedback:'))
 
 
-def candidate(c, keys):
+def candidate(c, keys, *, separations=None):
     """Read-only proposal for a review action, bound to the current two saved lots."""
     keys = list(keys)
     if len(keys) != 2 or not all(isinstance(k, str) and k for k in keys) or keys[0] == keys[1]:
@@ -160,7 +160,7 @@ def candidate(c, keys):
     roots = {row['family'] for row in rows}
     if (len(roots) != 2 or len({row['variant'] for row in rows}) != 2
             or any(row['manual'] or not row['lot'] or families.resolve(c, row['family']) != row['family']
-                   for row in rows) or families.separation_reason(c, roots)):
+                   for row in rows)):
         return
     items = [json.loads(row['value']) for row in rows]
     if any(d.get('key') != row['edition'] or d.get('lot') != row['lot'] or not d.get('character')
@@ -169,7 +169,7 @@ def candidate(c, keys):
     if not _compatible(*items):
         return
     result = _labels(*items) or _labels(*reversed(items))
-    if not result:
+    if not result or families.separation_reason(c, roots, snapshot=separations):
         return
     if c.execute('''SELECT 1 FROM duplicate_feedback WHERE left_key IN (?,?) AND right_key IN (?,?)''',
                  keys+keys).fetchone():

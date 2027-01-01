@@ -27,7 +27,7 @@ def stamp(c, url):
     return digest(json.dumps(state, sort_keys=True, ensure_ascii=False))
 
 
-def current(c):
+def current(c, *, warnings=None):
     import publication_gallery
     from photo_clarification import allowed_frames
     from storage import meta
@@ -37,7 +37,7 @@ def current(c):
     if not proofs:
         return
     reports = publication_gallery.compositions(c, proofs)
-    allowed = allowed_frames(c, {n for p in proofs.values() for n in p['files']})
+    allowed = allowed_frames(c, {n for p in proofs.values() for n in p['files']}, warnings=warnings)
     for url, p in proofs.items():
         if (p['composition'] == reports[url] and allowed.issuperset(p['files'])
                 and not any(meta(c, 'photo-history-warning:'+digest(url, fp))
@@ -45,8 +45,8 @@ def current(c):
             yield p
 
 
-def archived(c, cases):
-    groups = {key: p['url'] for p in current(c) for key in p['keys']}
+def archived(c, cases, *, warnings=None):
+    groups = {key: p['url'] for p in current(c, warnings=warnings) for key in p['keys']}
     result = set()
     for case in cases:
         keys = set(case.get('keys', ()))

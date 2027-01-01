@@ -347,6 +347,14 @@ def stage(c, post, offers, targets):
     report['separate_products'] = bool(SEPARATE_PRODUCTS.search(norm(post['text'])))
     import same_post_options
     report['possible_options'] = same_post_options.possible(post['text'])
+    if report.get('variant_prices') and not report.get('last_attempt'):
+        import variant_prices
+        # The full caption is available here only. Bind eligible legacy
+        # headings to their exact existing bytes, never to a URL alone.
+        report['variant_headings'] = sorted(digest(s.dump(d)) for d in (
+            json.loads(row[0]) for row in c.execute(
+                "SELECT value FROM listings WHERE json_extract(value,'$.url')=?", (post['url'],)))
+            if not d.get('variant') and variant_prices.matches(post['text'], d))
     s.remember(c, _key(post), report)
     if report.get('mixed_reason'):
         s.remember(c, _context_key(post['url']), _key(post))

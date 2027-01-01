@@ -388,7 +388,10 @@ def _existing_favorite(c, family, post, item):
         return False
     # Each seller advances independently. Once this slot has a new delivered
     # price, a return to its original price is a genuine update as well.
-    key = baseline['variant'] + '|' + legacy.seller(item)
+    variant = baseline.get('variants', {}).get(item['lot'], baseline.get('variant'))
+    if not variant:
+        return False
+    key = variant + '|' + legacy.seller(item)
     saved = json.loads(post['snapshot']).get(key)
     return baseline['previous'].get(key) == (legacy.offer_signature(saved) if saved else None)
 

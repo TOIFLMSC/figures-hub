@@ -1,7 +1,8 @@
 """Conservative parsing of structured seller cards. Ambiguous posts remain for review."""
 import re
-from domain import canonical_scale, digest, dispatch_origin, norm
+from domain import canonical_scale, digest, dispatch_origin, norm, preorder_bonus
 import sale_policy
+import variant_prices
 
 
 def _field(text,labels):
@@ -883,11 +884,80 @@ def matched_products(post, report, offers):
             or (bundle and _set_match(post, products, bundle, item))]
 
 
+def _clothing_terms(item, label, route):
+    """Do not reinterpret a deposit, a second route, or a conflicting price as this quote."""
+    text = sale_policy.text_of(item)
+    origins = {v.casefold() for v in re.findall(r'\bиз\s+(китая|тайваня|японии)\b', text, re.I)}
+    if origins and origins != {route.split()[2].casefold()}:
+        return False
+    if re.search(r'\b(?:депозит|аванс|задаток|предоплата)\s*[:—–-]?\s*\d', text, re.I):
+        return False
+    for match in sale_policy.PRICE.finditer(text):
+        if _money(match[0]) != (item['price'], item['currency']):
+            return False
+    return variant_prices.equivalent(item.get('variant') or label, label)
+
+
+def _clothing_coverage(post, offers, rejected, restricted_spans):
+    """A two-price clothing table with a single common seller and no accessory-only row."""
+    text = post.get('text') or ''
+    prices, route = variant_prices.clothing_table(text)
+    if not prices:
+        return None
+    import nsfw_policy
+    blocks = [_block(label, {'price': [f'{amount} RUB'], 'route': [route]}, 'variant')
+              for label, amount in prices.items()]
+    report = dict(complete=False, verified_variants=False, blocks=blocks,
+                  reason='Не подтверждены состав или условия предложения.')
+    if (not offers or rejected or restricted_spans or sale_policy.ENDED.search(text)
+            or sale_policy.FUTURE.search(text) or sale_policy.preview_post(post)
+            or sale_policy.bulk_publication(post, offers) or nsfw_policy.explicit_age_conflict({'evidence': text})):
+        return report
+    first = offers[0]
+    fingerprint = digest(text)
+    source = post.get('source')
+    article = _field(text, 'артикул')
+    used = set()
+    for item in offers:
+        if (item.get('source_fingerprint') != fingerprint or item.get('status') != 'preorder'
+                or item.get('deposit') is not None or not item.get('model_family')
+                or item.get('source_url') and source and item['source_url'] != source
+                or item.get('photo_scope') not in ('', None, 'shared')
+                or item.get('identity_ambiguous') or item.get('identity_issue') or item.get('source_superseded')
+                or item.get('source_replaced') or item.get('source_non_sale') or item.get('source_bulk_unattributed')
+                or any(item.get(key) for key in ('source_restricted', 'source_private', 'private', 'restricted',
+                                                 'age_restricted', 'source_disabled', 'source_issue'))
+                or item.get('source_text') and item['source_text'] != text
+                or preorder_bonus(item) or item.get('nsfw_status') == 'excluded'
+                or nsfw_policy.explicit_age_conflict(item)):
+            return report
+        label = variant_prices.resolve(prices, item.get('price'), item.get('currency'))
+        if not label or label in used or not _clothing_terms(item, label, route):
+            return report
+        if (not variant_prices.matches(text, dict(item, variant=label)) or not sale_policy.supported(item, post)
+                or article_codes(item) - {article} or item.get('jan')
+                or any(item.get(k) != first.get(k) for k in ('shop_id', 'vendor', 'model_family', 'character',
+                    'franchise', 'maker', 'scale', 'height_cm', 'production', 'condition', 'date', 'source_url'))):
+            return report
+        used.add(label)
+    for block in blocks:
+        if block['title'] in used:
+            block.update(status='matched', reason='Совпали полная цена и вариант публикации.')
+    complete = len(used) == len(prices) and all(d.get('variant') for d in offers)
+    report.update(variant_prices=prices, complete=complete, verified_variants=complete,
+                  reason='Все предложения сопоставлены.' if complete else 'Есть несопоставленные варианты.')
+    return report
+
+
 def offer_coverage(post, items, *, products=None, rejected=(), restricted_spans=()):
     """Explain seller blocks without changing the source or the extracted items."""
     offers = [item for item in items if item.get('url') == post.get('url')]
     if products is None:
         products = publication_products(post.get('text') or '')
+    if not products:
+        clothing = _clothing_coverage(post, offers, rejected, restricted_spans)
+        if clothing is not None:
+            return clothing
     blocks = _seller_blocks(post.get('text') or '', post.get('url') or '', with_spans=bool(products))
     if products:
         return _product_coverage(post, products, blocks, offers, rejected, restricted_spans)
@@ -925,13 +995,18 @@ def _recover_versions(post, offers):
         offers = [dict(item, source_url=item.get('source_url') or post['source'],
                        source_photo_count=item.get('source_photo_count') or len(post['photo_ids']))
                   for item in offers]
-    if (report['complete'] is not False or not _verified_model(post, offers, blocks)
+    prices = report.get('variant_prices')
+    if (report['complete'] is not False or not (prices or _verified_model(post, offers, blocks))
             or any(b['status'] not in ('matched', 'missing', 'ignored') for b in blocks)
             or len(offers) != sum(b['status'] == 'matched' for b in blocks)):
         return []
     article = _field(post['text'], 'артикул')
     original = offers[0]
     result = [dict(item, photo_scope='shared') for item in offers]
+    if prices:
+        for item in result:
+            if not item.get('variant'):
+                item['variant'] = variant_prices.resolve(prices, item['price'], item['currency'])
     for block in blocks:
         if block['status'] != 'missing':
             continue

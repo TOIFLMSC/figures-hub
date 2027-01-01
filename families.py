@@ -556,16 +556,28 @@ def redirect_map(c):
     return {row[0]:resolve(c,row[1]) for row in c.execute('SELECT old,family FROM family_redirects')}
 
 
-def separation_reason(c,source):
-    source={resolve(c,key) for key in source}
-    if len(source)<2:return
+def separations(c):
+    """Read the current owner and verified prohibitions in their original priority order."""
+    result=[]
+    resolved={}
     for prefix,reason in (
         ('owner-separated-families:', 'Владелец подтвердил, что это разные модели.'),
         ('verified-separated-families:', 'В публикации подтверждены разные модели.'),
     ):
         for row in c.execute("SELECT value FROM metadata WHERE key LIKE ?",(prefix+'%',)):
-            separate={resolve(c,key) for key in json.loads(row[0])['families']}
-            if len(source & separate)>1:return reason
+            keys=json.loads(row[0])['families']
+            for key in keys:
+                if key not in resolved:
+                    resolved[key]=resolve(c,key)
+            result.append((reason,{resolved[key] for key in keys}))
+    return result
+
+
+def separation_reason(c,source,*,snapshot=None):
+    source={resolve(c,key) for key in source}
+    if len(source)<2:return
+    for reason,separate in (snapshot() if snapshot is not None else separations(c)):
+        if len(source & separate)>1:return reason
 
 
 def check_model_separation(c,source):

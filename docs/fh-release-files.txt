@@ -81,10 +81,12 @@ qr_auth.py
 repost_composition.py
 reposts.py
 requirements.txt
+review_cache.py
 review_media.py
 review_priority.py
 sale_policy.py
 same_post_options.py
+variant_prices.py
 same_post_quotes.py
 sample.py
 schedule.py

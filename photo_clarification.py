@@ -364,13 +364,22 @@ def confirmed(c, item, files):
     return ['/api/media/' + n for n in album.shown if n in album.assigned & allowed]
 
 
-_IMAGE_SUFFIX = re.compile(r'\.(?:jpg|png|webp)')
+def _image_suffixes(names):
+    return re.compile('|'.join(sorted({re.escape(name[64:]) for name in names})))
 
 
-def _matches(value, names):
+def _matches(value, names, suffixes):
     """Scan each serialized row once, independent of the requested gallery size."""
-    return {name for match in _IMAGE_SUFFIX.finditer(value or '')
-            if (name := value[match.start()-64:match.end()]) in names}
+    found = set()
+    if not value:
+        return found
+    for match in suffixes.finditer(value):
+        start = match.start() - 64
+        if start >= 0 and value[start] in '0123456789abcdef':
+            name = value[start:match.end()]
+            if name in names:
+                found.add(name)
+    return found
 
 
 def _mentions(c, query, columns, names):
@@ -380,8 +389,9 @@ def _mentions(c, query, columns, names):
         for row in c.execute(query + ' AND (' + where + ')', [next(iter(names))] * len(columns)):
             yield row, names
         return
+    suffixes = _image_suffixes(names)
     for row in c.execute(query):
-        found = set().union(*(_matches(row[column], names) for column in columns))
+        found = set().union(*(_matches(row[column], names, suffixes) for column in columns))
         if found:
             yield row, found
 
@@ -394,9 +404,10 @@ def _category_sources(c, names):
         for row, found in _mentions(c, query, ('value',), names):
             yield json.loads(row['value']), found
         return
+    suffixes = _image_suffixes(names)
     for value, in c.execute(query):
         row = json.loads(value)
-        found = _matches(value, names)
+        found = _matches(value, names, suffixes)
         for item in row.get('items', [row['item']]):
             if item.get('url') and all(isinstance(v, str) for v in item.get('gallery_urls', [])):
                 found.update(cache.get(review_media.key(item), ()))

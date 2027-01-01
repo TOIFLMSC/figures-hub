@@ -19,12 +19,13 @@ def revision(entry):
     return pilot.pilot_signature({key:value for key,value in entry.items() if key!='priority'})
 
 
-def ordinary(c,specs,blocked,reserved_reviews,priorities):
+def ordinary(c,specs,blocked,reserved_reviews,priorities,*,archived=None):
     """Offer favorite cases from the normal review queue while forecasts are pending."""
     candidates={cid:spec for cid,spec in specs.items() if cid not in blocked and spec.get('html')
                 and spec.get('review_id') not in reserved_reviews and priorities.case(spec)<2}
     if not candidates:return {}
-    archived=queue.archived_cases(c,candidates.values(),priorities)
+    if archived is None:
+        archived=queue.archived_cases(c,candidates.values(),priorities)
     return {cid:spec for cid,spec in candidates.items() if cid not in archived}
 
 
@@ -189,7 +190,7 @@ def identity_candidate(c,folder,spec,row,groups,*,sources=None):
         return dict(entry,shared=True,card=pilot.pilot_signature(spec['html']),**common)
 
 
-def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=None,only=None):
+def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=None,only=None,archived=None):
     """Keep evidence frozen, with the current favorite tier ahead of the original order."""
     records=storage.meta(c,'night-review:registry',{}).get('manual_queue',{})
     if not records:return {}
@@ -199,7 +200,9 @@ def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=N
     unresolved=queue.unpublished_identity_replacements(c,specs)
     neighbors=defaultdict(set)
     pairs=[spec for spec in specs.values() if spec.get('kind')!='nsfw']
-    excluded=queue.archived_cases(c,pairs,priorities)-unresolved
+    if archived is None:
+        archived=queue.archived_cases(c,pairs,priorities)
+    excluded=archived-unresolved
     applied={r[0] for r in c.execute("SELECT case_id FROM duplicate_review_answers WHERE status='applied'")}
     for spec in pairs:
         cid=spec['id']
