@@ -78,6 +78,12 @@ let archived = new Set(cases.filter(card=>card.dataset.archived==='true').map(ca
 let lastQueueRefresh = -Infinity;
 let lastStateRefresh = -Infinity;
 let queueRefreshing = false;
+let refreshAgain = false;
+let photoGeneration = 0;
+let savingPhotos = false;
+const refreshingPhotos = new Set();
+const submittedPhotos = new Set();
+let photoStatus = '';
 const order = new Map(cases.map((card, index) => [card.dataset.id, index]));
 const searchText = new Map(cases.map(card => [card, card.textContent.toLowerCase()]));
 const initializedCases = new WeakSet();
@@ -94,7 +100,7 @@ let questionsLoaded = !versionedQuestions;
 let deferred = new Set();
 function availableCard(card) {
     const id = card.dataset.id;
-    return card.dataset.step !== 'waiting' && !archived.has(id)
+    return card.dataset.step !== 'waiting' && !archived.has(id) && !refreshingPhotos.has(id)
         && (isFamily(id) || questionsLoaded)
         && (!familyService || availableServices.has(isFamily(id)));
 }
@@ -163,7 +169,7 @@ function render() {
         const id = card.dataset.id;
         const server = confirmed[id];
         const available = availableCard(card);
-        if (!available && !server) continue;
+        if (!available && !server && !refreshingPhotos.has(id)) continue;
         total++;
         const draft = local[id];
         if (server) {
@@ -188,9 +194,11 @@ function render() {
     // A state response can arrive before the queue validates the selected card.
     const pendingTarget = queueRefreshing && !questionsLoaded && activeId && !isFamily(activeId);
     if (stateLoaded && !pendingTarget && !visibleCases.some(card => card.dataset.id === activeId)) {
-        const next=previousActive && visibleCases.find(card=>priorityOf(card)<priorityOf(previousActive) ||
+        const afterPhotos = refreshingPhotos.has(activeId) || (!activeId && refreshingPhotos.size);
+        const candidates = afterPhotos ? visibleCases.filter(card => !confirmed[card.dataset.id]) : visibleCases;
+        const next=previousActive && candidates.find(card=>priorityOf(card)<priorityOf(previousActive) ||
             priorityOf(card)===priorityOf(previousActive) && order.get(card.dataset.id)>order.get(activeId));
-        activeId = (next || visibleCases[0])?.dataset.id || '';
+        activeId = (next || candidates[0])?.dataset.id || '';
     } else if (justSaved && !conflicts[activeId]) {
         const remaining = visibleCases.filter(card => !confirmed[card.dataset.id]);
         const next=remaining.find(card=>priorityOf(card)<priorityOf(previousActive) ||
@@ -215,7 +223,12 @@ function render() {
     queuePrevious.disabled = cursor <= 0;
     queueNext.disabled = cursor < 0 || cursor >= visibleCases.length - 1;
     document.querySelector('#visible').textContent = cursor < 0 ? 'Нет групп' : `Группа ${cursor + 1} из ${visibleCases.length}`;
-    document.querySelector('#empty-queue').hidden = !stateLoaded || cursor >= 0;
+    const empty = document.querySelector('#empty-queue');
+    empty.hidden = !stateLoaded || cursor >= 0;
+    if (!empty.hidden) {
+        empty.querySelector('h2').textContent = photoStatus || 'Нет групп для просмотра';
+        empty.querySelector('p').hidden = Boolean(photoStatus);
+    }
     const archiveCount = [...archived].filter(id => !deferred.has(id) && !confirmed[id]).length;
     const disagreements = cases.filter(card => confirmed[card.dataset.id] && conflicts[card.dataset.id]?.decision && conflicts[card.dataset.id].decision !== confirmed[card.dataset.id].decision).length;
     const progressText = familyService ? '' : ` · применено ${applied} · на сверке ${awaiting}`;
@@ -287,7 +300,7 @@ async function request(path, body, family=false) {
         ...(body === undefined ? {} : {body: JSON.stringify(body)}),
         signal: AbortSignal.timeout(12000),
     });
-    if (!response.ok) throw new Error(`Локальный сервис: ${response.status}`);
+    if (!response.ok) throw Object.assign(new Error(`Локальный сервис: ${response.status}`), {status:response.status});
     return response.json();
 }
 
@@ -415,7 +428,14 @@ async function refreshQueue(){
         lastQueueRefresh=performance.now();
     }
     catch{if (connection.dataset.online==='true')connection.textContent='● Решения сохраняются. Обновление новых групп будет повторено.';}
-    finally{queueRefreshing=false;render();}
+    finally{
+        queueRefreshing=false;
+        if(refreshAgain){
+            refreshAgain=false;
+            refreshQueue();
+        }
+        render();
+    }
 }
 
 function updatePhotoAdvice(card, fresh) {
@@ -441,16 +461,19 @@ function protectSignedCard(card, controls) {
 }
 
 async function refreshControls(){
+    const generation = photoGeneration;
     const known=cases.filter(card=>!isFamily(card.dataset.id)).map(card=>card.dataset.id);
     for(const card of cases)if(card.dataset.manualRevision)known.push(card.dataset.id+'@'+card.dataset.manualRevision);
     // Request fresh HTML for photo forms even if the next step is a plain comparison.
     for(const card of cases){
         if (isFamily(card.dataset.id)) continue;
-        if (['photos','waiting'].includes(card.dataset.step)) known.push(card.dataset.id+'#refresh');
+        if (refreshingPhotos.has(card.dataset.id) || ['photos','waiting'].includes(card.dataset.step))
+            known.push(card.dataset.id+'#refresh');
         else if (card.dataset.questionRevision) known.push(card.dataset.id+'#'+card.dataset.questionRevision);
     }
     const mode=liveControls?'nightly':'questions';
     const incoming=await request('/api/queue?controls='+mode+'&versioned=1&known='+encodeURIComponent(known.join(',')));
+    if (generation !== photoGeneration || savingPhotos) return;
     if(pilotPage&&!liveControls)incoming.cases=incoming.cases.filter(entry=>pilotIds.has(entry.id));
     if (!Array.isArray(incoming.controls)) throw new Error('Нет списка действующих контрольных карточек');
     const active=new Set(incoming.controls);
@@ -472,6 +495,7 @@ async function refreshControls(){
         if(!fresh?.classList.contains('case')||fresh.dataset.id!==entry.id)throw new Error('Карточка сверки изменилась');
         protectSignedCard(fresh, incoming.controls);
         if(sameQuestion && sameManual && old.dataset.step==='photos' && fresh.dataset.step==='photos'
+            && !submittedPhotos.has(entry.id)
             && !archived.has(entry.id)){
             updatePhotoAdvice(old,fresh);
             continue;
@@ -482,6 +506,9 @@ async function refreshControls(){
         searchText.set(fresh,fresh.textContent.toLowerCase());
     }
     questionsLoaded = true;
+    refreshingPhotos.clear();
+    submittedPhotos.clear();
+    photoStatus = '';
     appendQueue({...incoming,archived:[...incoming.archived,...retired]});
     for(const id of Object.keys(incoming.question_revisions||{})) {
         const card=caseById(id);
@@ -526,6 +553,25 @@ async function refreshControls(){
         }
     }
     if(incoming.cases.length)lastStateRefresh=-Infinity;
+}
+
+function refreshAfterPhotos(id, result) {
+    // An older poll may still be in flight. Only a subsequent snapshot can re-enable these cards.
+    photoGeneration++;
+    const affected = result?.affected_ids;
+    if (Array.isArray(affected)) {
+        for (const cid of affected) if (caseById(cid) && !isFamily(cid)) refreshingPhotos.add(cid);
+    } else {
+        // A legacy acknowledgement or a conflict gives no information about neighbouring albums.
+        for (const card of cases) if (!isFamily(card.dataset.id)) refreshingPhotos.add(card.dataset.id);
+    }
+    refreshingPhotos.add(id);
+    submittedPhotos.add(id);
+    photoStatus = result ? 'Привязка сохранена. Обновляем сверку…' : 'Публикация изменилась. Обновляем сверку…';
+    render();
+    lastQueueRefresh = -Infinity;
+    if (queueRefreshing) refreshAgain = true;
+    else refreshQueue();
 }
 
 function initializePhotos(card) {
@@ -579,24 +625,26 @@ function initializePhotos(card) {
     });
     form.onsubmit = async event => {
         event.preventDefault();
-        if (submit.disabled) return;
+        if (submit.disabled || savingPhotos || !availableCard(card)) return;
         const payload = {case_id:card.dataset.id, revision:card.dataset.questionRevision, labels:values()};
         const inputs = form.querySelectorAll('input,select,button');
         inputs.forEach(input => input.disabled=true);
         status.textContent = 'Сохраняем привязку…';
+        savingPhotos = true;
+        let result;
         try {
-            await request('/api/photos', payload);
-            status.textContent = 'Привязка сохранена. Обновляем сверку…';
+            result = await request('/api/photos', payload);
+            if (result?.saved !== true || result.case_id !== payload.case_id) throw new Error('Нет подтверждения привязки');
         } catch (error) {
-            if (!error.message.endsWith('409')) {
+            if (error.status !== 409) {
                 inputs.forEach(input => input.disabled=false);
                 status.textContent = 'Не удалось подтвердить сохранение. Повторите отправку.';
                 return;
             }
-            status.textContent = 'Публикация изменилась. Обновляем сверку…';
+        } finally {
+            savingPhotos = false;
         }
-        lastQueueRefresh = -Infinity;
-        await refreshQueue();
+        refreshAfterPhotos(payload.case_id, result);
     };
     update();
 }

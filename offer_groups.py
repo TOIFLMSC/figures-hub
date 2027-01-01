@@ -59,7 +59,7 @@ def _annotate_choices(c,offers):
 def reviewed_choice_cases(c,case_ids):
     from storage import library
     closed=set()
-    for row in c.execute("SELECT value FROM metadata WHERE key LIKE 'owner-shared-quote:%'"):
+    for row in c.execute("SELECT value FROM metadata WHERE key GLOB 'owner-shared-quote:*'"):
         record=json.loads(row[0])
         relevant=case_ids.intersection(record['cases'])
         if not relevant:continue

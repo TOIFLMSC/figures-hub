@@ -189,7 +189,7 @@ def identity_candidate(c,folder,spec,row,groups,*,sources=None):
         return dict(entry,shared=True,card=pilot.pilot_signature(spec['html']),**common)
 
 
-def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=None):
+def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=None,only=None):
     """Keep evidence frozen, with the current favorite tier ahead of the original order."""
     records=storage.meta(c,'night-review:registry',{}).get('manual_queue',{})
     if not records:return {}
@@ -199,7 +199,7 @@ def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=N
     unresolved=queue.unpublished_identity_replacements(c,specs)
     neighbors=defaultdict(set)
     pairs=[spec for spec in specs.values() if spec.get('kind')!='nsfw']
-    excluded=queue.archived_cases(c,pairs)-unresolved
+    excluded=queue.archived_cases(c,pairs,priorities)-unresolved
     applied={r[0] for r in c.execute("SELECT case_id FROM duplicate_review_answers WHERE status='applied'")}
     for spec in pairs:
         cid=spec['id']
@@ -207,6 +207,7 @@ def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=N
         for key in spec.get('keys',[]):neighbors[key].add(cid)
     pending={}
     for cid,entry in records.items():
+        if only is not None and cid!=only:continue
         spec=specs.get(cid)
         if cid in answered or cid in reserved_cases or not spec or spec.get('superseded'):continue
         if entry['kind']=='nsfw':
