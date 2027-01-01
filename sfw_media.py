@@ -110,7 +110,7 @@ def urls(c, items, **options):
 
 def restrict(item, photos):
     """Keep only the verified local media in a search response."""
-    for field in ('shared_photos', 'family_cover', 'family_cover_kind', 'cover', 'art', 'album_version',
+    for field in ('shared_photos', 'accessory_photos', 'family_cover', 'family_cover_kind', 'cover', 'art', 'album_version',
                   'photo_ids', 'photo_fingerprints', 'gallery_source', 'shared_photo_count'):
         item.pop(field, None)
     item.update(photos=photos, image='', gallery_cache={}, gallery_urls=[], source_photo_count=len(photos),

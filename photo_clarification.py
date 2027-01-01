@@ -2,7 +2,7 @@
 
 The stored labels are scoped to the lot, commercial identity, source revision and
 set of original files. They never replace an existing owner selection or count
-as a control answer. A frame marked shared, other, ad or unsure is not a portrait.
+as a control answer. Only character frames establish portrait attribution.
 
 POST /api/photos accepts {case_id, revision, labels: {filename: label}} for
 the currently shown frames. The server resolves the lot in the same SQLite
@@ -10,7 +10,7 @@ write transaction. Only the separate comparison POST can close the case.
 Unresolved cases wait for independent evidence without asking the same question.
 """
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 import re
@@ -30,7 +30,8 @@ import storage
 from duplicate_review_pilot import bundle_contains_single, pilot_signature
 
 
-LABELS = {'character': 'Персонаж', 'shared': 'Совместное', 'other': 'Другой товар',
+LABELS = {'character': 'Персонаж', 'accessory': 'Элемент комплектации',
+          'shared': 'Совместное', 'other': 'Другой товар',
           'ad': 'Реклама', 'unsure': 'Не уверен'}
 ADVICE = {'character': 'этот персонаж', 'shared': 'совместное фото',
           'other': 'другой персонаж', 'ad': 'реклама', 'unsure': 'не уверен'}
@@ -151,6 +152,7 @@ class Album:
     legacy: bool = False
     version_conflict: bool = False
     cast: tuple = ()
+    accessories: set = field(default_factory=set)
 
     @property
     def lot(self):
@@ -184,12 +186,16 @@ def _versions(rows):
 
 class Projection:
     """Read only the editions in this review and the other rows of their source posts."""
-    def __init__(self, c, keys, *, warnings=None):
+    def __init__(self, c, keys, *, warnings=None, reserved=None):
         self.connection = c
         self.by_key = defaultdict(list)
         self.by_lot = {}
+        self.excluded = {}
         if not keys:
             return
+        if reserved is None:
+            from photo_attribution import family_accessories
+            reserved = family_accessories(c)
         folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
         hidden = albums.promotional_frames(folder)
         rule = collection_sources.policy(c)
@@ -261,11 +267,23 @@ class Projection:
                               conflict, legacy, version_conflict)
                 self.by_lot[lot] = album
                 self.by_key[album.key].append(album)
+                hidden_accessories = reserved.get(row['family'], set()).intersection(files)
+                if hidden_accessories:
+                    self.excluded[lot] = hidden_accessories
                 siblings.append(album)
             cast = tuple(sorted({str(a.item.get('character') or '') for a in siblings}))
             for album in siblings:
                 album.cast = cast
             self._assign(siblings)
+
+    def visible(self, album):
+        """Filter copies in the same family without changing the original album or its journal key."""
+        excluded = self.excluded.get(album.lot)
+        if not excluded:
+            return album
+        return replace(album, shown=[n for n in album.shown if n not in excluded or n in album.accessories],
+                       choices=[n for n in album.choices if n not in excluded],
+                       assigned=album.assigned - excluded, common=album.common - excluded)
 
     @staticmethod
     def _assign(siblings):
@@ -275,13 +293,16 @@ class Projection:
         for album in siblings:
             labels = album.answer.get('labels', {})
             others = set().union(*(other.owner | {n for n, v in other.answer.get('labels', {}).items()
-                                                  if v == 'character'}
+                                                  if v in ('character', 'accessory')}
                                    for other in siblings if other is not album))
             assigned = album.owner | {n for n, value in labels.items() if value == 'character'}
-            album.conflict |= bool(assigned & (shared | others)
+            accessories = {n for n, value in labels.items() if value == 'accessory'}
+            album.conflict |= bool((assigned | accessories) & (shared | others)
                                    or any(name in labels and labels[name] != 'character' for name in album.owner))
             album.common = shared & set(album.shown)
             album.assigned = assigned & set(album.shown) - shared - others
+            if accessories and album.answer.get('ownership') == pilot_signature(album.ownership):
+                album.accessories = accessories & set(album.shown) - shared - others
             album.choices = [name for name in album.shown
                              if name not in shared | others | assigned and name not in labels]
 
@@ -291,12 +312,14 @@ def confirmed(c, item, files):
     if not c.execute("""SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*'
                      AND json_extract(value,'$.lot')=? LIMIT 1""", (item['lot'],)).fetchone():
         return None
-    album = Projection(c, {item['key']}).by_lot.get(item['lot'])
+    projection = Projection(c, {item['key']})
+    album = projection.by_lot.get(item['lot'])
     if not album or not album.answer:
         return None
     if (album.conflict or album.protected or album.item['url'] != item['url']
             or album.item.get('source_fingerprint') != item.get('source_fingerprint')):
         return []
+    album = projection.visible(album)
     allowed = {_name(item, v) for v in files}
     return ['/api/media/' + n for n in album.shown if n in album.assigned & allowed]
 
@@ -430,9 +453,9 @@ def _suggestions(c, album):
 
 def project(projection, spec, *, allow_suggestions=False, blind_urls=()):
     """Return a display step and evidence. The signed proposal and its ID stay intact."""
-    sides = [projection.by_key[key] for key in spec.get('keys', [])]
+    sides = [[projection.visible(a) for a in projection.by_key[key]] for key in spec.get('keys', [])]
     sources = [album for side in sides for album in side]
-    if not any(a.mixed or a.protected or a.conflict for a in sources):
+    if not any(a.mixed or a.protected or a.conflict or a.lot in projection.excluded for a in sources):
         return None
     result = dict(step='comparison', sides=sides, proof=[a.proof for a in sources], basis='', references={})
     if any(a.version_conflict for a in sources):

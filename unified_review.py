@@ -42,7 +42,8 @@ def live_controls(c, audit, specs, known, *, versioned=False, warnings=None):
     if versioned:
         refresh.update(cid for cid, rev in question_revisions.items()
                        if cid+'#'+rev not in known and
-                       (cid in index.photos or any(key.startswith(cid+'#') for key in known)))
+                       (cid in index.photos or index.questions[cid].get('choice_revision')
+                        or any(key.startswith(cid+'#') for key in known)))
     banners = {cid: index.cards[cid]['html'].split('<div class="pilot-proposal">',1)[1].split('</div>',1)[0]
                for cid in controls if '<div class="pilot-proposal">' in index.cards[cid]['html']}
     visible = known | set(available)

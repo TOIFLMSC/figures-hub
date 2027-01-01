@@ -84,7 +84,7 @@ PRIVATE = {"invite", "thread_id", "token", "password", "session", "api_hash", "a
 UNSAFE_URL = re.compile(r"^\s*(?:javascript|data|vbscript|file):", re.I)
 
 
-MEDIA = {"photos", "shared_photos", "gallery_cache", "portrait", "family_cover"}
+MEDIA = {"photos", "shared_photos", "accessory_photos", "gallery_cache", "portrait", "family_cover"}
 
 
 def project(value, grants, image=False, previous=None):

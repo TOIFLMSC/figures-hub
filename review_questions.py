@@ -6,6 +6,8 @@ import json
 
 import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
+import choice_offers
+import choice_review
 import manual_review
 import nightly_review as nightly
 import photo_clarification
@@ -340,6 +342,13 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
             index.photos[cid] = photos
             question['step'] = photos['step']
             evidence = [evidence, photos['proof'], photos['step'], photos['basis']]
+        if (photo_case is None and rid is None and allow_suggestions
+                and (not photos or photos['step'] == 'comparison')):
+            proposal = choice_offers.candidate(c, question['keys'])
+            if proposal and choice_review.compatible([album for key in question['keys']
+                                                       for album in projection.by_key[key]]):
+                question['choice_revision'] = proposal['revision']
+                evidence = [evidence, proposal['revision']]
         question['revision'] = pilot.pilot_signature([cid, evidence, control, manual_revision])
         reason = 'Контрольная выборка.' if control else spec.get('reason') or 'Требуется сверка.'
         step = ('Уточнить категорию по фотографиям и описанию.' if rid is not None else
@@ -355,6 +364,11 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
             elif photos['step'] == 'waiting':
                 _status(question, 'recovery', route, photos['reason'], 'Обработчик',
                         'Проверить ограничения показа и сведения о составе публикации.')
+        if question.get('choice_revision'):
+            card = card or spec
+            option = '<option value="choice">В одну карточку · на выбор и отдельно</option>'
+            card = dict(card, html=card['html'].replace('<option value="uncertain">',
+                                                       option+'<option value="uncertain">', 1))
         if card:
             index.cards[cid] = card
             if question['state'] == 'open':

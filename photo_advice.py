@@ -139,7 +139,10 @@ def process(review, hub, stop, *, client=None):
         # writer only revalidate its source, never rebuild the entire review queue.
         from photo_clarification import Projection
         with review.lock, storage.db(review.database) as c:
-            fresh = Projection(c, [edition]).by_lot.get(lot)
+            projection = Projection(c, [edition])
+            fresh = projection.by_lot.get(lot)
+            if fresh:
+                fresh = projection.visible(fresh)
             if (not fresh or _key(fresh) != key or not labels.keys() <= set(fresh.choices)
                     or stop.is_set() or not photo_sol.enabled(data)):
                 continue

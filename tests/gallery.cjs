@@ -27,6 +27,26 @@ const url='http://127.0.0.1:8787/'
      return modelOptions([{family_id:'figure',variant_id:'base',key:'offer',offers:rows}])[0].offers.length
    })
    assert.equal(offers,4)
+   const accessory=await page.evaluate(()=>{
+     const a={lot:'1',photos:['/api/media/portrait.jpg'],accessory_photos:['/api/media/base.jpg']}
+     const b={...a,photos:[]}
+     return [albumFrames(a,{offers:[a]}).map(f=>f.url),albumFrames(b)[0].caption,
+       art(b,{}).includes('base.jpg'),ordinaryGallery([{offers:[a]}],{})[0].offers[0].accessory_photos||[]]
+   })
+   assert.deepEqual(accessory,[['/api/media/portrait.jpg','/api/media/base.jpg'],'Элемент комплектации',false,[]])
+   const cover=await page.evaluate(()=>{
+     const a={lot:'1',photos:[],photo_scope:'shared',accessory_photos:['/api/media/base.png']}
+     const b={lot:'2',photos:['/api/media/shared.png'],photo_scope:'shared'}
+     const g={offers:[a],includeShared:true,familyPhotoOffers:[b]}
+     const root=document.createElement('div')
+     root.innerHTML=art(a,g)
+     const img=root.querySelector('img')
+     photoAlbum(root,a,g,'grid')
+     const first=img.getAttribute('src')
+     img.dispatchEvent(new Event('error'))
+     return [first,img.hidden,img.getAttribute('src')]
+   })
+   assert.deepEqual(cover,['/api/media/shared.png',true,'/api/media/shared.png'])
    const repeatCounts=await page.evaluate(()=>{
      const a={lot:'1',url:'https://t.me/shop/1',shop_id:1,price:100,currency:'RUB'}
      const b={...a,lot:'2',url:'https://t.me/shop/2',repeated_offer_of:'1'}
@@ -75,6 +95,27 @@ const url='http://127.0.0.1:8787/'
    assert.match(await labels.first().innerText(),/Фрирен · 1\/5 · 39 см/)
    await labels.last().click()
    assert.match(await labels.last().innerText(),/Ферн · 1\/5 · 43 см/)
+   await page.locator('#panel .close').click()
+   await page.route('**/api/media/base.png',route=>route.fulfill({contentType:'image/png',
+     body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64')}))
+   const groupCount=await page.evaluate(()=>{
+     const groups=['На выбор · А / Б','Б'].map((variant_label,i)=>({
+       variant_label,key:'item'+i,family_id:'pair',variant_id:'v'+i,
+       offers:[{...state.library[0].offers[0],key:'item'+i,lot:'l'+i,photos:i?[]:['/static/marin.png'],
+         accessory_photos:i?['/api/media/base.png']:[],price:i?1900:2300,currency:i?'JPY':'RUB'}]
+     }))
+     const cards=modelOptions(groups)
+     showEdition(cards[0])
+     return cards.length
+   })
+   assert.equal(groupCount,1)
+   assert.match(await labels.first().innerText(),/На выбор · А \/ Б/)
+   assert.equal(await labels.count(),2)
+   await labels.last().click()
+   await page.locator('#panel .photo-caption').filter({hasText:'Элемент комплектации'}).waitFor()
+   assert.equal(await page.locator('#panel .art img').first().getAttribute('src'),'/api/media/base.png')
+   await labels.first().click()
+   assert.equal(await page.locator('#panel .art img').first().getAttribute('src'),'/static/marin.png')
    await page.locator('#panel .close').click()
    await card.hover()
    assert.equal(await card.locator('.photo-nav span').innerText(),'1 / 3')

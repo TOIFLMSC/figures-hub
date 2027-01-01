@@ -31,7 +31,7 @@ import pilot_answers
 import storage
 
 
-CHOICES = {'same', 'variants', 'distinct', 'uncertain'}
+CHOICES = {'same', 'variants', 'distinct', 'uncertain', 'choice'}
 STALE_PHOTOS = 'Состав публикации или привязка фото изменились после сохранения ответа. Нужна повторная сверка.'
 log = logging.getLogger(__name__)
 SCHEMA = '''CREATE TABLE IF NOT EXISTS duplicate_review_answers(
@@ -284,6 +284,8 @@ class Review:
                 index=self.questions(c,latest,photo_case=cid)
                 self.check_control(c,index.questions[cid],None)
                 reply=photo_clarification.save(c,index,payload)
+                import photo_quality
+                photo_quality.record(c,index.photos[cid],payload)
                 if stamp!=self._file_stamp(path):
                     raise ValueError(photo_clarification.CHANGED)
                 return dict(reply,affected_ids=sorted(index.affected_ids | {cid}))
@@ -310,6 +312,9 @@ class Review:
             question=index.questions.get(cid,{})
             answer=decisions[cid]
             spec=self.specs[cid]
+            if answer['decision']=='choice' and (not question.get('choice_revision')
+                    or answer.get('question_revision')!=question['revision'] or len(decisions)!=1):
+                raise ValueError('Предложения на выбор изменились. Обновите сверку.')
             legacy='question_revision' not in answer and 'manual_revision' not in answer
             if legacy and question.get('state')=='archived' and cid in archived:
                 continue
@@ -353,6 +358,9 @@ class Review:
             from nightly_review import registry,reserved
             import manual_review
             manual=registry(c).get('manual_queue',{})
+            if any(choice=='choice' for _,choice,_ in prepared):
+                manifest_path=Path(self.database).resolve().with_name('duplicate-review-current.json')
+                manifest_stamp=self._file_stamp(manifest_path)
             index=self.check_question_revisions(c,decisions,archived)
             if any(cid in manual or decisions[cid].get('manual_revision') for cid,_,_ in prepared):
                 reserved_cases,reserved_reviews,_=reserved(c)
@@ -405,6 +413,15 @@ class Review:
                         if independent:
                             import category_sample
                             category_sample.record(c,case_id,choice,updated)
+                    continue
+                if choice=='choice':
+                    import choice_review
+                    choice_review.apply(c,self.cases[case_id],index.questions[case_id]['choice_revision'])
+                    if manifest_stamp!=self._file_stamp(manifest_path):
+                        raise ValueError(photo_clarification.CHANGED)
+                    c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',
+                              (case_id,json.dumps(self.cases[case_id]),choice,note,'applied',
+                               'Одна карточка, отдельные варианты и цены продавцов.',now()))
                     continue
                 learning.predict_before_answer(c,case_id,model)
                 c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',
@@ -1291,6 +1308,13 @@ def create_app(review, report, token, port, *, advice=False):
     @app.get('/api/state')
     def state():
         return review.state()
+
+    @app.get('/api/photo-quality')
+    def photo_quality_summary():
+        import photo_quality
+        with review.read_only() as c:
+            c.execute('BEGIN')
+            return photo_quality.summary(c)
 
     @app.get('/api/queue')
     def queue_data(offset:int=0,controls:str='',known:str='',versioned:bool=False):
