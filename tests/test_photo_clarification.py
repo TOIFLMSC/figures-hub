@@ -723,6 +723,108 @@ class PhotoTests(TestCase):
         self.assert_deferred(photo_clarification.PROTECTED)
         self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
 
+    def legacy_pair(self):
+        self.shared_post()
+        with storage.db(self.path) as c:
+            c.execute("""UPDATE listings SET value=json_set(value,'$.source_photo_count',6,
+                      '$.name','Hero 1/6','$.character','Hero','$.franchise','Story')""")
+            c.execute("UPDATE listings SET value=json_remove(value,'$.source_fingerprint') WHERE lot=?",
+                      (self.b['lot'],))
+            for item in (self.a, self.b):
+                albums.attach(c, item['lot'], self.files)
+            self.assign_current_album(c)
+
+    def assign_current_album(self, c):
+        projection = photo_clarification.Projection(c, self.keys)
+        album = projection.by_lot[self.a['lot']]
+        storage.remember(c, album.journal_key, dict(lot=album.lot, source=self.url, method='owner',
+                         labels=dict.fromkeys(self.files, 'character'), ownership=pilot_signature(album.ownership)))
+
+    def test_legacy_duplicate_shares_complete_album_without_assigning_old_lot(self):
+        self.legacy_pair()
+        info = self.review.live_questions(set())
+        html = info['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertIn('Общий альбом A и B', html)
+        self.assertIn('Общая галерея публикации', html)
+        self.assertEqual(html.count('class="zoom"'), 1)
+        self.assertNotIn('ещё не сохранены', html)
+        self.assertNotIn('Фото с подтверждённой привязкой', html)
+        for name in self.files:
+            self.assertIn(name, html)
+        with storage.db(self.path, read_only=True) as c:
+            projection = photo_clarification.Projection(c, self.keys)
+            old = projection.by_lot[self.b['lot']]
+            self.assertTrue(old.legacy)
+            self.assertFalse(old.assigned or old.shown or old.choices or old.answer)
+            self.assertIsNone(photo_clarification.confirmed(c, old.item, self.files))
+            self.assertFalse(storage.meta(c, 'photo-assignment:' + old.lot))
+            self.assertFalse(c.execute('SELECT 1 FROM duplicate_feedback').fetchone())
+        self.assertEqual(albums.for_delivery(self.path, old.lot), [])
+
+    def test_legacy_pair_requires_a_count_on_one_current_sibling_and_all_identical_copies(self):
+        self.legacy_pair()
+        with storage.db(self.path) as c:
+            c.execute("UPDATE listings SET value=json_remove(value,'$.source_photo_count') WHERE lot=?",
+                      (self.b['lot'],))
+            c.execute("UPDATE listings SET value=json_set(value,'$.source_photo_count',0) WHERE lot=?",
+                      (self.a['lot'],))
+            third = dict(self.a, key='third', lot='third', source_photo_count=6, maker='Workshop',
+                         source_url=self.source)
+            c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                      (third['lot'], third['key'], storage.dump(third)))
+            albums.attach(c, third['lot'], self.files)
+            self.assign_current_album(c)
+            projection = photo_clarification.Projection(c, self.keys)
+            pair = [projection.by_lot[d['lot']] for d in (self.a, self.b)]
+            self.assertEqual(pair[0].assigned, set(self.files))
+            self.assertEqual(photo_clarification.legacy_gallery(projection, pair), self.files)
+            html = queue.photo_card(self.spec, photo_clarification.project(projection, self.spec), '')['html']
+            self.assertIn('Общая галерея публикации', html)
+            c.execute("UPDATE listings SET value=json_set(value,'$.source_photo_count',0) WHERE lot='third'")
+            projection = photo_clarification.Projection(c, self.keys)
+            pair = [projection.by_lot[d['lot']] for d in (self.a, self.b)]
+            self.assertFalse(photo_clarification.legacy_gallery(projection, pair))
+            html = queue.photo_card(self.spec, photo_clarification.project(projection, self.spec), '')['html']
+            self.assertIn('Общий альбом не подтверждён', html)
+            self.assertNotIn('ещё не сохранены', html)
+            c.execute("UPDATE listings SET value=json_set(value,'$.source_photo_count',6) WHERE lot='third'")
+            albums.attach(c, third['lot'], self.files[::-1])
+        self.assert_deferred(photo_clarification.VERSIONS)
+
+    def test_legacy_pair_rejects_corrupt_or_restricted_copies(self):
+        self.legacy_pair()
+        with storage.db(self.path) as c:
+            blocked = dict(self.a, lot='blocked', key='other', url='https://t.me/other/22',
+                           source_restricted=True, source_fingerprint='other')
+            c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                      (blocked['lot'], blocked['key'], storage.dump(blocked)))
+            albums.attach(c, blocked['lot'], [self.files[0]])
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertNotIn('Общая галерея публикации', html)
+        self.assertNotIn(self.files[0], html)
+        self.assertIn('Общий альбом не подтверждён', html)
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
+        with storage.db(self.path) as c:
+            c.execute("DELETE FROM listings WHERE lot='blocked'")
+        path = self.folder / 'media' / self.files[0]
+        path.write_bytes((self.folder / 'media' / self.files[1]).read_bytes())
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertNotIn('Общая галерея публикации', html)
+        self.assertNotIn(self.files[0], html)
+        self.assertIn('Общий альбом не подтверждён', html)
+
+    def test_legacy_album_does_not_change_blind_sample(self):
+        self.legacy_pair()
+        self.control()
+        with storage.db(self.path, read_only=True) as c:
+            index, _ = self.review.current_questions(c)
+            self.assertEqual(index.photos['AB']['step'], 'waiting')
+            self.assertEqual(index.photos['AB']['reason'], photo_clarification.MISSING)
+            self.assertFalse(list(queue.display_cases(c, [dict(self.spec, signed_pilot=True)])))
+        self.assertFalse(self.review.live_controls(set(), versioned=True)['cases'])
+        self.assertFalse(self.review.state())
+
     def test_identical_ordered_album_preserves_only_current_owner_photo(self):
         with storage.db(self.path) as c:
             c.execute("DELETE FROM metadata WHERE key GLOB 'feed-composition-*'")

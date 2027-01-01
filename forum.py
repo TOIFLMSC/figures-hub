@@ -379,6 +379,14 @@ def _allowed_event(c,entry,old=None):
     return False
 
 
+def _existing_favorite(c, family, post, item):
+    # A merge can expose another stored quote to an already delivered star.
+    # Never silence a later price change or another Telegram root.
+    baseline = s.meta(c, 'same-post-favorite:'+family, {})
+    return (baseline.get('root') == post['root'] and baseline.get('snapshot') == post['snapshot']
+            and baseline.get('offers', {}).get(item['lot']) == legacy.offer_signature(item))
+
+
 def _plan(c):
     topics,desired,adult_routes=_inventory(c)
     controlled=rebuild_mode(c)
@@ -488,6 +496,8 @@ def _plan(c):
                 best=[v for k,v in previous.items() if k.split('|',1)[0]==key.split('|',1)[0]]
                 if route==FAVORITES or controlled:
                     significant=not old or legacy.offer_signature(old)!=legacy.offer_signature(entry['d'])
+                    if significant and route==FAVORITES and _existing_favorite(c,family,post,entry['d']):
+                        continue
                 else:
                     significant=legacy.meaningful(old,entry['d'],rule,best) and _allowed_event(c,entry,old)
                 if significant:

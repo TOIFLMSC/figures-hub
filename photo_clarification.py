@@ -212,6 +212,7 @@ class Projection:
         self.excluded = {}
         self._attachments = {}
         self._posts = {}
+        self._legacy_permissions = {}
         if not keys:
             return
         if reserved is None:
@@ -459,6 +460,59 @@ def media_allowed(c, name, *, warnings=None):
     return name in allowed_frames(c, (name,), warnings=warnings)
 
 
+def _legacy_visible(projection, album):
+    """Check permissions once per post, including the individually assigned fallback."""
+    url = album.item['url']
+    if url not in projection._legacy_permissions:
+        c = projection.connection
+        folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+        allowed = allowed_frames(c, projection._attachments[album.lot])
+        projection._legacy_permissions[url] = {n for n in allowed if albums.cached(folder, n)}
+    return projection._legacy_permissions[url]
+
+
+def legacy_gallery(projection, sources):
+    """An ordered local copy can illustrate the post, never identify the old lot."""
+    if len(sources) != 2 or sum(a.legacy for a in sources) != 1:
+        return []
+    current = next(a for a in sources if not a.legacy)
+    url = current.item['url']
+    siblings = projection._posts[url]
+    original = projection._attachments[current.lot]
+    if (not original or not (albums.POST.fullmatch(url) or re.fullmatch(r'https://vk\.(?:ru|com)/wall-\d+_\d+', url))
+            or not any(not a.legacy and a.item.get('source_photo_count') == len(original) for a in siblings)):
+        return []
+    compared = {a.lot for a in sources}
+    if not compared <= {a.lot for a in siblings}:
+        return []
+    c = projection.connection
+    source = current.item.get('source_url') or url.rsplit('/', 1)[0]
+    for a in siblings:
+        item = a.item
+        if (a.protected or a.conflict or a.version_conflict or a.context
+                or item.get('shop_id') != current.item.get('shop_id')
+                or (item.get('source_url') or url.rsplit('/', 1)[0]) != source
+                or item.get('gallery_source') not in (None, '', url)
+                or projection._attachments[a.lot] != original or set(a.files) != set(original)
+                or projection.excluded.get(a.lot) or a.accessories
+                or (a.legacy and (a.owner or a.answer))
+                or (not a.legacy and set(a.shown) != set(original))
+                or (a.answer and a.answer.get('ownership') != pilot_signature(a.ownership))
+                or (a.owner and a.owner | a.common != set(original))
+                or (a.lot not in compared and a.assigned)
+                or any(label not in ('character', 'shared') for label in a.answer.get('labels', {}).values())
+                or storage.meta(c, 'photo-history-warning:' + digest(url, item.get('source_fingerprint')))):
+            return []
+    verified = storage.meta(c, 'review-original-album:' + digest(url), {})
+    if verified and (verified.get('fingerprint') != current.item.get('source_fingerprint')
+                     or set(verified.get('files', ())) != set(original)
+                     or verified.get('version') != review_media.feed_version(c, current.item)):
+        return []
+    if _legacy_visible(projection, current) != set(original):
+        return []
+    return original
+
+
 def _shared_gallery(projection, sources):
     """Only original frames common to this publication, never an inferred portrait."""
     first = sources[0].item
@@ -605,11 +659,22 @@ def project(projection, spec, *, allow_suggestions=False, blind_urls=()):
                     or spec.get('reason') == 'Контрольная выборка.' or not urls.isdisjoint(blind_urls))
     result['basis'] = _basis(sides, ordinary=ordinary)
     if ordinary and len(urls) == 1 and len(sides) == 2:
-        gallery = _shared_gallery(projection, sources)
+        legacy = any(a.legacy for a in sources)
+        gallery = legacy_gallery(projection, sources) if legacy else _shared_gallery(projection, sources)
         if gallery:
             result['basis'] = result['basis'] or 'Один пост. Сверьте состав и условия предложений.'
             result['proof'].append(sorted(gallery))
             return dict(result, gallery=gallery)
+        if legacy:
+            for side in sides:
+                for i, album in enumerate(side):
+                    if album.legacy or not (album.assigned or album.common):
+                        continue
+                    visible = _legacy_visible(projection, album)
+                    if not (album.assigned | album.common) <= visible:
+                        side[i] = replace(album, assigned=album.assigned & visible, common=album.common & visible)
+            sources = [album for side in sides for album in side]
+            result['proof'] = [a.proof for a in sources]
         if any(a.assigned for a in sources):
             result['basis'] = result['basis'] or 'Один пост. Сверьте состав и условия предложений.'
             return result

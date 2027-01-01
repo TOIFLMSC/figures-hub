@@ -400,6 +400,7 @@ def _protected(c, items, keys, family_ids, *, carry_photos):
     if any(photo_clarification._blocked(c, d, None) for d in items):
         return True
     identities = sorted(nsfw_policy.identity(d) for d in items)
+    revisions = {(nsfw_policy.identity(d), d.get('source_fingerprint') or '') for d in items}
     for raw, in c.execute("""SELECT value FROM records WHERE kind='nsfw_reviews' AND
             (json_extract(value,'$.item.url')=? OR EXISTS (
              SELECT 1 FROM json_each(json_extract(records.value,'$.items')) AS offer
@@ -408,8 +409,8 @@ def _protected(c, items, keys, family_ids, *, carry_photos):
         if row.get('state') in ('pending', 'family-resolved', 'excluded') or photo_clarification._review_age(c, row):
             return True
         for offer in [row['item'], *row.get('items', [])]:
-            if offer.get('url') == url and (nsfw_policy.identity(offer) not in identities
-                    or offer.get('source_fingerprint') != items[0]['source_fingerprint']
+            if offer.get('url') == url and (
+                    (nsfw_policy.identity(offer), offer.get('source_fingerprint') or '') not in revisions
                     or photo_clarification._blocked(c, offer, None, category=True)):
                 return True
     if any(families.resolve(c, family) != family for family in family_ids):

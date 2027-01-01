@@ -77,6 +77,7 @@ pilot_answers.py
 private_config.py
 public_media.py
 publication_gallery.py
+same_post_quotes.py
 qr_auth.py
 repost_composition.py
 reposts.py

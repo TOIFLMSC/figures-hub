@@ -129,6 +129,8 @@ def archived_cases(c,cases,priorities=None):
         if (case.get('kind') != 'nsfw' and len(set(pair)) >= 2 and set(pair) <= grouped.keys()
                 and len({grouped[k] for k in pair}) == 1):
             result.add(case['id'])
+    import same_post_quotes
+    result.update(same_post_quotes.archived(c, cases))
     return result
 
 
@@ -525,6 +527,9 @@ def _photo_comparison(spec, photos):
                         confirmed=paths, separate_terms=True)
         if shared and i:
             rendered = rendered.replace(gallery([]), '<div class="preview">Общий альбом A и B</div>', 1)
+        elif not paths and any(a.legacy for a in side):
+            rendered = rendered.replace(gallery([]), '<div class="preview empty">Для старой записи нет '
+                                        'отпечатка публикации. Общий альбом не подтверждён.</div>', 1)
         cards.append(rendered)
     basis = photos['basis'] or 'Сравните привязку кадров и условия предложений.'
     html = section(dict(spec, reason=basis, warnings=[]), cards)
