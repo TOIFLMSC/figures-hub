@@ -8,6 +8,7 @@ import forum
 import nightly_review
 import photo_clarification
 import publication_family
+import publication_gallery
 import storage
 
 
@@ -78,8 +79,8 @@ def apply(c, manifest, url, plan):
     choice_review.carry(c, plan['keys'], albums)
     key = 'publication-family:' + family
     proof = storage.meta(c, key)
-    if preview:
-        storage.remember(c, key, dict(proof, preview=preview))
+    stamp = publication_gallery.compositions(c, {url: proof})[url]
+    storage.remember(c, key, dict(proof, preview=preview, composition=stamp))
     return family
 
 

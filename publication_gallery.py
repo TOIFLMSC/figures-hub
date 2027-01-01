@@ -2,9 +2,20 @@
 from collections import defaultdict
 import json
 
-import edition_checks
 import feed_composition
 import feed_queue
+from domain import digest
+
+
+def item_proof(d):
+    """A reparse of the same source can change the price or the meaning of a variant."""
+    fields = ('key', 'lot', 'url', 'source_url', 'source_fingerprint', 'shop_id', 'vendor',
+              'name', 'franchise', 'character', 'variant', 'model_family', 'maker', 'scale',
+              'height_cm', 'production', 'jan', 'sku', 'evidence', 'currency', 'price',
+              'deposit', 'status', 'nsfw', 'nsfw_status', 'source_photo_count', 'photo_scope',
+              'source_text', 'source_superseded', 'source_restricted', 'restricted', 'identity_ambiguous',
+              'condition', 'deadline', 'expected_by', 'released_on', 'defects', 'gallery_source')
+    return digest(json.dumps([d.get(field) for field in fields], sort_keys=True, ensure_ascii=False))
 
 
 def records(c):
@@ -12,16 +23,33 @@ def records(c):
         yield json.loads(raw)
 
 
+def compositions(c, proofs):
+    """A blocked retry can modify a report while both fingerprints stay unchanged."""
+    from storage import meta
+    active = defaultdict(list)
+    for raw, in c.execute("""SELECT value FROM metadata WHERE key GLOB 'feed-composition:*'
+            AND json_extract(value,'$.url') IN (SELECT value FROM json_each(?)) ORDER BY key""",
+            (json.dumps(list(proofs)),)):
+        report = json.loads(raw)
+        url = report['url']
+        if proofs[url]['latest'] in (None, report.get('fingerprint')):
+            active[url].append(report)
+    return {u: digest(json.dumps([active[u], meta(c, feed_composition._context_key(u)),
+                                 feed_composition.mixed_media(c, dict(url=u, source_fingerprint=p['fingerprint']))],
+                                sort_keys=True, ensure_ascii=False))
+            for u, p in proofs.items()}
+
+
 def current(c, families=None):
     """A split, reimport, extra sibling or new source revision invalidates the proof."""
     proofs = {p['source']: p for p in records(c) if families is None or p['family'] in families}
     if not proofs:
         return {}
-    latest = edition_checks.source_revisions(c)
+    reports = compositions(c, proofs)
     grouped = defaultdict(list)
     for row in c.execute("""SELECT json_extract(l.value,'$.url') AS source,
             json_extract(l.value,'$.source_fingerprint'),l.lot,l.edition,m.family,m.variant,
-            json_extract(l.value,'$.source_url')
+            json_extract(l.value,'$.source_url'),l.value
             FROM listings l LEFT JOIN family_members m ON l.edition=m.edition
             WHERE source IN (SELECT value FROM json_each(?))""", (json.dumps(list(proofs)),)):
         grouped[row[0]].append(row)
@@ -30,9 +58,10 @@ def current(c, families=None):
     for url, rows in grouped.items():
         p = proofs[url]
         fp = p['fingerprint']
-        if (not fp or latest.get(url, {fp}) != {fp} or
+        if (not fp or p.get('composition') != reports[url] or
                 meta(c, feed_queue.latest_key(dict(url=url, source=rows[0][6]))) != p.get('latest') or
                 any(row[1] != fp or row[4] != p['family'] for row in rows) or
+                any(p.get('items', {}).get(row[2]) != item_proof(json.loads(row[7])) for row in rows) or
                 sorted(row[2] for row in rows) != p['lots'] or
                 sorted({row[3] for row in rows}) != p['keys'] or
                 len({row[5] for row in rows}) != len(p['keys'])):
@@ -75,7 +104,7 @@ def frames(c, proof, projection):
 
 def present(c, offers, presentations):
     """Only the full library receives the common view, after the portrait filter."""
-    from photo_clarification import Projection
+    from photo_clarification import Projection, allowed_frames
     for d in offers.values():
         d.pop('publication_photos', None)
         d.pop('publication_price', None)
@@ -83,8 +112,10 @@ def present(c, offers, presentations):
     if not proofs:
         return
     projection = Projection(c, {k for p in proofs.values() for k in p['keys']})
+    galleries = {f: frames(c, p, projection) for f, p in proofs.items()}
+    allowed = allowed_frames(c, {n for names in galleries.values() for n in names})
     for p in proofs.values():
-        photos = ['/api/media/' + n for n in frames(c, p, projection)]
+        photos = ['/api/media/' + n for n in galleries[p['family']] if n in allowed]
         for key in p['keys']:
             display = presentations.get(key)
             if display and p['labels'].get(key):

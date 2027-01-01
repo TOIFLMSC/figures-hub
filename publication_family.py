@@ -13,6 +13,7 @@ import identity_merge
 import local_extract
 import nsfw_policy
 import photo_clarification
+import publication_gallery
 import sale_policy
 import shared_gallery_resolution as gallery
 import storage
@@ -37,6 +38,19 @@ _SEPARATE = re.compile(r'\b(?:разные модели|отдельные то�
 _UNIT_CHOICE = re.compile(r'\b(?:одного|одну) из (?:двух|2) (?:персонажей|фигурок|статуй)\b')
 _PRICE = re.compile(r'(?<!\d)(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*'
                     r'(CNY|JPY|RUB|USD|EUR|₽|руб(?:лей|ля|ль)?|юан\w*|иен\w*)(?!\w)', re.I)
+_PRICE_LABEL = re.compile(
+    r'(?:^|[.!?;\n])\s*(?:(?:объявлена|указана|опубликована|опубликованная|отдельная|полная)\s+)*'
+    r'(?:цена|стоимость)\s+(?P<role>за\s+пару(?:\s+фигурок)?|пары(?:\s+фигурок)?|'
+    r'за\s+одну(?:\s+фигурку)?|(?:одиночной|одной|каждой)\s+фигурки)'
+    r'(?:\s+составляет)?\s*[:—–-]?\s*$', re.I)
+_PRICE_UNCERTAIN = re.compile(r'\b(?:цена|стоимость)\s+(?:пока\s+)?не\s+(?:объявлена|указана|подтверждена|известна)\b'
+                              r'|\bне\s+(?:подтверждена|объявлена|указана|известна)\s+(?:цена|стоимость)\b', re.I)
+_PRICE_CONFLICT = re.compile(r'^\s*(?:[,—–:()\-]\s*)?(?:не\s+(?:подтверждена|объявлена|указана|известна)'
+                             r'|депозит|аванс|задаток|доплата|доставка|предоплата|скидка)\b', re.I)
+_SERIES_MARKER = re.compile(r'\b(?:серия|серии|линейка|линейки|две фигурки|двух фигурок|две статуи|'
+                            r'два персонажа|двух персонажей|2 фигурки|2 фигурок)\b')
+_GENERIC_SERIES = re.compile(r'\b(?:предзаказ\w*|pre order|preorder|stock|распродажа|доставка|'
+                             r'лимитированное издание|limited edition|обычная версия|базовая версия)\b')
 _COLOR = re.compile(r'(?:черн|красн|син|голуб|фиолетов|сер|бел|розов|зелен|желт|оранжев)'
                     r'(?:ое|ее|ый|ий|ая|яя|ие|ые)|black|red|blue|white|purple|pink|green|yellow|orange|grey|gray')
 _TIERS = {'standard': 'standard', 'обычная': 'standard', 'стандартная': 'standard',
@@ -75,21 +89,33 @@ def _amounts(item):
     return prices
 
 
+def _published_price(item, *, bundle):
+    """Require a single amount with an explicit price label scoped to this position."""
+    text = item.get('evidence') or ''
+    amounts = _amounts(item)
+    if not amounts or len(amounts) != 1 or sale_policy.ESTIMATE.search(text) or _PRICE_UNCERTAIN.search(text):
+        return None
+    amount = _PRICE.search(text)
+    label = _PRICE_LABEL.search(text[:amount.start()])
+    if not label or ('пар' in label['role'].casefold()) != bundle:
+        return None
+    if _PRICE_CONFLICT.match(text[amount.end():]):
+        return None
+    return amounts[0]
+
+
 def _pair_prices(singles, bundle):
     items = [*singles, bundle]
     if all(d.get('price') is not None for d in items):
         prices = [d['price'] for d in items]
     elif all(d.get('price') is None for d in items):
-        if not all(_SINGLE.search(norm(d.get('evidence') or '')) for d in singles):
-            return False
-        if not _PAIR.search(norm(bundle.get('evidence') or '')):
-            return False
-        if any(len(_amounts(d)) != 1 for d in items):
-            return False
-        prices = [_amounts(d)[0] for d in items]
+        prices = [_published_price(d, bundle=False) for d in singles]
+        prices.append(_published_price(bundle, bundle=True))
     else:
-        return False
-    return max(prices[:-1]) < prices[-1] <= sum(prices[:-1])
+        return None
+    if not all(prices) or not max(prices[:-1]) < prices[-1] <= sum(prices[:-1]):
+        return None
+    return {d['key']: price for d, price in zip(items, prices)}
 
 
 def _pair(items):
@@ -106,7 +132,8 @@ def _pair(items):
         return None
     if bundle.get('height_cm') and any(d.get('height_cm') not in (None, bundle['height_cm']) for d in singles):
         return None
-    if not _pair_prices(singles, bundle):
+    prices = _pair_prices(singles, bundle)
+    if not prices:
         return None
 
     names = {norm(d['character']) for d in singles}
@@ -135,12 +162,15 @@ def _pair(items):
         if len({norm(v) for v in labels.values()}) != 2:
             return None
     labels[bundle['key']] = bundle['variant']
-    return bundle['name'].partition(' — ')[0], labels, 'Две фигурки и общий комплект'
+    result = dict(title=bundle['name'].partition(' — ')[0], labels=labels, reason='Две фигурки и общий комплект')
+    if bundle.get('price') is None:
+        result['evidence_prices'] = prices
+    return result
 
 
 def _series(items, rows):
     """An explicit common series and one unit price, with distinct represented characters."""
-    if len(items) != 2 or not items[0].get('franchise'):
+    if len(items) != 2 or not _known(items[0].get('franchise')):
         return None
     if len({norm(d['character']) for d in items}) != 2:
         return None
@@ -148,8 +178,10 @@ def _series(items, rows):
         return None
     if not all(_SINGLE.search(norm(d.get('evidence') or '')) for d in items):
         return None
-    if not items[0].get('price') and (len(_amounts(items[0])) != 1 or _amounts(items[0]) != _amounts(items[1])):
-        return None
+    if not items[0].get('price'):
+        prices = [_published_price(d, bundle=False) for d in items]
+        if not all(prices) or prices[0] != prices[1]:
+            return None
     # A quoted pair of heights describes the order of the figures, not the price scope.
     if any(_PAIR.search(norm(_HEIGHT_PAIR.sub(' ', d.get('evidence') or ''))) for d in items):
         return None
@@ -177,6 +209,7 @@ def _series(items, rows):
             names.add(norm(character))
             titles.append(title)
     if (len(names) != 2 or not _known(titles[0]) or norm(titles[0]) != norm(titles[1])
+            or _GENERIC_SERIES.search(norm(titles[0]))
             or _COLOR.fullmatch(norm(titles[0])) or norm(titles[0]) in _TIERS):
         return None
     common_line = (len(prefixes) == 2 and _known(prefixes[0]) and norm(prefixes[0]) == norm(prefixes[1]))
@@ -192,9 +225,16 @@ def _series(items, rows):
             return None
     if common_line:
         titles[0] = prefixes[0]+' '+titles[0]
-    if not items[0].get('variant') and not all(norm(titles[0]) in norm(d.get('evidence') or '') for d in items):
-        return None
-    return titles[0], {d['key']: d['character'] for d in items}, 'Одна серия с ценой за фигурку'
+    if not items[0].get('variant'):
+        title = norm(titles[0])
+        if len(title.split()) < 2:
+            return None
+        for d in items:
+            evidence = norm(d.get('evidence') or '')
+            if not _SERIES_MARKER.search(evidence) or ' '+title+' ' not in ' '+evidence+' ':
+                return None
+    return dict(title=titles[0], labels={d['key']: d['character'] for d in items},
+                reason='Одна серия с ценой за фигурку')
 
 
 def _options(items):
@@ -241,7 +281,7 @@ def _options(items):
         reason = 'Комплектации одной модели'
     else:
         return None
-    return titles[0], labels, reason
+    return dict(title=titles[0], labels=labels, reason=reason)
 
 
 def _compatible(items):
@@ -262,7 +302,8 @@ def _compatible(items):
            or d.get('identity_ambiguous') or d.get('identity_issue') or d.get('source_superseded')
            or d.get('source_text') and digest(d['source_text']) != d['source_fingerprint']
            or d.get('gallery_source') not in (None, '', d['url']) or d.get('defects')
-           or preorder_bonus(d) or storage._raw_route_conflict(d) or _SEPARATE.search(norm(d.get('evidence') or ''))
+           or preorder_bonus(d) or storage._raw_route_conflict(d)
+           or any(_SEPARATE.search(norm(d.get(field) or '')) for field in ('evidence', 'source_text'))
            or d.get('deposit') and (not d.get('price') or d['deposit'] > d['price'])
            or any(canonical_scale(v) != d.get('scale') for v in _SCALE.findall(d['name']))
            for d in items):
@@ -472,14 +513,11 @@ def plan(c, url, *, carry_photos=False):
                 or items[0].get('nsfw_status') and families.has_sku_conflict(
                     [(d, row['variant']) for d, row in zip(items, rows)])):
             return None
-    title, labels, reason = proposal
     revision = digest('publication-family-v1', json.dumps(
-        [rows, source, decisions, title, labels, reason], sort_keys=True, ensure_ascii=False))
-    result = dict(keys=keys, lots=sorted(d['lot'] for d in items), title=title, labels=labels, latest=source[0],
-                  fingerprint=items[0]['source_fingerprint'], revision=revision, reason=reason)
-    if len(items) == 3 and all(d.get('price') is None and len(_amounts(d)) == 1 for d in items):
-        result['evidence_prices'] = {d['key']: _amounts(d)[0] for d in items}
-    return result
+        [rows, source, decisions, proposal], sort_keys=True, ensure_ascii=False))
+    return dict(proposal, keys=keys, lots=sorted(d['lot'] for d in items), latest=source[0],
+                fingerprint=items[0]['source_fingerprint'], revision=revision,
+                items={d['lot']: publication_gallery.item_proof(d) for d in items})
 
 
 def apply(c, url, revision, *, carry_photos=False):

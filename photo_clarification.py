@@ -21,6 +21,7 @@ import collection_sources
 from domain import digest, norm, now
 import edition_checks
 import feed_composition
+import feed_queue
 import historical_photos
 import nsfw_policy
 import review_media
@@ -184,6 +185,23 @@ def _versions(rows):
     return matches, not matches
 
 
+def _restricted_reports(c, posts):
+    """A failed retry may veto the old album without changing its text or feed revision."""
+    restricted = set()
+    for value, in c.execute("""SELECT value FROM metadata WHERE key GLOB 'feed-composition:*'
+            AND json_extract(value,'$.url') IN (SELECT value FROM json_each(?))""",
+            (json.dumps(sorted(posts)),)):
+        report = json.loads(value)
+        if not feed_composition.has_category_restriction(report):
+            continue
+        url = report['url']
+        latest = storage.meta(c, feed_queue.latest_key(report))
+        if (latest == report.get('fingerprint') if latest is not None else
+                any(item.get('source_fingerprint') == report.get('source_fingerprint') for _, item in posts[url])):
+            restricted.add(url)
+    return restricted
+
+
 class Projection:
     """Read only the editions in this review and the other rows of their source posts."""
     def __init__(self, c, keys, *, warnings=None, reserved=None):
@@ -210,7 +228,7 @@ class Projection:
             item = json.loads(row['value'])
             posts[item['url']].append((row, item))
         # A filtered sibling can survive only in the historical review journal.
-        restricted = set()
+        restricted = _restricted_reports(c, posts)
         for value, in c.execute("""SELECT value FROM records WHERE kind='nsfw_reviews' AND
                 EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(records.value,'$.items'),
                         json_array(json_extract(records.value,'$.item')))) AS offer
@@ -274,7 +292,7 @@ class Projection:
                 if hidden_accessories:
                     self.excluded[lot] = hidden_accessories
                 siblings.append(album)
-            cast = tuple(sorted({str(a.item.get('character') or '') for a in siblings}))
+            cast = tuple(sorted({a.item['character'] for a in siblings if _named_character(a.item)}))
             for album in siblings:
                 album.cast = cast
             self._assign(siblings)
@@ -328,67 +346,113 @@ def confirmed(c, item, files):
     return ['/api/media/' + n for n in album.shown if n in album.assigned & allowed]
 
 
-def _cached_key(value):
-    """Resolve the key from the original item, never from an unrelated review."""
-    item = json.loads(value)
-    if not item.get('url') or not all(isinstance(v, str) for v in item.get('gallery_urls', [])):
-        return None
-    return review_media.key(item)
+_IMAGE_SUFFIX = re.compile(r'\.(?:jpg|png|webp)')
 
 
-def _category_sources(c, name):
-    cache = [key for key, in c.execute("""SELECT key FROM metadata
-                   WHERE key GLOB 'review-media:*' AND instr(value,?)""", (name,))]
+def _matches(value, names):
+    """Scan each serialized row once, independent of the requested gallery size."""
+    return {name for match in _IMAGE_SUFFIX.finditer(value or '')
+            if (name := value[match.start()-64:match.end()]) in names}
+
+
+def _mentions(c, query, columns, names):
+    """For one thumbnail, filter in SQLite and avoid transferring unrelated rows."""
+    if len(names) == 1:
+        where = ' OR '.join(f'instr({column},?)' for column in columns)
+        for row in c.execute(query + ' AND (' + where + ')', [next(iter(names))] * len(columns)):
+            yield row, names
+        return
+    for row in c.execute(query):
+        found = set().union(*(_matches(row[column], names) for column in columns))
+        if found:
+            yield row, found
+
+
+def _category_sources(c, names):
+    cache = {row['key']: found for row, found in _mentions(c,
+        "SELECT key,value FROM metadata WHERE key GLOB 'review-media:*'", ('value',), names)}
+    query = "SELECT value FROM records WHERE kind='nsfw_reviews'"
     if not cache:
-        return c.execute("SELECT value FROM records WHERE kind='nsfw_reviews' AND instr(value,?)", (name,))
-    c.create_function('review_cache_key', 1, _cached_key, deterministic=True)
-    return c.execute("""SELECT value FROM records WHERE kind='nsfw_reviews' AND
-        (instr(value,?) OR EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(records.value,'$.items'),
-            json_array(json_extract(records.value,'$.item')))) AS offer
-            WHERE review_cache_key(offer.value) IN (SELECT value FROM json_each(?))))""",
-        (name, json.dumps(cache)))
+        for row, found in _mentions(c, query, ('value',), names):
+            yield json.loads(row['value']), found
+        return
+    for value, in c.execute(query):
+        row = json.loads(value)
+        found = _matches(value, names)
+        for item in row.get('items', [row['item']]):
+            if item.get('url') and all(isinstance(v, str) for v in item.get('gallery_urls', [])):
+                found.update(cache.get(review_media.key(item), ()))
+        if found:
+            yield row, found
+
+
+def _listing_sources(c, names):
+    """Keep each name's own set of editions, including detached source albums."""
+    keys = defaultdict(set)
+    for row, found in _mentions(c, """SELECT l.edition,l.value,a.files FROM listings l
+            LEFT JOIN albums a USING(lot) WHERE 1""", ('value', 'files'), names):
+        keys[row['edition']].update(found)
+    revisions = {row['key'].removeprefix('feed-composition-media:'): found for row, found in _mentions(c,
+        "SELECT key,value FROM metadata WHERE key GLOB 'feed-composition-media:*'", ('value',), names)}
+    detached = set().union(*revisions.values())
+    unresolved = set()
+    if revisions:
+        sources = defaultdict(set)
+        for url, revision in c.execute("""SELECT json_extract(value,'$.url'),json_extract(value,'$.revision')
+                FROM metadata WHERE key GLOB 'feed-composition:*' AND json_extract(value,'$.revision')
+                IN (SELECT value FROM json_each(?))""", (json.dumps(list(revisions)),)):
+            sources[url].update(revisions[revision])
+        for key, url in c.execute("""SELECT edition,json_extract(value,'$.url') FROM listings
+                WHERE json_extract(value,'$.url') IN (SELECT value FROM json_each(?))""",
+                (json.dumps(list(sources)),)):
+            keys[key].update(sources[url])
+        # A detached file without its source report may not be revived by a namesake.
+        unresolved = detached.difference(*sources.values())
+    return keys, detached, unresolved
+
+
+def allowed_frames(c, names, *, warnings=None):
+    """Resolve all requested thumbnails against one current, transaction-local projection."""
+    names = {name for name in names if isinstance(name, str) and albums.FILE.fullmatch(name)}
+    if not names:
+        return set()
+    if warnings is None:
+        warnings = historical_photos.warnings_by_url(c)
+    keys, detached, denied = _listing_sources(c, names)
+    listed = set().union(*keys.values())
+    category = set()
+    for row, found in _category_sources(c, names):
+        if blocked_category(c, row, warnings=warnings):
+            denied.update(found)
+        elif row.get('state') in ('pending', 'adult', 'excluded') and found - listed - denied:
+            for item in row.get('items', [row['item']]):
+                category.update(found.intersection(_files(c, item, [])))
+    category.difference_update(listed, denied, detached)
+    allowed = set()
+    if category:
+        folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
+        allowed.update(albums.usable_files(folder, category - albums.promotional_frames(folder)))
+    if listed - denied:
+        projection = Projection(c, keys, warnings=warnings)
+        for siblings in projection._posts.values():
+            requested = set().union(*(keys.get(a.key, ()) for a in siblings))
+            for album in siblings:
+                if album.legacy and not album.protected:
+                    continue
+                frames = requested.intersection(album.files)
+                if album.protected or album.conflict:
+                    denied.update(frames)
+                    continue
+                denied.update(frames.difference(album.shown))
+                labels = album.answer.get('labels', {})
+                denied.update(n for n in frames if labels.get(n) == 'ad')
+                allowed.update(n for n in frames if labels.get(n) not in ('other', 'unsure'))
+    return allowed - denied
 
 
 def media_allowed(c, name, *, warnings=None):
     """An old thumbnail URL must not bypass the current publication restrictions."""
-    keys = {row[0] for row in c.execute("""SELECT l.edition FROM listings l LEFT JOIN albums a USING(lot)
-        WHERE instr(a.files, ?) OR instr(l.value, ?)""", (name, name))}
-    revisions = {row[0].removeprefix('feed-composition-media:') for row in c.execute(
-        """SELECT key FROM metadata WHERE key GLOB 'feed-composition-media:*' AND instr(value, ?)""", (name,))}
-    if revisions:
-        # A detached album is deliberately absent from listings and album attachments.
-        sources = {row[0] for row in c.execute("""SELECT json_extract(value,'$.url') FROM metadata
-            WHERE key GLOB 'feed-composition:*' AND json_extract(value,'$.revision') IN
-            (SELECT value FROM json_each(?))""", (json.dumps(sorted(revisions)),))}
-        if not sources:
-            return False
-        keys.update(row[0] for row in c.execute("""SELECT edition FROM listings WHERE json_extract(value,'$.url')
-                     IN (SELECT value FROM json_each(?))""", (json.dumps(sorted(sources)),)))
-    category_match = False
-    for value, in _category_sources(c, name):
-        row = json.loads(value)
-        if blocked_category(c, row, warnings=warnings):
-            return False
-        if row.get('state') in ('pending', 'adult', 'excluded'):
-            category_match |= any(name in _files(c, item, []) for item in row.get('items', [row['item']]))
-    if not keys:
-        if not category_match or revisions:
-            return False
-        folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-        return name not in albums.promotional_frames(folder) and albums.usable(folder, name)
-    projection = Projection(c, keys, warnings=warnings)
-    if revisions and not any(name in album.files for album in projection.by_lot.values()):
-        return False
-    allowed = False
-    for album in projection.by_lot.values():
-        if name not in album.files or album.legacy and not album.protected:
-            continue
-        if album.protected or album.conflict or name not in album.shown:
-            return False
-        if album.answer.get('labels', {}).get(name) == 'ad':
-            return False
-        allowed |= album.answer.get('labels', {}).get(name) not in ('other', 'unsure')
-    return allowed
+    return name in allowed_frames(c, (name,), warnings=warnings)
 
 
 def _shared_gallery(projection, sources):
@@ -437,12 +501,15 @@ def _shared_gallery(projection, sources):
 
 def _named_character(item):
     """A sculpture title or a studio name alone cannot identify a character."""
-    character = norm(item.get('character') or '')
-    franchise = norm(item.get('franchise') or '')
-    return (franchise not in ('', 'unknown', 'art unknown', 'original', 'оригинал', 'неизвестно')
-            and character not in ('', 'unknown', 'original', 'original character', 'оригинальный персонаж',
-                                  'неизвестно', 'неизвестный персонаж', 'персонаж')
-            and bool(re.search(r'[^\W\d_]', character)))
+    placeholders = {'', 'unknown', 'art unknown', 'original', 'original character', 'original work',
+                    'unnamed', 'no name', 'no title', 'not specified', 'оригинал', 'оригинальный персонаж',
+                    'неизвестно', 'неизвестный', 'неизвестная', 'неизвестный персонаж', 'персонаж',
+                    'не указан', 'не указана', 'не указано', 'без имени', 'без тайтла', 'без названия'}
+    for field in ('character', 'franchise'):
+        aliases = {norm(value) for value in re.split(r'[/()]', item.get(field) or '') if value.strip()}
+        if not aliases or aliases & placeholders or not any(re.search(r'[^\W\d_]', name) for name in aliases):
+            return False
+    return True
 
 
 def _basis(sides, *, ordinary=False):
@@ -539,7 +606,10 @@ def project(projection, spec, *, allow_suggestions=False, blind_urls=()):
             result['basis'] = result['basis'] or 'Один пост. Сверьте состав и условия предложений.'
             result['proof'].append(sorted(gallery))
             return dict(result, gallery=gallery)
-        if not result['basis'] and not any(a.common or a.assigned for a in sources):
+        if any(a.assigned for a in sources):
+            result['basis'] = result['basis'] or 'Один пост. Сверьте состав и условия предложений.'
+            return result
+        if not result['basis'] and not any(a.common for a in sources):
             return dict(result, step='waiting', reason=VERSIONS if gallery is None else MISSING)
     references = result['references'] = _references(sources)
     if result['basis'] or all(any(a.assigned or references.get(a.lot) or (not a.mixed and a.shown)

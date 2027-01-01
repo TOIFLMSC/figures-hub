@@ -488,6 +488,43 @@ class PhotoTests(TestCase):
                     self.assertFalse(c.execute('SELECT 1 FROM duplicate_feedback').fetchone())
                     self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*'").fetchone())
 
+    def test_blocked_reparse_revokes_previous_complete_album(self):
+        import feed_queue
+        self.shared_post()
+        report = dict(url=self.url, source=self.source, fingerprint='post',
+                      source_fingerprint=self.fingerprint, complete=True)
+        with storage.db(self.path) as c:
+            storage.remember(c, feed_queue.latest_key(report), 'post')
+            storage.remember(c, 'feed-composition:active', report)
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 200)
+        with storage.db(self.path) as c:
+            report['last_attempt'] = dict(category_restriction=True, complete=False)
+            storage.remember(c, 'feed-composition:active', report)
+            self.assertFalse(photo_clarification.allowed_frames(c, self.files[:5]))
+        self.assert_deferred(photo_clarification.PROTECTED)
+        self.assertEqual(self.client.get('/media/' + self.files[0]).status_code, 404)
+        with storage.db(self.path) as c:
+            storage.remember(c, feed_queue.latest_key(report), 'new')
+            self.assertEqual(photo_clarification.allowed_frames(c, self.files[:5]), set(self.files[:5]))
+            c.execute('DELETE FROM metadata WHERE key=?', (feed_queue.latest_key(report),))
+            self.assertFalse(photo_clarification.allowed_frames(c, self.files[:5]))
+            storage.remember(c, 'feed-composition:active', dict(report, source_fingerprint='older'))
+            self.assertEqual(photo_clarification.allowed_frames(c, self.files[:5]), set(self.files[:5]))
+
+    def test_unnamed_originals_and_placeholder_aliases_skip_photo_questions(self):
+        for character, franchise in [('Без имени', 'Без тайтла'), ('Неизвестный', 'Не указано'),
+                                     ('Nora', 'Оригинальный персонаж'), ('Nora', 'Без тайтла'),
+                                     ('Без имени / Unknown', 'Story'), ('Nora', 'Без тайтла / No title')]:
+            with self.subTest(character=character, franchise=franchise):
+                with storage.db(self.path) as c:
+                    c.execute("""UPDATE listings SET value=json_set(value,'$.character',?,'$.franchise',?)
+                              WHERE lot=?""", (character, franchise, self.a['lot']))
+                with patch('photo_advice.suggestions', side_effect=AssertionError('Unexpected advice')):
+                    html = self.review.live_questions(set())['cases'][0]['html']
+                self.assertNotIn('photo-form', html)
+        for name in ('A2', '2B', 'Йорха / 2B', 'Рэй Аянами / Rei Ayanami'):
+            self.assertTrue(photo_clarification._named_character(dict(character=name, franchise='Story')))
+
     def test_shared_album_change_invalidates_review_and_hides_foreign_or_restricted_frames(self):
         self.shared_post()
         version = self.review.live_questions(set())['question_revisions']['AB']
@@ -547,6 +584,21 @@ class PhotoTests(TestCase):
         self.assertIn(self.files[0], html)
         self.assertNotIn(self.files[1], html)
         self.assertNotIn('Фото с подтверждённой привязкой', html)
+
+    def test_same_post_with_only_one_confirmed_portrait_compares_without_new_labels(self):
+        self.shared_post()
+        with storage.db(self.path) as c:
+            albums.attach(c, self.b['lot'], self.files[1:5])
+            storage.remember(c, 'photo-assignment:' + self.a['lot'], ['/api/media/' + self.files[0]])
+        with patch('photo_advice.suggestions', side_effect=AssertionError('Unexpected advice')):
+            html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertIn('Сверьте состав и условия предложений', html)
+        self.assertIn('Фото с подтверждённой привязкой', html)
+        self.assertIn(self.files[0], html)
+        for name in self.files[1:]:
+            self.assertNotIn(name, html)
+        self.assertNotIn('photo-form', html)
 
     def test_shared_post_does_not_replace_a_blind_control(self):
         self.shared_post()
@@ -701,6 +753,33 @@ class PhotoTests(TestCase):
             c.execute("""UPDATE listings SET value=json_set(value,'$.source_fingerprint','',
                       '$.nsfw_reason','Персонажу 17 лет') WHERE lot='legacy'""")
         self.assert_deferred(photo_clarification.PROTECTED)
+
+    def test_batch_permissions_match_individual_lookups_with_one_projection(self):
+        self.review.clarify_photos(self.payload())
+        with storage.db(self.path) as c:
+            blocked = dict(self.a, lot='blocked', key='other', url='https://t.me/other/22',
+                           source_restricted=True, source_fingerprint='other')
+            c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                      (blocked['lot'], blocked['key'], storage.dump(blocked)))
+            albums.attach(c, blocked['lot'], [self.files[1]])
+            item = dict(self.b, url='https://t.me/other/34', photo_scope='')
+            storage.save(c, 'nsfw_reviews', dict(item=item, items=[item], state='pending',
+                                                  key=nsfw_policy.identity(item)))
+            image = BytesIO()
+            Image.new('RGB', (80, 80), 'orange').save(image, 'PNG')
+            extra = albums.cache(self.folder, image.getvalue())
+            storage.remember(c, review_media.key(item), dict(files=[extra]))
+            names = self.files + [extra, 'bad.png', self.files[0]]
+            expected = {self.files[0], self.files[-1], extra}
+            with patch.object(photo_clarification, 'Projection', wraps=photo_clarification.Projection) as project, \
+                    patch.object(historical_photos, 'warnings_by_url', wraps=historical_photos.warnings_by_url) as history:
+                self.assertEqual(photo_clarification.allowed_frames(c, names), expected)
+                project.assert_called_once()
+                history.assert_called_once()
+            self.assertEqual({n for n in names if photo_clarification.media_allowed(c, n)}, expected)
+            storage.remember(c, 'feed-composition-media:orphan', [extra, self.files[-1]])
+            self.assertEqual(photo_clarification.allowed_frames(c, names), {self.files[0]})
+            self.assertEqual(photo_clarification.allowed_frames(c, []), set())
 
     def test_cached_category_frame_only_checks_its_own_review(self):
         with storage.db(self.path) as c:

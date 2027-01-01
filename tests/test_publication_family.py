@@ -12,6 +12,7 @@ import feed_composition
 import feed_queue
 import nsfw_policy
 import publication_family as publication
+import publication_gallery
 import storage
 
 
@@ -20,8 +21,8 @@ BASE = dict(url=URL, source_url=URL.rsplit('/', 1)[0], source_fingerprint='first
             shop_id=3, maker='Fictional Studio', scale='1/6', currency='CNY',
             status='preorder', date='2026-12-01', photo_scope='shared', source_photo_count=10)
 SINGLE = ('Открытый предзаказ фигурок по иллюстрации Luma. Опубликованная цена одиночной '
-          'фигурки — 698 CNY. Указаны высоты 28.5–29.8 см без однозначного распределения')
-PAIR = ('Объявлена отдельная цена за пару фигурок — 1350 CNY. Высота фигурок — 28.5–29.8 см. '
+          'фигурки — 643 CNY. Указаны высоты 28.5–29.8 см без однозначного распределения')
+PAIR = ('Объявлена отдельная цена за пару фигурок — 1200 CNY. Высота фигурок — 28.5–29.8 см. '
         'Конкретный продавец и итоговая стоимость заказа не подтверждены')
 
 
@@ -86,8 +87,9 @@ class PublicationFamilyTests(TestCase):
         plan = publication.plan(c, URL)
         self.assertEqual(plan['keys'], sorted(members))
         self.assertEqual(plan['lots'], sorted(item['lot'] for item in items))
+        self.assertEqual(plan['items'], {d['lot']: publication_gallery.item_proof(d) for d in items})
         self.assertEqual(plan['title'], 'Lina & Nora 1/6')
-        self.assertEqual(plan['evidence_prices'], {d['key']: price for d, price in zip(items, (698, 698, 1350))})
+        self.assertEqual(plan['evidence_prices'], {d['key']: price for d, price in zip(items, (643, 643, 1200))})
         self.assertEqual([plan['labels'][item['key']] for item in items],
                          ['Nora', 'Lina', 'Набор из двух фигурок'])
         self.assertEqual(plan, publication.plan(c, URL))
@@ -108,7 +110,7 @@ class PublicationFamilyTests(TestCase):
         self.assertEqual(proof['fingerprint'], 'first')
         self.assertEqual(c.execute('SELECT name FROM figure_families WHERE id=?', (family,)).fetchone()[0],
                          plan['title'])
-        for field in ('keys', 'lots', 'reason', 'labels', 'title', 'evidence_prices'):
+        for field in ('keys', 'lots', 'items', 'reason', 'labels', 'title', 'evidence_prices'):
             self.assertEqual(proof[field], plan[field])
 
     def test_series_with_unit_price(self):
@@ -214,6 +216,19 @@ class PublicationFamilyTests(TestCase):
         self.reject([dict(row, source_fingerprint='') for row in pair()])
         self.reject([dict(row, url='https://t.me/fictional_shop') for row in pair()])
 
+    def test_series_requires_a_name_and_no_contradiction_in_the_original(self):
+        for suffix in ('Предзаказ', 'Лимитированное издание', 'Dress', 'Стандартная версия'):
+            with self.subTest(suffix=suffix):
+                self.reject([dict(row, name=row['character']+' — '+suffix,
+                                  evidence=suffix+'. Цена за одну фигурку 1980 JPY.') for row in series()])
+        self.reject([dict(row, franchise='Unknown') for row in series()])
+        self.reject([dict(row, evidence='Tiny Stars Mini. Цена за одну фигурку 1980 JPY.') for row in series()])
+        text = 'Предзаказ. Разные модели. Nora — Forest Sky, Lina — Night Star. Цена за одну фигурку 1980 JPY.'
+        self.store([dict(row, source_fingerprint=digest(text)) for row in series()])
+        self.assertIsNotNone(publication.plan(self.c, URL))
+        self.c.execute("UPDATE listings SET value=json_set(value,'$.source_text',?)", (text,))
+        self.assertIsNone(publication.plan(self.c, URL))
+
     def test_only_the_photo_answer_can_be_carried(self):
         c = self.c
         first, second = self.store(series())
@@ -275,7 +290,7 @@ class PublicationFamilyTests(TestCase):
     def test_mismatched_bundle_and_terms(self):
         for change in (dict(name='Lina & Iva 1/6 — парный набор'), dict(character='Lina & Iva'),
                        dict(variant='Набор из трёх фигурок'), dict(evidence='Предзаказ открыт'),
-                       dict(evidence='Цена за пару 698 CNY'), dict(evidence='Цена за пару 1350 JPY'),
+                       dict(evidence='Цена за пару 643 CNY'), dict(evidence='Цена за пару 1200 JPY'),
                        dict(price=900), dict(scale='1/4'), dict(status='archive'),
                        dict(maker='Other Studio'), dict(vendor='New Shop'), dict(shop_id=8),
                        dict(currency='RUB'), dict(franchise='Unrelated'), dict(source_fingerprint='new'),
@@ -292,6 +307,37 @@ class PublicationFamilyTests(TestCase):
             rows = pair()
             rows[0].update(change)
             self.reject(rows)
+
+    def test_deposit_or_delivery_quoted_per_figure_is_not_a_purchase_price(self):
+        for role in ('Депозит', 'Аванс', 'Задаток', 'Доплата', 'Доставка', 'Скидка', 'Предоплата'):
+            with self.subTest(role=role):
+                rows = pair()
+                for row in rows:
+                    row['evidence'] = (role+' за пару 190 CNY, итоговая цена не объявлена' if row.get('variant')
+                                       else role+' за одну фигурку 100 CNY, итоговая цена не объявлена')
+                self.reject(rows)
+        for evidence in ('Цена за пару не объявлена, депозит 1200 CNY',
+                         'Цена за пару 1200 CNY (депозит)', 'Цена за пару 1200 CNY — доплата',
+                         'Цена за пару — аванс 1200 CNY', 'Не цена за пару, а доставка 1200 CNY',
+                         'Цена за пару 1200 CNY не подтверждена', 'Предварительная цена за пару 1200 CNY',
+                         'Цена за одну фигурку 1200 CNY. Есть парный набор.',
+                         'За пару 1200 CNY', 'Цена за пару 1200 CNY. Итоговая цена не объявлена.'):
+            with self.subTest(evidence=evidence):
+                rows = pair()
+                rows[-1]['evidence'] = evidence
+                self.reject(rows)
+        rows = pair()
+        rows[0]['evidence'] = 'Цена за одну фигурку не объявлена. Предоплата 643 CNY.'
+        self.reject(rows)
+
+    def test_explicit_unit_and_pair_prices_in_text(self):
+        rows = pair()
+        rows[0]['evidence'] = 'Цена за одну фигурку: 643 CNY.'
+        rows[1]['evidence'] = 'Стоимость одной фигурки составляет 643 CNY.'
+        rows[2]['evidence'] = 'Цена за пару 1 200 CNY.'
+        items = self.store(rows)
+        plan = publication.plan(self.c, URL)
+        self.assertEqual(plan['evidence_prices'], {d['key']: price for d, price in zip(items, (643, 643, 1200))})
 
     def test_saved_family_decisions_and_source_boundaries(self):
         c = self.c
