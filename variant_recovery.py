@@ -3,6 +3,7 @@ import json
 import re
 
 import albums
+import collection_sources
 from domain import Item, digest
 import discovery
 import edition_checks
@@ -20,6 +21,11 @@ import variant_prices as prices
 def _source(c, url, items, fingerprint, observation):
     source = next((d['source_url'] for d in items if d.get('source_url')), '')
     post = dict(url=url, source=source)
+    owners = [shop['id'] for shop in collection_sources.shops(c) if any(
+        entry['url'] == source and entry['role'] not in ('Правила','Отзывы') for entry in shop['sources'])]
+    if (owners != [items[0].get('shop_id')] or
+            not feed_composition._source_enabled(c, dict(post,text=(observation or {}).get('text', '')))):
+        return None
     latest = storage.meta(c, feed_queue.latest_key(post))
     reports = [json.loads(row[0]) for row in c.execute("""
         SELECT value FROM metadata WHERE key GLOB 'feed-composition:*'
@@ -63,7 +69,7 @@ def _source(c, url, items, fingerprint, observation):
             or not all(prices.matches(text, d) for d in items)):
         return None
     post.update(text=text, photo_ids=ids, edited=observation['edited'])
-    if local_extract.publication_products(text):
+    if not feed_composition._source_allowed(c, post) or local_extract.publication_products(text):
         return None
     report = local_extract.offer_coverage(post, [d for d in items if d.get('variant')])
     if report.get('variant_prices') and not nsfw_policy.explicit_age_conflict(dict(nsfw_reason=text)):

@@ -31,6 +31,8 @@ class PriceLine(TestCase):
         self.c = self.enterContext(storage.db(db))
         self.enterContext(patch.object(nsfw_policy, 'ADULT_TELEGRAM_CHANNELS', {'example_store'}))
         storage.remember(self.c, nsfw_policy.SOURCE_RULE_KEY, {'approved':True})
+        self.shop = dict(name='Shop', sources=[dict(url=SOURCE,role='Все данные')])
+        self.assertEqual(storage.save(self.c,'shops',self.shop),1)
         self.files = []
         for color in ('green','purple','yellow'):
             buf = BytesIO()
@@ -110,6 +112,11 @@ class PriceLine(TestCase):
             self.assertIsNone(self.plan(),key)
             c.execute('ROLLBACK TO old')
             c.execute('RELEASE old')
+
+    def test_competing_seller_blocks_recovery(self):
+        self.assertIsNotNone(self.plan())
+        storage.save(self.c,'shops',dict(self.shop,name='Other'))
+        self.assertIsNone(self.plan())
 
     def test_strict_proof_and_rollback(self):
         c = self.c
