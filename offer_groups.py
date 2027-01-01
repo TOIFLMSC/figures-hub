@@ -102,6 +102,19 @@ def _reviewed_reparse(c,items):
 
 def annotate_repeats(c,groups):
     offers={d['lot']:d for group in groups for d in group['offers']}
+    import same_post_quotes
+    for proof in same_post_quotes.current(c):
+        if not offers.keys() >= set(proof['lots']):
+            continue
+        members = [offers[lot] for lot in proof['lots']]
+        primary = offers[proof['primary']]
+        if not primary.get('photos') and any(d.get('photos') for d in members):
+            continue
+        if not primary.get('photos'):
+            primary['publication_photos'] = ['/api/media/'+n for n in proof['files']]
+        for item in members:
+            item['confirmed_quote_member'] = True
+        _attach(primary, members)
     for row in c.execute("SELECT value FROM metadata WHERE key LIKE 'owner-quote-group:%'"):
         record=json.loads(row[0])
         for lot in record['quotes']:

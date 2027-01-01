@@ -32,7 +32,9 @@ def load_catalogue(data):
                 offers[item['lot']] = (item, row['family'], row['variant'])
         feedback = {(r[0],r[1]):r[2] for r in c.execute('SELECT left_key,right_key,decision FROM duplicate_feedback')}
         import publication_gallery
-        for publication in publication_gallery.records(c):
+        import same_post_quotes
+        from itertools import chain
+        for publication in chain(publication_gallery.records(c), same_post_quotes.records(c)):
             for pair in combinations(sorted(publication['keys']), 2):
                 feedback.setdefault(pair, 'choice')
         owner = {}

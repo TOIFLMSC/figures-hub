@@ -345,6 +345,8 @@ def stage(c, post, offers, targets):
     # The normalized offers do not retain the post text. Keep explicit
     # contradictions even when a failed reparse preserves the prior offers.
     report['separate_products'] = bool(SEPARATE_PRODUCTS.search(norm(post['text'])))
+    import same_post_options
+    report['possible_options'] = same_post_options.possible(post['text'])
     s.remember(c, _key(post), report)
     if report.get('mixed_reason'):
         s.remember(c, _context_key(post['url']), _key(post))

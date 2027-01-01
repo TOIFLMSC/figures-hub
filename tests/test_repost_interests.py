@@ -20,7 +20,8 @@ class RepostInterestTests(TestCase):
         s.setup(self.path)
 
     def prepare(self, c, number=11):
-        standard, dlc = prepare_pair(c, number)
+        # Keep the synthetic publication inside the default 12-month search window.
+        standard, dlc = prepare_pair(c, number, date=s.now()[:10])
         choices = reposts.choice_labels(c, number, dlc['url'])
         return next(key for key, label in choices.items() if 'DLC' in label)
 

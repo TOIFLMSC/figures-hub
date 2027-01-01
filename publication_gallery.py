@@ -25,7 +25,7 @@ def records(c):
         yield json.loads(raw)
 
 
-def compositions(c, proofs):
+def compositions(c, proofs, *, legacy_family=False):
     """A blocked retry can modify a report while both fingerprints stay unchanged."""
     from storage import meta
     active = defaultdict(list)
@@ -35,6 +35,10 @@ def compositions(c, proofs):
         report = json.loads(raw)
         url = report['url']
         if proofs[url]['latest'] in (None, report.get('fingerprint')):
+            # Older presentation groups predate this field. An explicit negative
+            # adds no options. Never normalize a same-post identity proof.
+            if legacy_family and report.get('possible_options') is False:
+                del report['possible_options']
             active[url].append(report)
     return {u: digest(json.dumps([active[u], meta(c, feed_composition._context_key(u)),
                                  feed_composition.mixed_media(c, dict(url=u, source_fingerprint=p['fingerprint']))],
@@ -48,6 +52,9 @@ def current(c, families=None):
     if not proofs:
         return {}
     reports = compositions(c, proofs)
+    changed = {u: p for u, p in proofs.items() if p.get('composition') != reports[u]}
+    if changed:
+        reports.update(compositions(c, changed, legacy_family=True))
     grouped = defaultdict(list)
     for row in c.execute("""SELECT json_extract(l.value,'$.url') AS source,
             json_extract(l.value,'$.source_fingerprint'),l.lot,l.edition,m.family,m.variant,

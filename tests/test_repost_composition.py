@@ -42,8 +42,12 @@ def pair(c, number, *, reverse=False, review=False):
     return post, [Item.model_validate(item).model_dump() for item in (standard, dlc)]
 
 
-def prepare_pair(c, number, *, review=False):
+def prepare_pair(c, number, *, review=False, date=None):
     post, items = pair(c, number, review=review)
+    if date is not None:
+        post['date'] = date
+        for item in items:
+            item['date'] = date
     c.execute("INSERT INTO forum_inbox(id,album,url,state) VALUES(?,?,?,'В работе') "
               "ON CONFLICT(id) DO UPDATE SET url=excluded.url,state='В работе'",
               (number, str(number), post['url']))
