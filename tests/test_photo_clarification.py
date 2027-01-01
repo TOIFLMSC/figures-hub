@@ -488,6 +488,125 @@ class PhotoTests(TestCase):
                     self.assertFalse(c.execute('SELECT 1 FROM duplicate_feedback').fetchone())
                     self.assertFalse(c.execute("SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*'").fetchone())
 
+    def package_comparison(self, *, reverse=False, changes=None):
+        self.shared_post()
+        with storage.db(self.path) as c:
+            values = [
+                dict(variant='', evidence='Цена позиции 14 820 ₽. Другая комплектация — 19 500 ₽. Остаток 9 200 ₽.'),
+                dict(variant='С плащом', evidence='Полная стоимость комплектации с плащом 14 820 ₽.'),
+            ]
+            for i, key in enumerate(self.keys):
+                fields = dict(name='Moonlight', character='Lyra', franchise='Sky', price=14820,
+                              currency='RUB', height_cm=24, **values[i])
+                fields.update((changes or {}).get(i, {}))
+                row = json.loads(c.execute('SELECT value FROM listings WHERE edition=?', (key,)).fetchone()[0])
+                c.execute('UPDATE listings SET value=? WHERE edition=?', (storage.dump(row | fields), key))
+            projection = photo_clarification.Projection(c, self.keys)
+            spec = dict(self.spec, keys=self.keys[::-1] if reverse else self.keys)
+            photos = photo_clarification.project(projection, spec)
+            self.assertEqual(photos['step'], 'comparison')
+            self.assertTrue(photos['gallery'])
+            return spec, photos
+
+    def test_shared_comparison_separates_unknown_package_from_another_price(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                spec, photos = self.package_comparison(reverse=reverse)
+                before = photo_clarification.comparison_proof(spec, photos)
+                html = queue.photo_card(spec, photos, 'fresh')['html']
+                header, cards = html.split('<div class="cards">', 1)
+                empty, named = ('B', 'A') if reverse else ('A', 'B')
+                for text in (f'{empty} · 14 820 ₽ · Комплектация не указана',
+                             f'{named} · 14 820 ₽ · С плащом'):
+                    self.assertIn(text, header)
+                    self.assertIn(text, cards)
+                self.assertIn(f'В {empty} тоже «С плащом»? Обе записи по 14 820 ₽.', header)
+                self.assertIn(f'В примечании {empty} сумма 19 500 ₽ относится к другой комплектации.', header)
+                self.assertIn('<p class="shared-question" data-package-hint>', header)
+                self.assertIn('<span data-package-hint>В примечании', header)
+                self.assertEqual(html.count('data-package-hint'), 2)
+                self.assertNotIn('Остаток', header)
+                self.assertEqual(html.count('<details'), 2)
+                for side in photos['sides']:
+                    self.assertIn(side[0].item['evidence'], html)
+                self.assertEqual(before, photo_clarification.comparison_proof(spec, photos))
+                self.assertEqual(html.count('class="zoom"'), 1)
+
+    def test_shared_terms_accept_a_localized_title_and_preserve_missing_fields(self):
+        spec, photos = self.package_comparison(changes={
+            0: dict(character='Лира / Lyra', franchise='Небо / Sky', price=14820.0),
+            1: dict(character='Лира', franchise='Sky', model_family='Lyra 1/6', price=14820.0)})
+        first = photos['sides'][0][0].item
+        del first['variant']
+        html = queue.photo_card(spec, photos, 'fresh')['html']
+        self.assertIn('В A тоже «С плащом»? Обе записи по 14 820 ₽.', html)
+        for field, value in [('price', None), ('currency', None), ('price', '14820'), ('price', False)]:
+            with self.subTest(field=field, value=value):
+                for side in photos['sides']:
+                    item = side[0].item
+                    original = item[field]
+                    if value is None:
+                        del item[field]
+                    else:
+                        item[field] = value
+                    html = queue.photo_card(spec, photos, 'fresh')['html']
+                    self.assertIn('Цена неизвестна', html)
+                    self.assertNotIn('Обе записи по', html)
+                    item[field] = original
+
+    def test_shared_terms_do_not_infer_a_package_from_conflicting_or_missing_data(self):
+        for changes in ({1: dict(price=18000)}, {0: dict(price=None)}, {0: dict(currency='')},
+                        {1: dict(currency='CNY')}, {1: dict(character='Luna')},
+                        {1: dict(maker='Other Studio')}, {1: dict(model_family='Summer'), 0: dict(model_family='Winter')},
+                        {0: dict(variant='Без плаща')}, {1: dict(variant='  ')}):
+            with self.subTest(changes=changes):
+                spec, photos = self.package_comparison(changes=changes)
+                html = queue.photo_card(spec, photos, 'fresh')['html']
+                self.assertNotIn('тоже «', html)
+                self.assertNotIn('Обе записи по', html)
+                if changes.get(0, {}).get('price', 1) is None or changes.get(0, {}).get('currency') == '':
+                    self.assertIn('A · Цена неизвестна · Комплектация не указана', html)
+                    self.assertNotIn('В примечании A сумма', html)
+
+    def test_shared_evidence_is_quoted_once_and_other_prices_need_an_explicit_statement(self):
+        for text in ('Другая комплектация — 14 820 ₽.', 'Другая комплектация — 19 500 CNY.',
+                     'Другая комплектация — 19 500 ₽ или 20 100 ₽.', 'Остаток 19 500 ₽.',
+                     'Другая комплектация — 19 500 ₽. Другая комплектация — 22 000 ₽.',
+                     'Другая комплектация — 19 500 ₽?', 'Другая комплектация — 19 500 ₽ за две штуки.'):
+            with self.subTest(text=text):
+                spec, photos = self.package_comparison(changes={0: dict(evidence=text)})
+                html = queue.photo_card(spec, photos, 'fresh')['html']
+                self.assertNotIn('В примечании A сумма', html)
+                self.assertEqual(html.count(text), 1)
+        evidence = 'Стоимость <b>не уточнена</b> & источник\nДругая комплектация — 19 500 ₽.'
+        label = 'С плащом <img src=x> & "значок"'
+        spec, photos = self.package_comparison(changes={0: dict(evidence=evidence), 1: dict(variant=label)})
+        html = queue.photo_card(spec, photos, 'fresh')['html']
+        self.assertNotIn('<b>не уточнена</b>', html)
+        self.assertNotIn('<img src=x>', html)
+        self.assertEqual(html.count(queue.esc(evidence)), 1)
+        self.assertIn(queue.esc(label), html)
+
+    def test_shared_comparison_preserves_specialized_and_blind_questions(self):
+        spec, photos = self.package_comparison()
+        question = 'Проверить состав набора и бонусы?'
+        spec['html'] = f'<p class="shared-question">{question}</p>' + spec['html']
+        html = queue.photo_card(spec, photos, 'fresh')['html']
+        self.assertIn(f'<p class="shared-question">{question}</p>', html)
+        self.assertEqual(html.count('data-package-hint'), 1)
+        self.assertIn('<span data-package-hint>В примечании', html)
+        self.assertNotIn('тоже «', html)
+        for flag in ('nightly_control', 'signed_pilot'):
+            html = queue.photo_card(dict(spec, **{flag: True}), photos, 'fresh')['html']
+            self.assertNotIn('data-package-hint', html)
+            self.assertNotIn('тоже «', html)
+            self.assertNotIn('В примечании A сумма', html)
+        spec, photos = self.package_comparison()
+        photos['basis'] = 'В одной публикации отдельно указаны набор и входящая в него фигурка'
+        html = queue.photo_card(spec, photos, 'fresh')['html']
+        self.assertIn(photos['basis'], html)
+        self.assertNotIn('тоже «', html)
+
     def test_blocked_reparse_revokes_previous_complete_album(self):
         import feed_queue
         self.shared_post()

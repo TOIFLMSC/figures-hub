@@ -71,7 +71,16 @@ try:
         queue.assemble(report.parent/'choice.html', dict(cases=[]), 'test-token', 8792, set())
     finally:
         choice.doCleanups()
-    print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed, choices=choices)))
+    packages = PhotoTests()
+    try:
+        packages.setUp()
+        spec, photos = packages.package_comparison()
+        comparison = queue.photo_card(spec, photos, 'shared')['html']
+        assert 'тоже «' in comparison and 'В примечании A' in comparison
+    finally:
+        packages.doCleanups()
+    print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed,
+                          comparison=comparison, choices=choices)))
 finally:
     test.doCleanups()
 `;
@@ -264,6 +273,21 @@ async function checkFastPhotos(browser, report, queues, mode='normal') {
 async function checkTarget(browser, report, queues, target, failure) {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
+    if (target === 'live') await page.addInitScript(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        const deadlines = new WeakMap();
+        AbortSignal.timeout = ms => {
+            const signal = timeout(ms);
+            deadlines.set(signal, ms);
+            return signal;
+        };
+        const original = window.fetch;
+        window.budgets = {};
+        window.fetch = (url, opts) => {
+            window.budgets[new URL(url).pathname] = deadlines.get(opts.signal);
+            return original(url, opts);
+        };
+    });
     if (target === 'stored') await page.addInitScript(() => {
         localStorage.setItem('figures-hub-review-v2-unified-active-case', 'AB');
     });
@@ -283,14 +307,47 @@ async function checkTarget(browser, report, queues, target, failure) {
     });
     try {
         const url = pathToFileURL(report).href;
-        await page.goto(url + (target === 'explicit' ? '?case=AB' : ''));
+        await page.goto(url + (target === 'stored' ? '' : '?case=AB'));
         const current = page.locator('.case:visible');
         await current.waitFor();
         assert.equal(await current.getAttribute('data-id'), failure ? 'F0' : 'AB');
+        if (target === 'live') {
+            const limits = await page.evaluate(() => window.budgets);
+            assert.ok(limits['/api/queue'] >= 30000);
+            assert.equal(limits['/api/state'], 12000);
+        }
         if (!failure) assert.equal(await current.locator('.photo-check').count(), 5);
     } finally {
         await page.close();
     }
+}
+
+async function checkSignedComparison(browser, report, queues) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
+    let revision = '';
+    await page.route('http://**/*', route => {
+        const url = new URL(route.request().url());
+        if (route.request().method() === 'OPTIONS') return route.fulfill({headers});
+        const json = url.pathname.endsWith('/state') ? {} : url.port === '8794' ? {cases:[]} :
+            !revision ? queues.held : {...queues.ordinary, question_revisions:{AB:revision},
+                cases:[{id:'AB',html:queues.comparison}]};
+        return route.fulfill({headers,json});
+    });
+    try {
+        await page.goto(pathToFileURL(report).href);
+        await page.waitForFunction(() => questionsLoaded && !queueRefreshing);
+        const card = page.locator('.case[data-id=AB]');
+        assert.equal(await card.count(), 0);
+        for (revision of ['shared','changed']) {
+            await page.evaluate('refreshQueue()');
+            assert.equal(await card.getAttribute('data-signed-pilot'), 'true');
+            assert.equal(await card.getAttribute('data-question-revision'), revision);
+            assert.match(await card.textContent(), /С плащом/);
+            assert.doesNotMatch(await card.textContent(), /тоже «|В примечании A/);
+        }
+    } finally {await page.close();}
 }
 
 async function checkRecovery(browser, report, queues, signed) {
@@ -439,6 +496,8 @@ async function check(browser, report, queues) {
     try {
         const queues = JSON.parse(execFileSync(process.env.REVIEW_PYTHON || 'python',
             ['-B', '-c', fixture, report], {encoding:'utf8'}));
+        await checkTarget(browser, report, queues, 'live');
+        await checkSignedComparison(browser, path.join(folder, 'signed.html'), queues);
         await checkChoice(browser, path.join(folder, 'choice.html'), queues);
         await check(browser, report, queues);
         await checkRecovery(browser, path.join(folder, 'pilot.html'), queues, false);

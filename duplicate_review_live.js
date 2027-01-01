@@ -68,6 +68,8 @@ if(sampleIds.size){
 }
 let explicitTarget='';
 if (requestedCase && cases.some(card=>card.dataset.id===requestedCase)) explicitTarget=activeId=requestedCase;
+// Unified reports load ordinary comparisons from the first queue response.
+else if (familyService?.live_controls && !sampleIds.size && /^[\w-]+$/.test(requestedCase || '')) activeId=requestedCase;
 const requestedReview=new URL(location.href).searchParams.get('review');
 if (requestedReview && /^\d+$/.test(requestedReview)) {
     const current=cases.findLast(card=>card.dataset.kind==='nsfw' && card.dataset.archived!=='true' && card.dataset.id.startsWith(`N-${requestedReview}-`));
@@ -298,7 +300,8 @@ async function request(path, body, family=false) {
         headers: family ? {...headers, 'X-Review-Token':familyService.token} : headers,
         cache: 'no-store',
         ...(body === undefined ? {} : {body: JSON.stringify(body)}),
-        signal: AbortSignal.timeout(12000),
+        // Building the main comparison list can take longer than a state or save request.
+        signal: AbortSignal.timeout(!family && body === undefined && path.startsWith('/api/queue?') ? 30000 : 12000),
     });
     if (!response.ok) throw Object.assign(new Error(`Локальный сервис: ${response.status}`), {status:response.status});
     return response.json();
@@ -452,6 +455,9 @@ function updatePhotoAdvice(card, fresh) {
 }
 
 function protectSignedCard(card, controls) {
+    if (signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) {
+        for (const hint of card.querySelectorAll('[data-package-hint]')) hint.remove();
+    }
     if (!signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) return;
     card.dataset.signedPilot='true';
     card.querySelector('option[value="choice"]')?.remove();
