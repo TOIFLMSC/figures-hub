@@ -71,7 +71,16 @@ try:
         queue.assemble(report.parent/'choice.html', dict(cases=[]), 'test-token', 8792, set())
     finally:
         choice.doCleanups()
-    print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed, choices=choices)))
+    packages = PhotoTests()
+    try:
+        packages.setUp()
+        spec, photos = packages.package_comparison()
+        comparison = queue.photo_card(spec, photos, 'shared')['html']
+        assert 'тоже «' in comparison and 'В примечании A' in comparison
+    finally:
+        packages.doCleanups()
+    print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed,
+                          comparison=comparison, choices=choices)))
 finally:
     test.doCleanups()
 `;
@@ -313,6 +322,34 @@ async function checkTarget(browser, report, queues, target, failure) {
     }
 }
 
+async function checkSignedComparison(browser, report, queues) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
+    let revision = '';
+    await page.route('http://**/*', route => {
+        const url = new URL(route.request().url());
+        if (route.request().method() === 'OPTIONS') return route.fulfill({headers});
+        const json = url.pathname.endsWith('/state') ? {} : url.port === '8794' ? {cases:[]} :
+            !revision ? queues.held : {...queues.ordinary, question_revisions:{AB:revision},
+                cases:[{id:'AB',html:queues.comparison}]};
+        return route.fulfill({headers,json});
+    });
+    try {
+        await page.goto(pathToFileURL(report).href);
+        await page.waitForFunction(() => questionsLoaded && !queueRefreshing);
+        const card = page.locator('.case[data-id=AB]');
+        assert.equal(await card.count(), 0);
+        for (revision of ['shared','changed']) {
+            await page.evaluate('refreshQueue()');
+            assert.equal(await card.getAttribute('data-signed-pilot'), 'true');
+            assert.equal(await card.getAttribute('data-question-revision'), revision);
+            assert.match(await card.textContent(), /С плащом/);
+            assert.doesNotMatch(await card.textContent(), /тоже «|В примечании A/);
+        }
+    } finally {await page.close();}
+}
+
 async function checkRecovery(browser, report, queues, signed) {
     const page = await browser.newPage();
     const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
@@ -460,6 +497,7 @@ async function check(browser, report, queues) {
         const queues = JSON.parse(execFileSync(process.env.REVIEW_PYTHON || 'python',
             ['-B', '-c', fixture, report], {encoding:'utf8'}));
         await checkTarget(browser, report, queues, 'live');
+        await checkSignedComparison(browser, path.join(folder, 'signed.html'), queues);
         await checkChoice(browser, path.join(folder, 'choice.html'), queues);
         await check(browser, report, queues);
         await checkRecovery(browser, path.join(folder, 'pilot.html'), queues, false);

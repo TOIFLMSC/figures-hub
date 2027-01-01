@@ -455,6 +455,9 @@ function updatePhotoAdvice(card, fresh) {
 }
 
 function protectSignedCard(card, controls) {
+    if (signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) {
+        for (const hint of card.querySelectorAll('[data-package-hint]')) hint.remove();
+    }
     if (!signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) return;
     card.dataset.signedPilot='true';
     card.querySelector('option[value="choice"]')?.remove();

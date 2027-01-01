@@ -536,7 +536,9 @@ def _shared_terms(spec, photos):
     prior = re.search(r'<p class="shared-question">(.*?)</p>', spec.get('html', ''), re.S)
     question = unescape(prior[1]) if prior else ''
     left, right = items
-    if (not question and photos['basis'] == 'Один пост. Сверьте состав и условия предложений.'
+    if question:
+        rows.append(f'<p class="shared-question">{esc(question)}</p>')
+    elif (photos['basis'] == 'Один пост. Сверьте состав и условия предложений.'
             and labels.count('') == 1 and prices[0] == prices[1] != 'Цена неизвестна'
             and im.same_character(left, right) and families.producer_identity(left)
             and families.producer_identity(left) == families.producer_identity(right)
@@ -546,12 +548,11 @@ def _shared_terms(spec, photos):
                     for k in ('scale', 'height_cm', 'model_family', 'production'))):
         empty = labels.index('')
         question = f'В {"AB"[empty]} тоже «{labels[1-empty]}»? Обе записи по {prices[0]}.'
-    if question:
-        rows.append(f'<p class="shared-question">{esc(question)}</p>')
+        rows.append(f'<p class="shared-question" data-package-hint>{esc(question)}</p>')
     for letter, item in zip('AB', items):
         amount = _other_package(item)
         if amount:
-            rows.append(f'<span>В примечании {letter} сумма {amount} относится к другой комплектации.</span>')
+            rows.append(f'<span data-package-hint>В примечании {letter} сумма {amount} относится к другой комплектации.</span>')
     return terms, '<aside class="shared-source">' + ''.join(rows) + '</aside>'
 
 

@@ -522,6 +522,9 @@ class PhotoTests(TestCase):
                     self.assertIn(text, cards)
                 self.assertIn(f'В {empty} тоже «С плащом»? Обе записи по 14 820 ₽.', header)
                 self.assertIn(f'В примечании {empty} сумма 19 500 ₽ относится к другой комплектации.', header)
+                self.assertIn('<p class="shared-question" data-package-hint>', header)
+                self.assertIn('<span data-package-hint>В примечании', header)
+                self.assertEqual(html.count('data-package-hint'), 2)
                 self.assertNotIn('Остаток', header)
                 self.assertEqual(html.count('<details'), 2)
                 for side in photos['sides']:
@@ -589,10 +592,13 @@ class PhotoTests(TestCase):
         question = 'Проверить состав набора и бонусы?'
         spec['html'] = f'<p class="shared-question">{question}</p>' + spec['html']
         html = queue.photo_card(spec, photos, 'fresh')['html']
-        self.assertIn(question, html)
+        self.assertIn(f'<p class="shared-question">{question}</p>', html)
+        self.assertEqual(html.count('data-package-hint'), 1)
+        self.assertIn('<span data-package-hint>В примечании', html)
         self.assertNotIn('тоже «', html)
         for flag in ('nightly_control', 'signed_pilot'):
             html = queue.photo_card(dict(spec, **{flag: True}), photos, 'fresh')['html']
+            self.assertNotIn('data-package-hint', html)
             self.assertNotIn('тоже «', html)
             self.assertNotIn('В примечании A сумма', html)
         spec, photos = self.package_comparison()
