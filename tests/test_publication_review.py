@@ -173,6 +173,14 @@ class PublicationReviewTests(TestCase):
         self.assertEqual(self.sweep(), 1)
         with storage.db(self.path) as c:
             self.assertEqual(len(self.archived(c)), 3)
+            for flag in (True, None, 0):
+                storage.remember(c, 'feed-composition:active', dict(report, possible_options=flag))
+                self.assertFalse(self.archived(c))
+            report['possible_options'] = False
+            storage.remember(c, 'feed-composition:active', report)
+            self.assertEqual(len(self.archived(c)), 3)
+            self.assertTrue(all(len(d['publication_photos']) == 3
+                                for g in storage.library(c) for d in g['offers']))
             report['last_attempt'] = dict(category_restriction=True, complete=False)
             storage.remember(c, 'feed-composition:active', report)
             self.assertFalse(self.archived(c))
