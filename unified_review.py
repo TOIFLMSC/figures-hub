@@ -24,11 +24,20 @@ def open_families(audit):
 
 def live_controls(c, audit, specs, known, *, versioned=False, warnings=None):
     """Present the same owner questions as the heartbeat, with a legacy display filter."""
+    index = snapshot(c, audit, specs, warnings)
+    return select_controls(c, specs, index, known, versioned=versioned)
+
+
+def snapshot(c, audit, specs, warnings):
     audit.row_factory = sqlite3.Row
-    audit.execute('BEGIN')
+    if not audit.in_transaction:
+        audit.execute('BEGIN')
     reserved = nightly_family_forecasts.reserved_family_rows(audit)[1]
-    index = review_questions.build(c, dict(cases=list(specs.values())), family_reserved=reserved, warnings=warnings)
-    records = nightly_review.registry(c).get('manual_queue', {})
+    return review_questions.build(c, dict(cases=list(specs.values())), family_reserved=reserved, warnings=warnings)
+
+
+def select_controls(c, specs, index, known, *, versioned=False):
+    records = {} if versioned else nightly_review.registry(c).get('manual_queue', {})
     available = sorted((cid for cid in index.cards if cid in index.open_ids),
                        key=lambda cid: index.questions[cid]['priority'])
     if not versioned:

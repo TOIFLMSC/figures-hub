@@ -229,7 +229,7 @@ def _remap_snapshot(c,snapshot):
     return result
 
 
-def merge(c,keys,target=None,*,catalog_options=False,preserve_variants=False,owner_confirmed=False,confirmed_variants=()):
+def merge(c,keys,target=None,*,catalog_options=False,preserve_variants=False,owner_confirmed=False,confirmed_variants=(),seller_pair=()):
     """Merge verified identities, preserving every edition/lot and delivery."""
     if catalog_options and preserve_variants:raise ValueError('Выберите один способ объединения')
     keys=set(keys)
@@ -276,6 +276,14 @@ def merge(c,keys,target=None,*,catalog_options=False,preserve_variants=False,own
         chosen=min((m for m in members if m['edition'] in group),key=lambda m:(m['family']!=target,m['edition']))['variant']
         confirmed_mapping.update({key:chosen for key in group})
     if len(set(confirmed_mapping.values()))!=len(confirmed_variants):raise ValueError('Пересекаются идентификаторы комплектаций')
+    if seller_pair:
+        # A repeated extraction is one price line. Preserve every sibling
+        # variant and remap delivered snapshots before rebuilding any routes.
+        if (not preserve_variants or confirmed_variants or len(set(seller_pair)) != 2
+                or not set(seller_pair) <= keys):
+            raise ValueError('Неверная привязка предложения.')
+        alias, primary = seller_pair
+        confirmed_mapping[alias] = next(m['variant'] for m in members if m['edition'] == primary)
     previous_ids={m['family'] for m in members}
     for m in members:
         if catalog_options:
@@ -378,7 +386,7 @@ def auto_sweep(path,focus=None,*,report_deferred=False):
         return None if report_deferred else False
 
 
-def _blocked_offers(c, offers, keys):
+def _blocked_offers(c, offers, keys, *, bound_heading=None):
     """Recheck decisions and publication status under the same lock as the merge."""
     import collection_sources
     import storage as s
@@ -387,8 +395,13 @@ def _blocked_offers(c, offers, keys):
     revisions = edition_checks.source_revisions(c)
     for d in offers:
         latest = revisions.get(d['url'])
+        fingerprint = d.get('source_fingerprint')
+        # Only a legacy row whose exact bytes were bound during parsing
+        # may borrow the current sibling's revision. Keep all other checks.
+        if not fingerprint and bound_heading and d['lot'] == bound_heading:
+            fingerprint = offers[0].get('source_fingerprint')
         if (not collection_sources.allows(rule, d) or not sale_policy.active_result(c, d)
-                or latest is not None and latest != {d.get('source_fingerprint')}
+                or latest is not None and latest != {fingerprint}
                 or s.meta(c, 'edition:ambiguous:' + d['key'])
                 or s.meta(c, 'manual-edition:' + d['lot'])
                 or s.meta(c, 'post-identity-review:' + digest(d['url'], d.get('source_fingerprint')))):

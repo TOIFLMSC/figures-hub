@@ -16,6 +16,7 @@ import publication_review
 import same_post_identity
 import same_post_quotes
 import storage
+import variant_recovery
 
 
 def _members(c, keys):
@@ -34,7 +35,8 @@ def _inventory(c, url, plan):
               WHERE edition IN (SELECT value FROM json_each(?)) ORDER BY lot""", (json.dumps(keys),))]
     current = [d for d in offers if d['url'] == url]
     current.sort(key=lambda d: not d.get('source_fingerprint'))
-    if (publication_family._protected(c, current, keys, ids, carry_photos=True)
+    if (publication_family._protected(c, current, keys, ids, carry_photos=True,
+                                      bound_heading=plan.get('bound_heading'))
             or publication_family._category_evidence(c, current, ids) is None):
         raise ValueError('У объявления есть отдельное решение или ограничение.')
     # A second shop or channel is not evidence for the match. Keep it only if it
@@ -93,20 +95,58 @@ def _albums(c, plan):
 def proposals(c, manifest):
     held = publication_review.reserved(c, manifest)
     for url in publication_review.sources(c):
-        plan = same_post_identity.plan(c, url)
+        plan = same_post_identity.plan(c, url) or variant_recovery.plan(c, url)
         if plan and held.isdisjoint(plan['keys']):
             yield url, plan
 
 
-def apply(c, manifest, url, plan):
+def apply(c, manifest, url, plan, *, observation=None):
+    if not c.in_transaction:
+        raise ValueError('Нужна транзакция для сверки.')
+    c.execute('SAVEPOINT seller_quotes')
+    try:
+        return _apply(c, manifest, url, plan, observation)
+    except Exception:
+        c.execute('ROLLBACK TO seller_quotes')
+        raise
+    finally:
+        c.execute('RELEASE seller_quotes')
+
+
+def _apply(c, manifest, url, plan, observation):
     keys = plan['keys']
-    if (not publication_review.reserved(c, manifest).isdisjoint(keys)
-            or same_post_identity.plan(c, url) != plan):
+    pair = plan.get('pair')
+    expected = variant_recovery.plan(c, url, observation) if pair else same_post_identity.plan(c, url)
+    if not publication_review.reserved(c, manifest).isdisjoint(keys) or expected != plan:
         raise ValueError('Изменились данные объявления или контрольная выборка.')
     families, offers, before, anchor = _inventory(c, url, plan)
     relevant, primary = _albums(c, plan)
     starred = {families[k] for k, in c.execute('SELECT key FROM editions WHERE favorite=1') if k in families}
-    family = identity_merge.merge(c, keys, target=anchor)
+    if pair:
+        if len(offers) != len(plan['lots']):
+            raise ValueError('Нужна сверка других публикаций этой комплектации.')
+        primary = plan['primary']
+        if extra := plan.get('extra'):
+            import albums
+            candidate = dict(extra)
+            storage.annotate_source_photos([candidate])
+            storage.store_item(c, candidate)
+            if (candidate['lot'] != extra['lot'] or candidate['key'] != extra['key']
+                    or not publication_review.reserved(c, manifest).isdisjoint([candidate['key']])):
+                raise ValueError('Изменилась привязка новой комплектации.')
+            stored = json.loads(c.execute('SELECT value FROM listings WHERE lot=?', (candidate['lot'],)).fetchone()[0])
+            if any(stored.get(k) != extra.get(k) for k in ('price','deposit','variant','nsfw_status','source_fingerprint')):
+                raise ValueError('Новые условия расходятся с публикацией.')
+            albums.attach(c, candidate['lot'], plan['files'])
+            keys = sorted([*keys, candidate['key']])
+            before[candidate['lot']] = stored['nsfw_status']
+            offers.append(stored)
+        family = identity_merge.merge(c, keys, target=anchor, preserve_variants=True, seller_pair=pair)
+        if len({r[0] for r in c.execute('SELECT variant FROM family_members WHERE family=?',(family,))}) != 2:
+            raise ValueError('Изменился состав комплектаций.')
+        c.execute('UPDATE figure_families SET name=? WHERE id=?', (plan['title'], family))
+    else:
+        family = identity_merge.merge(c, keys, target=anchor)
     choice_review.carry(c, keys, relevant)
     if before != family_category.project(c, family_ids={family}):
         raise ValueError('Изменилась категория предложения.')
@@ -114,14 +154,18 @@ def apply(c, manifest, url, plan):
         post = forum._post_index(c).get((forum.FAVORITES, family))
         if post and post['state'] == 'sent' and post['root']:
             existing = {d['lot']: notifications.offer_signature(edition_checks.annotate(d)) for d in offers
-                        if families[d['key']] not in starred}
+                        if families.get(d['key']) not in starred}
             previous = {k: notifications.offer_signature(v) for k,v in json.loads(post['snapshot']).items()}
             variant = c.execute('SELECT variant FROM family_members WHERE edition=?', (keys[0],)).fetchone()[0]
-            storage.remember(c, 'same-post-favorite:'+family, dict(
+            variants = dict(c.execute('SELECT l.lot,m.variant FROM listings l JOIN family_members m '
+                                      'ON l.edition=m.edition WHERE m.family=?', (family,)))
+            storage.remember(c, 'same-post-favorite:'+family, dict(variants=variants,
                 root=post['root'], variant=variant, previous=previous, offers=existing))
-    proof = dict(url=url, keys=keys, lots=plan['lots'], files=plan['files'],
+    proof = dict(url=url, keys=keys, lots=plan.get('repeated',plan['lots']), files=plan['files'],
                  fingerprint=plan['fingerprint'], primary=primary, family=family,
-                 revision=plan['revision'], stamp=same_post_quotes.stamp(c, url))
+                 revision=plan['revision'], stamp=same_post_quotes.stamp(c, url, price_lines=bool(pair)))
+    if pair:
+        proof['price_heading'] = plan['repeated'][0]
     proof['source'] = next((d['source_url'] for d in offers if d['url'] == url and d.get('source_url')), '')
     proof['latest'] = same_post_quotes.latest(c, proof)
     proof['composition'] = publication_gallery.compositions(c, {url: proof})[url]

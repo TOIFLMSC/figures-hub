@@ -90,7 +90,7 @@ def eligible_pair(keys,active,eligible,priorities):
     return set(keys)<=active or (set(keys)<=eligible and review_priority.rank(priorities.editions,keys)<2)
 
 
-def archived_cases(c,cases,priorities=None):
+def archived_cases(c,cases,priorities=None,*,warnings=None):
     from offer_groups import reviewed_choice_cases
     priorities=priorities or ReviewPriorities(c)
     keys,eligible,category=priorities.scope
@@ -130,7 +130,7 @@ def archived_cases(c,cases,priorities=None):
                 and len({grouped[k] for k in pair}) == 1):
             result.add(case['id'])
     import same_post_quotes
-    result.update(same_post_quotes.archived(c, cases))
+    result.update(same_post_quotes.archived(c, cases, warnings=warnings))
     return result
 
 
@@ -188,9 +188,9 @@ def valid_files(folder,values):
     return list(dict.fromkeys(files))
 
 
-def category_media(c,row,folder,source_identities=None):
+def category_media(c,row,folder,source_identities=None,*,warnings=None):
     import photo_attribution
-    if photo_clarification.blocked_category(c, row):
+    if photo_clarification.blocked_category(c, row, warnings=warnings):
         return [], False, digest('restricted')
     offers=row.get('items',[row['item']]);files=[];reference_files=[]
     shared=False
@@ -228,7 +228,7 @@ def category_media(c,row,folder,source_identities=None):
                     if not (albums.POST.fullmatch(url) or edition_checks.seller_catalog_sku(other) or re.fullmatch(r'https://vk\.ru/wall-\d+_\d+',url)):
                         continue
                     if (not sale_policy.supported(other)
-                            or photo_clarification.blocked_category(c, {'item':other})):continue
+                            or photo_clarification.blocked_category(c, {'item':other}, warnings=warnings)):continue
                     selection=photo_attribution.scoped(c,[other])
                     if other['lot'] in selection:
                         reference_files.extend(valid_files(folder,selection[other['lot']]))

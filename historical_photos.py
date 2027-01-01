@@ -1,5 +1,6 @@
 """Reconstruct boundaries only from a matching archived post. Never manufacture a listing."""
 from collections import defaultdict, Counter
+from functools import cached_property
 import json
 
 import discovery
@@ -23,6 +24,19 @@ def warnings_by_url(c):
                 if isinstance(decision, dict) and decision.get('url'):
                     result[decision['url']].update(warnings)
     return result
+
+
+class WarningSources:
+    """Membership-only view scoped to one review build. Load history on first use."""
+    def __init__(self, c):
+        self.connection = c
+
+    @cached_property
+    def urls(self):
+        return warnings_by_url(self.connection)
+
+    def __contains__(self, url):
+        return url in self.urls
 
 
 def recover(c, url, captures, items, warnings, *, record=False):

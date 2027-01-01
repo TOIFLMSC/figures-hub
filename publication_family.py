@@ -391,9 +391,9 @@ def _source_report(c, items):
     return latest, report
 
 
-def _protected(c, items, keys, family_ids, *, carry_photos):
+def _protected(c, items, keys, family_ids, *, carry_photos, bound_heading=None):
     url = items[0]['url']
-    if identity_merge._blocked_offers(c, items, set(keys)) or families.separation_reason(c, family_ids):
+    if identity_merge._blocked_offers(c, items, set(keys), bound_heading=bound_heading) or families.separation_reason(c, family_ids):
         return True
     if storage.meta(c, 'shared-gallery-owner:'+digest(url)):
         return True

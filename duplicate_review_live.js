@@ -311,7 +311,9 @@ async function syncService(family, refresh) {
     const cards=cases.filter(card=>isFamily(card.dataset.id)===family);
     if (!cards.length && !liveControls) return;
     if (refresh) {
-        const state=await request('/api/state',undefined,family);
+        const ids = cards.map(card=>card.dataset.id).join(',');
+        const scope = !family && liveControls && ids.length<12000 ? '?ids='+encodeURIComponent(ids) : '';
+        const state=await request('/api/state'+scope,undefined,family);
         availableServices.add(family);
         if (family) Object.assign(confirmed,state);
         for (const card of cards) {
@@ -1011,6 +1013,8 @@ dialog.addEventListener('close', () => {
 });
 render();
 sync();
+// Read the two journals and the live question index concurrently on first open.
+if(liveControls)refreshQueue();
 if(versionedQuestions)window.addEventListener('focus',()=>{
     lastStateRefresh=-Infinity;
     sync();

@@ -65,6 +65,7 @@ class Review:
         self.history_lock=RLock()
         self.history_observer=None
         self.history_version=None
+        self.control_cache=None
         self.photo_manifest=None
         self.replace_manifest(manifest)
         with storage.db(database) as c:
@@ -155,6 +156,9 @@ class Review:
         audit=Path(self.database).resolve().with_name('nsfw-retrained-audit.sqlite')
         with self.lock:
             specs=self.specs
+        cache = self.control_cache
+        if cache is not None and versioned:
+            return cache.select(specs, known)
         with self.read_only() as c, closing(sqlite3.connect(audit.as_uri()+'?mode=ro',uri=True)) as family:
             c.execute('BEGIN')
             return unified_review.live_controls(c,family,specs,known,versioned=versioned,
@@ -195,9 +199,13 @@ class Review:
             with self.lock,self.read_only() as connection:
                 return self.state(connection,case_ids)
         selected=self.cases if case_ids is None else case_ids
+        if not selected:
+            return {}
+        restrict = '' if case_ids is None else ' AND a.case_id IN (SELECT value FROM json_each(?))'
+        args = () if case_ids is None else (json.dumps(list(selected)),)
         result={r['case_id']: {k: r[k] for k in ('decision', 'note', 'status', 'detail', 'updated')}
                 for r in c.execute('''SELECT a.* FROM duplicate_review_answers a LEFT JOIN duplicate_review_derived d ON a.case_id=d.case_id
-                    WHERE d.kind IS NULL OR d.kind!='transitive' OR a.status='applied' ''')
+                    WHERE (d.kind IS NULL OR d.kind!='transitive' OR a.status='applied') ''' + restrict, args)
                 if r['case_id'] in selected}
         for case_id in selected:
             spec=self.specs.get(case_id,{})
@@ -1213,7 +1221,9 @@ def create_app(review, report, token, port, *, advice=False):
         raise ValueError('Не задан ключ локального отчёта')
     @asynccontextmanager
     async def lifespan(app):
+        from review_cache import Controls
         review.open_history()
+        review.control_cache = Controls(review.database)
         stop = Event()
         def retry_loop():
             from review_inference_cache import neighbor_inputs
@@ -1253,6 +1263,8 @@ def create_app(review, report, token, port, *, advice=False):
             thread.join(1)
             if advice:
                 advisor.join(65)
+            cache, review.control_cache = review.control_cache, None
+            cache.close()
             review.close_history()
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -1310,8 +1322,12 @@ def create_app(review, report, token, port, *, advice=False):
         return FileResponse(path)
 
     @app.get('/api/state')
-    def state():
-        return review.state()
+    def state(ids: str | None = None):
+        if ids is None:
+            return review.state()
+        with review.lock:
+            selected = review.cases.keys() & set(ids.split(','))
+            return review.state(case_ids=selected)
 
     @app.get('/api/photo-quality')
     def photo_quality_summary():
