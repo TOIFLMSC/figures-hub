@@ -21,6 +21,7 @@ class FamilyAccessoryProjection(TestCase):
         self.addCleanup(review.doCleanups)
         review.setUp()
         self.f = review.f
+        self.body = review.body
 
     def test_shared_frame_after_choice_is_only_an_accessory(self):
         f = self.f
@@ -40,17 +41,41 @@ class FamilyAccessoryProjection(TestCase):
                     self.assertEqual(offers[f.b['lot']]['photos'], ['/api/media/' + n for n in remaining])
                     self.assertNotIn('accessory_photos', offers[f.b['lot']])
                     self.assertEqual(photo_attribution.scoped(c, [f.b])[f.b['lot']], remaining)
+                    item = json.loads(c.execute('SELECT value FROM listings WHERE lot=?',
+                                                (f.b['lot'],)).fetchone()[0])
+                    key = nsfw_policy.identity(item)
+                    row = dict(item=item, key=key, state='pending')
+                    self.assertEqual(nsfw_visual_learning.current_gallery(
+                        c, row, f.folder, {item['url']: {key}}, {item['url']: [item]}), remaining)
+                    self.assertEqual(sfw_media.names(c, [item])[item['lot']], remaining)
                     index = photo_clarification.Projection(c, f.keys)
                     comparison = photo_clarification.project(index, f.spec)
                     self.assertNotIn(f.files[2], [n for side in comparison['sides'] for a in side
                                                   if a.lot == f.b['lot'] for n in a.shown])
                 groups, _ = identity_merge.read_snapshot(f.path)
+                json.dumps(vars(groups[f.b['key']]), sort_keys=True)
                 self.assertEqual(set(groups[f.b['key']].photos), {'file:' + n for n in remaining})
                 self.assertNotIn('file:' + f.files[2], groups[f.b['key']].trusted)
                 with storage.db(f.path) as c:
                     self.assertTrue(identity_merge.snapshot_unchanged(c, groups, list(groups.values())))
                 self.assertEqual(albums.for_delivery(f.path, f.b['lot']),
                                  [(f.folder / 'media' / n).read_bytes() for n in remaining])
+
+    def test_family_accessory_in_remote_cache_cannot_become_a_portrait(self):
+        f = self.f
+        self.assertEqual(f.client.post('/api/decisions?ack=1', json=self.body).status_code, 200)
+        with storage.db(f.path) as c:
+            url = 'https://example.org/photo.png'
+            c.execute("UPDATE listings SET value=json_set(value,'$.gallery_urls',json(?),"
+                      "'$.gallery_cache',json(?),'$.image',?) WHERE lot=?",
+                      (json.dumps([url]), json.dumps({url: f.files[2]}), url, f.b['lot']))
+            group = next(g for g in storage.library(c) if g['key'] == f.b['key'])
+            offer = group['offers'][0]
+            self.assertEqual(offer['photos'], ['/api/media/' + f.files[-1]])
+            self.assertFalse(offer['gallery_cache'])
+            self.assertFalse(offer['gallery_urls'])
+        groups, _ = identity_merge.read_snapshot(f.path)
+        self.assertEqual(set(groups[f.b['key']].photos), {'file:' + f.files[-1]})
 
 
 class LibraryProjection(TestCase):

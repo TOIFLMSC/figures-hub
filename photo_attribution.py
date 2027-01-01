@@ -25,6 +25,11 @@ def _legacy(c, shared):
 
 def family_accessories(c):
     """Include historical labels even when the original gallery is no longer visible."""
+    token = (c.total_changes, c.execute('PRAGMA data_version').fetchone()[0])
+    cached = getattr(c, '_family_accessory_cache', None)
+    if cached and cached[0] == token and c.in_transaction:
+        return cached[1]
+    # Reimports can change the lot ID while preserving the same publication.
     claims = c.execute("""SELECT m.family, frame.key
         FROM metadata p
         JOIN json_each(p.value, '$.labels') frame
@@ -35,26 +40,29 @@ def family_accessories(c):
     result = defaultdict(set)
     for family, name in claims:
         result[family].add(name)
+    if c.in_transaction and hasattr(c, '__dict__'):
+        c._family_accessory_cache = token, result
     return result
 
 
 def _overlaps(c, items, reserved):
     """Look up ordinary albums in affected families in one batch, including cached URLs."""
-    if not reserved:
-        return set()
-    rows = c.execute("""SELECT l.lot, m.family, a.files
+    if not reserved or not items:
+        return {}
+    rows = c.execute("""SELECT l.lot, m.family, a.files, l.value
         FROM family_members m JOIN listings l ON l.edition=m.edition
         LEFT JOIN albums a ON a.lot=l.lot
         WHERE m.family IN (SELECT value FROM json_each(?))""", (json.dumps(list(reserved)),))
-    result = set()
-    for lot, family, local in rows:
+    result = {}
+    for lot, family, local, value in rows:
         if lot not in items:
             continue
-        item = items[lot]
+        item = json.loads(value)
         values = [*json.loads(local or '[]'), *(item.get('gallery_cache') or {}).values(),
-                  *item.get('gallery_urls', []), item.get('image', '')]
-        if any(str(v).removeprefix('/api/media/') in reserved[family] for v in values):
-            result.add(lot)
+                  *(item.get('gallery_urls') or []), item.get('image', '')]
+        names = {str(v).removeprefix('/api/media/') for v in values}
+        if not names.isdisjoint(reserved[family]):
+            result[lot] = names
     return result
 
 
@@ -87,8 +95,9 @@ def _current(c, items, *, delivery=False):
                digest(d['url'], d.get('source_fingerprint')) in guarded}
     reserved = family_accessories(c) if answers else {}
     by_item = {d['lot']: d for d in items}
-    ordinary = _overlaps(c, by_item, reserved) - targets.keys()
-    targets.update({lot: by_item[lot] for lot in ordinary})
+    overlaps = _overlaps(c, by_item, reserved)
+    candidates = overlaps.keys() - targets.keys()
+    targets.update({lot: by_item[lot] for lot in candidates})
     if not targets:
         return {}, set()
     from photo_clarification import Projection
@@ -97,6 +106,7 @@ def _current(c, items, *, delivery=False):
         (json.dumps(list(targets)),))}
     projection = Projection(c, keys, warnings=warnings if shared else None, reserved=reserved)
     result = {}
+    ordinary = set()
     for lot, item in targets.items():
         a = projection.by_lot.get(lot)
         result[lot] = [], []
@@ -104,10 +114,10 @@ def _current(c, items, *, delivery=False):
                 or a.item.get('source_fingerprint') != item.get('source_fingerprint')):
             continue
         a = projection.visible(a)
-        if lot in ordinary and not (a.mixed or a.owner or a.answer):
-            portraits = a.shown
+        if lot in candidates and not (a.mixed or a.owner or a.answer):
+            ordinary.add(lot)
+            portraits = [name for name in a.shown if name in overlaps[lot]]
         else:
-            ordinary.discard(lot)
             portraits = [name for name in a.shown if name in a.assigned]
         result[lot] = portraits, [name for name in a.shown if name in a.accessories]
     return result, ordinary
@@ -137,6 +147,4 @@ def blocked_covers(c, presentations):
               for p in presentations.values() if p.get('family_cover')}
     if not covers:
         return set()
-    # The same publication can acquire a new lot on reimport. Limit the exclusion
-    # to its families, so an unrelated listing can still use the same image.
     return {family for family, names in family_accessories(c).items() if covers.get(family) in names}

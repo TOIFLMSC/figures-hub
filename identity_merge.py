@@ -27,7 +27,7 @@ class Edition:
     trusted: dict = field(default_factory=dict)
     media_state: dict = field(default_factory=dict)
     attributed: dict = field(default_factory=dict)
-    ordinary: set = field(default_factory=set)
+    ordinary: list = field(default_factory=list)
 
 
 def setup(c):
@@ -131,7 +131,7 @@ def read_snapshot(path):
         if d['lot'] in attributed:
             g.attributed[d['lot']] = attributed[d['lot']]
         if d['lot'] in ordinary:
-            g.ordinary.add(d['lot'])
+            g.ordinary.append(d['lot'])
         owner_order=owner_orders.get(d['lot'],{})
         g.media_state[d['lot']]=(json.loads(row['files'] or '[]'),assignments.get(d['lot'],[]),owner_order)
         local=['/api/media/'+v for v in json.loads(row['files'] or '[]')]
@@ -154,6 +154,8 @@ def read_snapshot(path):
             else:identity='url:'+albums.photo_url_key(url);fp=None
             g.photos[identity]=fp
             if fp and url not in paired and name not in paired_names and (not shared or url in assigned):g.trusted[identity]=fp
+    for group in groups.values():
+        group.ordinary.sort()
     return groups,baseline
 
 
