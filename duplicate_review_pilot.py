@@ -48,7 +48,8 @@ def pilot_validation(c,proposals):
                             FROM duplicate_review_answers a LEFT JOIN duplicate_review_derived d ON d.case_id=a.case_id
                             WHERE a.case_id=?''',(proposal['case_id'],)).fetchone()
         keys=sorted(proposal['keys'])
-        if len(keys)!=2 or not answer or answer[3] or sorted(json.loads(answer[0]))!=keys:
+        # Grouping seller choices is not a judgement about product identity.
+        if len(keys)!=2 or not answer or answer[3] or answer[1]=='choice' or sorted(json.loads(answer[0]))!=keys:
             result['pending']+=1
             continue
         if answer[1]!=predicted['decision']:

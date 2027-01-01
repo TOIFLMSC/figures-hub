@@ -10,6 +10,7 @@ import sfw_media
 import storage
 import photo_attribution
 import library_state
+from fh_web.hub import project
 from tests import test_photo_clarification as fixture
 
 
@@ -122,7 +123,7 @@ class LibraryProjection(TestCase):
             self.assertFalse(photo_attribution.gallery(c, [env.a])[env.a['lot']][1])
         self.assertEqual(albums.for_delivery(env.path, 'sibling'), [])
 
-    def test_accessory_cannot_become_a_family_cover(self):
+    def prepare_accessory_cover(self):
         env = self.env
         payload = env.payload()
         payload['labels'][env.files[2]] = 'accessory'
@@ -131,10 +132,56 @@ class LibraryProjection(TestCase):
             family = c.execute('SELECT family FROM family_members WHERE edition=?', (env.a['key'],)).fetchone()[0]
             storage.remember(c, 'owner-family-presentation:' + family,
                              dict(title='Hero', cover=env.files[2]))
-            group = next(g for g in storage.library(c) if g['key'] == env.a['key'])
+
+    def test_accessory_cannot_become_a_family_cover(self):
+        self.prepare_accessory_cover()
+        env = self.env
+        url = '/api/media/' + env.files[2]
+
+        def check(c, visible):
+            grants = {}
+            groups = project(storage.library(c), grants)
+            group = next(g for g in groups if g['key'] == env.a['key'])
             self.assertNotIn('family_cover', group)
             self.assertNotIn('family_cover', group['offers'][0])
-            self.assertEqual(group['offers'][0]['accessory_photos'], ['/api/media/' + env.files[2]])
+            self.assertEqual(group['offers'][0].get('accessory_photos', []), [url] if visible else [])
+            self.assertEqual(url in grants, visible)
+            self.assertEqual(photo_clarification.media_allowed(c, env.files[2]), visible)
+
+        with storage.db(env.path) as c:
+            check(c, True)
+            env.context(c, restricted=True)
+            check(c, False)
+            env.context(c)
+            check(c, True)
+            storage.remember(c, 'feed-composition-media:album', env.files[3:5])
+            check(c, False)
+
+    def test_old_accessory_remains_excluded_after_lot_reimport(self):
+        self.prepare_accessory_cover()
+        env = self.env
+        with storage.db(env.path) as c:
+            c.execute("UPDATE listings SET lot='replacement', value=json_set(value,'$.lot','replacement') "
+                      "WHERE lot=?", (env.a['lot'],))
+            albums.attach(c, 'replacement', env.files[:5])
+            family = c.execute('SELECT family FROM family_members WHERE edition=?', (env.a['key'],)).fetchone()[0]
+            grants = {}
+            group, = project(storage.library(c, family_ids={family}), grants)
+            self.assertNotIn('family_cover', group)
+            self.assertNotIn('family_cover', group['offers'][0])
+            self.assertNotIn('/api/media/' + env.files[2], grants)
+
+    def test_same_file_can_be_a_cover_for_an_independent_family(self):
+        self.prepare_accessory_cover()
+        env = self.env
+        with storage.db(env.path) as c:
+            family = c.execute('SELECT family FROM family_members WHERE edition=?', (env.b['key'],)).fetchone()[0]
+            albums.attach(c, env.b['lot'], [env.files[2]])
+            storage.remember(c, 'owner-family-presentation:' + family,
+                             dict(title='Other Hero', cover=env.files[2]))
+            groups = {g['key']: g for g in storage.library(c)}
+            self.assertNotIn('family_cover', groups[env.a['key']])
+            self.assertEqual(groups[env.b['key']]['family_cover'], '/api/media/' + env.files[2])
 
     def test_only_answered_sources_use_the_override(self):
         env=self.env

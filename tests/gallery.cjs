@@ -34,6 +34,19 @@ const url='http://127.0.0.1:8787/'
        art(b,{}).includes('base.jpg'),ordinaryGallery([{offers:[a]}],{})[0].offers[0].accessory_photos||[]]
    })
    assert.deepEqual(accessory,[['/api/media/portrait.jpg','/api/media/base.jpg'],'Элемент комплектации',false,[]])
+   const cover=await page.evaluate(()=>{
+     const a={lot:'1',photos:[],photo_scope:'shared',accessory_photos:['/api/media/base.png']}
+     const b={lot:'2',photos:['/api/media/shared.png'],photo_scope:'shared'}
+     const g={offers:[a],includeShared:true,familyPhotoOffers:[b]}
+     const root=document.createElement('div')
+     root.innerHTML=art(a,g)
+     const img=root.querySelector('img')
+     photoAlbum(root,a,g,'grid')
+     const first=img.getAttribute('src')
+     img.dispatchEvent(new Event('error'))
+     return [first,img.hidden,img.getAttribute('src')]
+   })
+   assert.deepEqual(cover,['/api/media/shared.png',true,'/api/media/shared.png'])
    const repeatCounts=await page.evaluate(()=>{
      const a={lot:'1',url:'https://t.me/shop/1',shop_id:1,price:100,currency:'RUB'}
      const b={...a,lot:'2',url:'https://t.me/shop/2',repeated_offer_of:'1'}

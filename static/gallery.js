@@ -143,7 +143,9 @@ function photoAlbum(root,d,g,mode='grid',selected='',onChange=()=>{}){
     stage.replaceChildren(img)
   }
   const parent=grid?root:root.querySelector('.photo-stage')
-  let index=Math.max(0,frames.findIndex(f=>f.url===selected))
+  let index=frames.findIndex(f=>f.url===selected)
+  if(index<0)index=grid?frames.findIndex(f=>!f.accessory):0
+  if(index<0)return
   const caption=document.createElement('span')
   caption.className='photo-caption'
   stage.append(caption)
@@ -222,7 +224,7 @@ function photoAlbum(root,d,g,mode='grid',selected='',onChange=()=>{}){
     failed.add(img.dataset.photo||img.getAttribute('src'))
     const frame=frames[index]
     if(frame.fallback&&!failed.has(frame.fallback)){select(index);return}
-    const next=frames.findIndex(f=>!failed.has(f.url)||f.fallback&&!failed.has(f.fallback))
+    const next=frames.findIndex(f=>(!grid||!f.accessory)&&(!failed.has(f.url)||f.fallback&&!failed.has(f.fallback)))
     if(next>=0)select(next)
     else {img.hidden=true;caption.hidden=false;caption.textContent='Фото недоступно у источника'}
   }

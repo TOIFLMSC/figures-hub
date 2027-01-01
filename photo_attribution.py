@@ -86,3 +86,21 @@ def gallery(c, items):
                     accessories.append('/api/media/' + name)
         result[lot] = portraits, accessories
     return result
+
+
+def blocked_covers(c, presentations):
+    """A historical accessory cannot become a family cover when its gallery goes dark."""
+    covers = {p['family_id']: p['family_cover'].removeprefix('/api/media/')
+              for p in presentations.values() if p.get('family_cover')}
+    if not covers:
+        return set()
+    # The same publication can acquire a new lot on reimport. Limit the exclusion
+    # to its families, so an unrelated listing can still use the same image.
+    claims = c.execute("""SELECT m.family, frame.key
+        FROM metadata p
+        JOIN json_each(p.value, '$.labels') frame
+        JOIN listings l ON l.lot=json_extract(p.value,'$.lot')
+                      OR json_extract(l.value,'$.url')=json_extract(p.value,'$.source')
+        JOIN family_members m ON m.edition=l.edition
+        WHERE p.key GLOB 'photo-clarification:*' AND frame.value='accessory'""")
+    return {family for family, name in claims if covers.get(family) == name}

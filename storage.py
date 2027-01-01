@@ -1243,7 +1243,6 @@ def library(c,*,family_ids=None,category_links=None):
     import photo_attribution
     import sfw_media
     attributed=photo_attribution.gallery(c,by_lot.values())
-    accessory_urls=set()
     for lot,d in by_lot.items():
         d['history'],d['history_count']=histories.get(lot,([],0))
         d.pop('accessory_photos',None)
@@ -1253,8 +1252,8 @@ def library(c,*,family_ids=None,category_links=None):
             accessories=[url for url in accessories if not albums.is_promotional(url,excluded)]
             if accessories:
                 d['accessory_photos']=accessories
-                accessory_urls.update(accessories)
     presentations=families.library_presentations(c,grouped)
+    blocked_covers=photo_attribution.blocked_covers(c,presentations)
     families.annotate(c,[dict(g,offers=g['all']) for g in grouped.values()],presentations)
     sources={}
     for group in grouped.values():
@@ -1308,7 +1307,7 @@ def library(c,*,family_ids=None,category_links=None):
     annotate_repeats(c,result)
     for group in result:
         cover=group.get('family_cover')
-        if cover in accessory_urls or albums.is_promotional(cover,excluded):
+        if group['family_id'] in blocked_covers or albums.is_promotional(cover,excluded):
             group.pop('family_cover',None)
             group.pop('family_cover_kind',None)
             for offer in group['offers']:

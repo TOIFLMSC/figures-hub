@@ -358,6 +358,9 @@ class Review:
             from nightly_review import registry,reserved
             import manual_review
             manual=registry(c).get('manual_queue',{})
+            if any(choice=='choice' for _,choice,_ in prepared):
+                manifest_path=Path(self.database).resolve().with_name('duplicate-review-current.json')
+                manifest_stamp=self._file_stamp(manifest_path)
             index=self.check_question_revisions(c,decisions,archived)
             if any(cid in manual or decisions[cid].get('manual_revision') for cid,_,_ in prepared):
                 reserved_cases,reserved_reviews,_=reserved(c)
@@ -414,6 +417,8 @@ class Review:
                 if choice=='choice':
                     import choice_review
                     choice_review.apply(c,self.cases[case_id],index.questions[case_id]['choice_revision'])
+                    if manifest_stamp!=self._file_stamp(manifest_path):
+                        raise ValueError(photo_clarification.CHANGED)
                     c.execute('INSERT INTO duplicate_review_answers VALUES(?,?,?,?,?,?,?)',
                               (case_id,json.dumps(self.cases[case_id]),choice,note,'applied',
                                'Одна карточка, отдельные варианты и цены продавцов.',now()))

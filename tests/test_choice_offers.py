@@ -107,6 +107,46 @@ class ChoiceOffersTests(TestCase):
                 self.c.execute('ROLLBACK TO check_pair')
                 self.c.execute('RELEASE check_pair')
 
+    def test_bundle_price_or_joint_sale_blocks_both_sellers_and_old_revision(self):
+        proposal = self.proposals()
+        before = self.members()
+        for index in (0, 1):
+            for evidence in (
+                    'Цена за 2 фигурки, по отдельности не продаются',
+                    'Общая стоимость двух фигурок 2400 руб.',
+                    'Цена за 2 шт. — 2400 ₽', 'Стоимость обеих фигурок 2400 руб.',
+                    'Цена за 2: 2400 ₽', 'Стоимость 2-х фигурок — 2400 ₽',
+                    'Отдельно не продаются', 'Не продаются по отдельности',
+                    'По отдельности купить нельзя', 'Комплект из двух фигурок',
+                    'В комплекте две фигурки и подставка', 'В комплекте обе статуи',
+                    'Цена за штуку, но продаются только комплектом', 'Price for 2 figures'):
+                with self.subTest(index=index, evidence=evidence):
+                    self.update(index, evidence=evidence)
+                    self.assertIsNone(self.proposals())
+                    with self.assertRaises(ValueError):
+                        choice_offers.apply(self.c, self.keys[::-1], proposal['revision'])
+                    self.assertEqual(before, self.members())
+            self.update(index, evidence=self.items[index]['evidence'])
+
+    def test_accessory_included_does_not_turn_one_figure_into_a_set(self):
+        for index in (0, 1):
+            for evidence in (
+                    'Цена за штуку на выбор, в комплекте подставка',
+                    'Комплектация: фигурка, подставка, сменные руки',
+                    'В комплекте 2 сменные головы. Доставка за 2 дня.',
+                    'Цена за 2 400 ₽, подставка в комплекте.',
+                    'Открыт предзаказ на две фигурки, цена каждой фигурки 1980 JPY'):
+                with self.subTest(index=index, evidence=evidence):
+                    proposal = self.proposals()
+                    self.update(index, evidence=evidence)
+                    revised = self.proposals()
+                    self.assertIsNotNone(revised)
+                    self.assertEqual(proposal['labels'], revised['labels'])
+                    self.assertNotEqual(proposal['revision'], revised['revision'])
+                    with self.assertRaises(ValueError):
+                        choice_offers.apply(self.c, self.keys, proposal['revision'])
+            self.update(index, evidence=self.items[index]['evidence'])
+
     def test_short_heading_requires_full_series_in_evidence(self):
         self.update(0, name='Oshi Works Mini Rebuild of Evangelion Shinji Ikari Kaworu Nagisa')
         self.update(1, name='Nagisa Kaworu Oshi Works')

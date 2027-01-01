@@ -1,8 +1,12 @@
 """End-to-end choice grouping from a comparison after photo clarification."""
 import json
 from unittest import TestCase
+from unittest.mock import patch
 
 import choice_offers
+import choice_review
+import identity_text_learning
+import duplicate_review_pilot as pilot
 import families
 import photo_clarification
 import photo_quality
@@ -35,6 +39,9 @@ class ChoiceReview(TestCase):
 
     def test_one_group_preserves_the_bound_photos_and_scores(self):
         f = self.f
+        proposals = [dict(case_id='AB', keys=f.keys, algorithm=dict(rule='pair', decision='same'))]
+        with storage.db(f.path) as c:
+            pilot.freeze_pilot(c, 'test', proposals)
         for _ in range(2):
             result = f.client.post('/api/decisions?ack=1', json=self.body)
             self.assertEqual(result.status_code, 200, result.text)
@@ -43,10 +50,29 @@ class ChoiceReview(TestCase):
             self.assertEqual(len({families.membership(c,k)['family'] for k in f.keys}), 1)
             self.assertEqual(len({families.membership(c,k)['variant'] for k in f.keys}), 2)
             self.assertFalse(c.execute('SELECT 1 FROM duplicate_feedback').fetchone())
+            self.assertEqual(pilot.pilot_validation(c, proposals)[('pair', 'same')],
+                             dict(confirmed=0, corrected=0, pending=1))
             current = photo_clarification.Projection(c, f.keys).by_lot[f.a['lot']]
             self.assertEqual(current.assigned, {f.files[0]})
             self.assertEqual(current.accessories, {f.files[2]})
             self.assertEqual(photo_quality.summary(c)['albums'], 1)
+        catalogue = identity_text_learning.load_catalogue(f.folder)
+        self.assertFalse(identity_text_learning.pair_examples(*catalogue))
+
+    def test_external_replacement_rolls_back_group_and_journal(self):
+        f = self.f
+        original = choice_review.apply
+
+        def changed(*args):
+            original(*args)
+            (f.folder/'duplicate-review-current.json').write_text('{"cases":[]}', encoding='utf8')
+
+        with patch.object(choice_review, 'apply', changed):
+            self.assertEqual(f.client.post('/api/decisions?ack=1', json=self.body).status_code, 409)
+        with storage.db(f.path, read_only=True) as c:
+            self.assertEqual(len({families.membership(c,k)['family'] for k in f.keys}), 2)
+            self.assertTrue(choice_offers.candidate(c, f.keys))
+            self.assertEqual(c.execute("SELECT count(*) FROM metadata WHERE key GLOB 'photo-clarification:*'").fetchone()[0], 1)
 
     def test_unversioned_or_stale_cannot_group(self):
         f = self.f

@@ -12,10 +12,16 @@ from domain import compatible_title, digest, norm
 from duplicate_review_pilot import pilot_signature
 
 
-# A plural preorder announcement or a price per figure is not a set price.
+# An accessory "в комплекте" or a plural preorder announcement is not a set price.
 _BUNDLE = re.compile(
-    r'\b(?:набор\w*|комплект\w*|сет|пара|парн\w*|вместе|bundle|set|pair|duo|both|together|'
-    r'за\s+(?:обоих|обеих|обе|оба|двоих|двух|две|два|всех|пару)|обе\s+фигурки|2\s+in\s+1)\b', re.I)
+    r'\b(?:набор|набором|наборы|комплект|комплектом|комплекты|сет|пара|парн\w*|вместе|bundle|set|pair|duo|both|together|'
+    r'за\s+(?:обоих|обеих|обе|оба|двоих|двух|две|два|всех|пару)|обе\s+фигурки|2\s+in\s+1)\b'
+    r'|\b(?:за|for)\s+(?:[2-9]|[1-9]\d+)\s*(?:шт(?:ук[аи]?)?|фигур\w*|стату\w*|figures|statues|pcs)\b'
+    r'|\b(?:цена|стоимость|сумма)\s+(?:двух|обеих|обоих|2(?:-х)?)\s*(?:фигур\w*|стату\w*|шт\w*|персонажей)\b'
+    r'|\b(?:цена|стоимость|сумма|итого)\s+(?:за|на)\s+2(?=\s*[:—,;.]|$)'
+    r'|\b(?:в комплекте|в наборе|комплектация)\s*:?\s*(?:две|два|обе|оба|2)\s*(?:фигур\w*|стату\w*|персонаж\w*)\b'
+    r'|\bне прода\w*\s+(?:по отдельности|отдельно|поштучно)\b'
+    r'|\b(?:по отдельности|отдельно|поштучно)\s+(?:не прода\w*|(?:купить\s+)?нельзя)\b', re.I)
 _PREFIX = re.compile(r'^(?:предзаказ\s+открыт|открыт\s+предзаказ|pre-?order|фигурка|figure)\b', re.I)
 _SEPARATOR = re.compile(r'\s*(?:,|&)\s*|\s+(?:и|или|либо|and|or)\s+', re.I)
 
@@ -153,6 +159,15 @@ def candidate(c, keys):
             or any(row['manual'] or not row['lot'] or families.resolve(c, row['family']) != row['family']
                    for row in rows) or families.separation_reason(c, roots)):
         return
+    items = [json.loads(row['value']) for row in rows]
+    if any(d.get('key') != row['edition'] or d.get('lot') != row['lot'] or not d.get('character')
+           for row, d in zip(rows, items)):
+        return
+    if not _compatible(*items):
+        return
+    result = _labels(*items) or _labels(*reversed(items))
+    if not result:
+        return
     if c.execute('''SELECT 1 FROM duplicate_feedback WHERE left_key IN (?,?) AND right_key IN (?,?)''',
                  keys+keys).fetchone():
         return
@@ -161,14 +176,7 @@ def candidate(c, keys):
                WHERE ? IN (SELECT value FROM json_each(keys_json))
                  AND ? IN (SELECT value FROM json_each(keys_json))''', keys).fetchone():
         return
-    items = [json.loads(row['value']) for row in rows]
-    if any(d.get('key') != row['edition'] or d.get('lot') != row['lot'] or not d.get('character')
-           for row, d in zip(rows, items)):
-        return
-    if not _compatible(*items):
-        return
-    result = _labels(*items) or _labels(*reversed(items))
-    if not result or identity_merge._blocked_offers(c, items, set(keys)):
+    if identity_merge._blocked_offers(c, items, set(keys)):
         return
     if any(_protected(c, d, row['family']) for d, row in zip(items, rows)):
         return

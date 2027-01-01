@@ -34,8 +34,12 @@ def load_catalogue(data):
         owner = {}
         for row in c.execute('''SELECT a.keys_json,a.decision FROM duplicate_review_answers a
                 LEFT JOIN duplicate_review_derived d ON a.case_id=d.case_id
-                WHERE a.status='applied' AND d.case_id IS NULL AND a.decision IN ('same','variants','distinct')'''):
+                WHERE a.status='applied' AND d.case_id IS NULL AND a.decision IN ('same','variants','distinct','choice')'''):
             keys = tuple(sorted(json.loads(row['keys_json'])))
+            if row['decision'] == 'choice':
+                # In-memory veto only. A common card does not imply a common character.
+                feedback.setdefault(keys, 'choice')
+                continue
             if len(keys) == 2 and feedback.get(keys) == row['decision']:
                 owner[keys] = row['decision']
         return offers, owner, feedback
