@@ -1,5 +1,6 @@
 """End-to-end choice grouping from a comparison after photo clarification."""
 import json
+import albums
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -73,6 +74,17 @@ class ChoiceReview(TestCase):
             self.assertEqual(len({families.membership(c,k)['family'] for k in f.keys}), 2)
             self.assertTrue(choice_offers.candidate(c, f.keys))
             self.assertEqual(c.execute("SELECT count(*) FROM metadata WHERE key GLOB 'photo-clarification:*'").fetchone()[0], 1)
+
+    def test_accessory_cannot_replace_another_manual_portrait(self):
+        f = self.f
+        with storage.db(f.path) as c:
+            albums.attach(c, f.b['lot'], [f.files[2]])
+            storage.remember(c, 'photo-assignment:'+f.b['lot'], ['/api/media/'+f.files[2]])
+        info = f.review.live_questions(set())
+        self.assertNotIn('value="choice"', info['cases'][0]['html'])
+        self.body['AB']['question_revision'] = info['question_revisions']['AB']
+        self.assertEqual(f.client.post('/api/decisions?ack=1', json=self.body).status_code, 409)
+        self.assertFalse(f.review.state())
 
     def test_unversioned_or_stale_cannot_group(self):
         f = self.f

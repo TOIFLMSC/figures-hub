@@ -12,14 +12,17 @@ from domain import compatible_title, digest, norm
 from duplicate_review_pilot import pilot_signature
 
 
-# An accessory "в комплекте" or a plural preorder announcement is not a set price.
+# Match inflected set nouns, keeping "в комплекте" and "в наборе" for the
+# separate contents check. Those phrases may describe just a stand.
 _BUNDLE = re.compile(
-    r'\b(?:набор|набором|наборы|комплект|комплектом|комплекты|сет|пара|парн\w*|вместе|bundle|set|pair|duo|both|together|'
+    r'\b(?:набор|комплект)(?:а|у|ом|ы|ов|ам|ами|ах)?\b'
+    r'|\b(?:сет|пара|парн\w*|вместе|bundle|set|pair|duo|both|together|'
     r'за\s+(?:обоих|обеих|обе|оба|двоих|двух|две|два|всех|пару)|обе\s+фигурки|2\s+in\s+1)\b'
     r'|\b(?:за|for)\s+(?:[2-9]|[1-9]\d+)\s*(?:шт(?:ук[аи]?)?|фигур\w*|стату\w*|figures|statues|pcs)\b'
     r'|\b(?:цена|стоимость|сумма)\s+(?:двух|обеих|обоих|2(?:-х)?)\s*(?:фигур\w*|стату\w*|шт\w*|персонажей)\b'
     r'|\b(?:цена|стоимость|сумма|итого)\s+(?:за|на)\s+2(?=\s*[:—,;.]|$)'
-    r'|\b(?:в комплекте|в наборе|комплектация)\s*:?\s*(?:две|два|обе|оба|2)\s*(?:фигур\w*|стату\w*|персонаж\w*)\b'
+    r'|\b(?:в комплекте|в наборе|комплектация)\s*:?\s*(?:из\s+)?'
+    r'(?:две|два|двух|обе|оба|2)\s*(?:фигур\w*|стату\w*|персонаж\w*)\b'
     r'|\bне прода\w*\s+(?:по отдельности|отдельно|поштучно)\b'
     r'|\b(?:по отдельности|отдельно|поштучно)\s+(?:не прода\w*|(?:купить\s+)?нельзя)\b', re.I)
 _PREFIX = re.compile(r'^(?:предзаказ\s+открыт|открыт\s+предзаказ|pre-?order|фигурка|figure)\b', re.I)

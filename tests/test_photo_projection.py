@@ -12,6 +12,45 @@ import photo_attribution
 import library_state
 from fh_web.hub import project
 from tests import test_photo_clarification as fixture
+from tests import test_choice_review
+
+
+class FamilyAccessoryProjection(TestCase):
+    def setUp(self):
+        review = test_choice_review.ChoiceReview()
+        self.addCleanup(review.doCleanups)
+        review.setUp()
+        self.f = review.f
+
+    def test_shared_frame_after_choice_is_only_an_accessory(self):
+        f = self.f
+        for photos in ([f.files[2]], [f.files[2], f.files[-1]]):
+            with self.subTest(photos=photos):
+                with storage.db(f.path) as c:
+                    albums.attach(c, f.b['lot'], photos)
+                if len(photos) == 1:
+                    revision = f.review.live_questions(set())['question_revisions']['AB']
+                    reply = f.client.post('/api/decisions?ack=1',
+                                          json={'AB': dict(decision='choice', question_revision=revision)})
+                    self.assertEqual(reply.status_code, 200, reply.text)
+                remaining = photos[1:]
+                with storage.db(f.path) as c:
+                    offers = {d['lot']: d for g in storage.library(c) for d in g['offers']}
+                    self.assertEqual(offers[f.a['lot']]['accessory_photos'], ['/api/media/' + f.files[2]])
+                    self.assertEqual(offers[f.b['lot']]['photos'], ['/api/media/' + n for n in remaining])
+                    self.assertNotIn('accessory_photos', offers[f.b['lot']])
+                    self.assertEqual(photo_attribution.scoped(c, [f.b])[f.b['lot']], remaining)
+                    index = photo_clarification.Projection(c, f.keys)
+                    comparison = photo_clarification.project(index, f.spec)
+                    self.assertNotIn(f.files[2], [n for side in comparison['sides'] for a in side
+                                                  if a.lot == f.b['lot'] for n in a.shown])
+                groups, _ = identity_merge.read_snapshot(f.path)
+                self.assertEqual(set(groups[f.b['key']].photos), {'file:' + n for n in remaining})
+                self.assertNotIn('file:' + f.files[2], groups[f.b['key']].trusted)
+                with storage.db(f.path) as c:
+                    self.assertTrue(identity_merge.snapshot_unchanged(c, groups, list(groups.values())))
+                self.assertEqual(albums.for_delivery(f.path, f.b['lot']),
+                                 [(f.folder / 'media' / n).read_bytes() for n in remaining])
 
 
 class LibraryProjection(TestCase):
@@ -182,6 +221,9 @@ class LibraryProjection(TestCase):
             groups = {g['key']: g for g in storage.library(c)}
             self.assertNotIn('family_cover', groups[env.a['key']])
             self.assertEqual(groups[env.b['key']]['family_cover'], '/api/media/' + env.files[2])
+            self.assertEqual(groups[env.b['key']]['offers'][0]['photos'], ['/api/media/' + env.files[2]])
+        groups, _ = identity_merge.read_snapshot(env.path)
+        self.assertIn('file:' + env.files[2], groups[env.b['key']].photos)
 
     def test_only_answered_sources_use_the_override(self):
         env=self.env

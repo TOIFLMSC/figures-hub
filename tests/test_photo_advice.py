@@ -50,6 +50,19 @@ class Advice(TestCase):
             self.assertNotIn(marker.encode(), sent)
         self.hub.usage.assert_called_once()
 
+    def test_hints_are_committed_against_the_same_accessory_filter(self):
+        f = self.f
+        with storage.db(f.path) as c:
+            storage.remember(c, 'photo-clarification:prior', dict(lot=f.a['lot'], source=f.url,
+                              labels={f.files[2]: 'accessory'}))
+        self.assertEqual(self.process(), 4)
+        self.assertEqual(self.process(), 0)
+        self.handler.assert_called_once()
+        with storage.db(f.path, read_only=True) as c:
+            step = f.review.current_questions(c)[0].photos['AB']
+            self.assertNotIn(f.files[2], step['suggestions'])
+            self.assertEqual(len(step['suggestions']), 4)
+
     def test_no_file_or_public_channel_list_needed(self):
         (self.data / 'photo-sol-public.json').write_text('invalid')
         for flag in ('nsfw', 'rights_restricted', 'no_forward'):

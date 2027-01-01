@@ -27,6 +27,7 @@ class Edition:
     trusted: dict = field(default_factory=dict)
     media_state: dict = field(default_factory=dict)
     attributed: dict = field(default_factory=dict)
+    ordinary: set = field(default_factory=set)
 
 
 def setup(c):
@@ -111,7 +112,7 @@ def read_snapshot(path):
             FROM listings l JOIN family_members m ON m.edition=l.edition LEFT JOIN albums a ON a.lot=l.lot''')]
         for row in rows:
             row['offer'] = dict(json.loads(row['value']), checked=row['checked'])
-        attributed = photo_attribution.scoped(c, [row['offer'] for row in rows])
+        attributed, ordinary = photo_attribution.evidence(c, [row['offer'] for row in rows])
         assignments={r[0].removeprefix('photo-assignment:'):json.loads(r[1]) for r in c.execute("SELECT key,value FROM metadata WHERE key LIKE 'photo-assignment:%'")}
         owner_orders={r[0].removeprefix('owner-gallery-order:'):json.loads(r[1]) for r in c.execute("SELECT key,value FROM metadata WHERE key LIKE 'owner-gallery-order:%'")}
         baseline={r[0] for r in c.execute('SELECT edition FROM duplicate_baseline')} if c.execute("SELECT 1 FROM sqlite_master WHERE name='duplicate_baseline'").fetchone() else {r['edition'] for r in rows}
@@ -129,6 +130,8 @@ def read_snapshot(path):
         g.offers.append(d)
         if d['lot'] in attributed:
             g.attributed[d['lot']] = attributed[d['lot']]
+        if d['lot'] in ordinary:
+            g.ordinary.add(d['lot'])
         owner_order=owner_orders.get(d['lot'],{})
         g.media_state[d['lot']]=(json.loads(row['files'] or '[]'),assignments.get(d['lot'],[]),owner_order)
         local=['/api/media/'+v for v in json.loads(row['files'] or '[]')]
@@ -142,7 +145,8 @@ def read_snapshot(path):
             name=(cached.get(url) or url.removeprefix('/api/media/')).removeprefix('/api/media/')
             # A clarification filters the frozen comparison. Its own, separately
             # versioned answer cannot introduce new evidence into a signed control.
-            if d['lot'] in attributed and (name not in attributed[d['lot']] or url not in assigned):
+            if d['lot'] in attributed and (name not in attributed[d['lot']]
+                    or (d['lot'] not in ordinary and url not in assigned)):
                 continue
             if albums.FILE.fullmatch(name):
                 if name not in fingerprints:fingerprints[name]=albums.stored_fingerprint(directory,name)
@@ -342,7 +346,8 @@ def snapshot_unchanged(c,groups,affected):
     if fresh != expected:
         return False
     attributed = {lot: names for g in groups.values() for lot, names in g.attributed.items() if lot in expected}
-    return attributed == photo_attribution.scoped(c, [row[4] for row in fresh.values()])
+    ordinary = {lot for g in groups.values() for lot in g.ordinary if lot in expected}
+    return (attributed, ordinary) == photo_attribution.evidence(c, [row[4] for row in fresh.values()])
 
 
 def protected_category(c, offers, families_ids):

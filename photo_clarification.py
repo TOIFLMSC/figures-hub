@@ -10,7 +10,7 @@ write transaction. Only the separate comparison POST can close the case.
 Unresolved cases wait for independent evidence without asking the same question.
 """
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 import re
@@ -186,12 +186,16 @@ def _versions(rows):
 
 class Projection:
     """Read only the editions in this review and the other rows of their source posts."""
-    def __init__(self, c, keys, *, warnings=None):
+    def __init__(self, c, keys, *, warnings=None, reserved=None):
         self.connection = c
         self.by_key = defaultdict(list)
         self.by_lot = {}
+        self.excluded = {}
         if not keys:
             return
+        if reserved is None:
+            from photo_attribution import family_accessories
+            reserved = family_accessories(c)
         folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
         hidden = albums.promotional_frames(folder)
         rule = collection_sources.policy(c)
@@ -263,11 +267,23 @@ class Projection:
                               conflict, legacy, version_conflict)
                 self.by_lot[lot] = album
                 self.by_key[album.key].append(album)
+                hidden_accessories = reserved.get(row['family'], set()).intersection(files)
+                if hidden_accessories:
+                    self.excluded[lot] = hidden_accessories
                 siblings.append(album)
             cast = tuple(sorted({str(a.item.get('character') or '') for a in siblings}))
             for album in siblings:
                 album.cast = cast
             self._assign(siblings)
+
+    def visible(self, album):
+        """Filter copies in the same family without changing the original album or its journal key."""
+        excluded = self.excluded.get(album.lot)
+        if not excluded:
+            return album
+        return replace(album, shown=[n for n in album.shown if n not in excluded or n in album.accessories],
+                       choices=[n for n in album.choices if n not in excluded],
+                       assigned=album.assigned - excluded, common=album.common - excluded)
 
     @staticmethod
     def _assign(siblings):
@@ -296,12 +312,14 @@ def confirmed(c, item, files):
     if not c.execute("""SELECT 1 FROM metadata WHERE key GLOB 'photo-clarification:*'
                      AND json_extract(value,'$.lot')=? LIMIT 1""", (item['lot'],)).fetchone():
         return None
-    album = Projection(c, {item['key']}).by_lot.get(item['lot'])
+    projection = Projection(c, {item['key']})
+    album = projection.by_lot.get(item['lot'])
     if not album or not album.answer:
         return None
     if (album.conflict or album.protected or album.item['url'] != item['url']
             or album.item.get('source_fingerprint') != item.get('source_fingerprint')):
         return []
+    album = projection.visible(album)
     allowed = {_name(item, v) for v in files}
     return ['/api/media/' + n for n in album.shown if n in album.assigned & allowed]
 
@@ -435,9 +453,9 @@ def _suggestions(c, album):
 
 def project(projection, spec, *, allow_suggestions=False, blind_urls=()):
     """Return a display step and evidence. The signed proposal and its ID stay intact."""
-    sides = [projection.by_key[key] for key in spec.get('keys', [])]
+    sides = [[projection.visible(a) for a in projection.by_key[key]] for key in spec.get('keys', [])]
     sources = [album for side in sides for album in side]
-    if not any(a.mixed or a.protected or a.conflict for a in sources):
+    if not any(a.mixed or a.protected or a.conflict or a.lot in projection.excluded for a in sources):
         return None
     result = dict(step='comparison', sides=sides, proof=[a.proof for a in sources], basis='', references={})
     if any(a.version_conflict for a in sources):

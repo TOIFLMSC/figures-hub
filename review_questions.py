@@ -7,6 +7,7 @@ import json
 import duplicate_review_pilot as pilot
 import duplicate_review_queue as queue
 import choice_offers
+import choice_review
 import manual_review
 import nightly_review as nightly
 import photo_clarification
@@ -344,7 +345,8 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
         if (photo_case is None and rid is None and allow_suggestions
                 and (not photos or photos['step'] == 'comparison')):
             proposal = choice_offers.candidate(c, question['keys'])
-            if proposal:
+            if proposal and choice_review.compatible([album for key in question['keys']
+                                                       for album in projection.by_key[key]]):
                 question['choice_revision'] = proposal['revision']
                 evidence = [evidence, proposal['revision']]
         question['revision'] = pilot.pilot_signature([cid, evidence, control, manual_revision])

@@ -1,4 +1,5 @@
-"""Project only current individual images from a mixed source. No DB mutations."""
+"""Project current images and reserve accessory frames within their family."""
+from collections import defaultdict
 import json
 
 from domain import digest
@@ -20,6 +21,41 @@ def _legacy(c, shared):
     if c.in_transaction and hasattr(c, '__dict__'):
         c._legacy_warning_cache = token, singletons, warnings
     return singletons, warnings
+
+
+def family_accessories(c):
+    """Include historical labels even when the original gallery is no longer visible."""
+    claims = c.execute("""SELECT m.family, frame.key
+        FROM metadata p
+        JOIN json_each(p.value, '$.labels') frame
+        JOIN listings l ON l.lot=json_extract(p.value,'$.lot')
+                      OR json_extract(l.value,'$.url')=json_extract(p.value,'$.source')
+        JOIN family_members m ON m.edition=l.edition
+        WHERE p.key GLOB 'photo-clarification:*' AND frame.value='accessory'""")
+    result = defaultdict(set)
+    for family, name in claims:
+        result[family].add(name)
+    return result
+
+
+def _overlaps(c, items, reserved):
+    """Look up ordinary albums in affected families in one batch, including cached URLs."""
+    if not reserved:
+        return set()
+    rows = c.execute("""SELECT l.lot, m.family, a.files
+        FROM family_members m JOIN listings l ON l.edition=m.edition
+        LEFT JOIN albums a ON a.lot=l.lot
+        WHERE m.family IN (SELECT value FROM json_each(?))""", (json.dumps(list(reserved)),))
+    result = set()
+    for lot, family, local in rows:
+        if lot not in items:
+            continue
+        item = items[lot]
+        values = [*json.loads(local or '[]'), *(item.get('gallery_cache') or {}).values(),
+                  *item.get('gallery_urls', []), item.get('image', '')]
+        if any(str(v).removeprefix('/api/media/') in reserved[family] for v in values):
+            result.add(lot)
+    return result
 
 
 def _current(c, items, *, delivery=False):
@@ -49,43 +85,50 @@ def _current(c, items, *, delivery=False):
                d['url'] in answered_sources or
                (d['url'] in shared and d['url'] in singletons) or
                digest(d['url'], d.get('source_fingerprint')) in guarded}
+    reserved = family_accessories(c) if answers else {}
+    by_item = {d['lot']: d for d in items}
+    ordinary = _overlaps(c, by_item, reserved) - targets.keys()
+    targets.update({lot: by_item[lot] for lot in ordinary})
     if not targets:
-        return {}
+        return {}, set()
     from photo_clarification import Projection
     keys = {row[0] for row in c.execute(
         'SELECT DISTINCT edition FROM listings WHERE lot IN (SELECT value FROM json_each(?))',
         (json.dumps(list(targets)),))}
-    by_lot = Projection(c, keys, warnings=warnings if shared else None).by_lot
+    projection = Projection(c, keys, warnings=warnings if shared else None, reserved=reserved)
     result = {}
     for lot, item in targets.items():
-        a = by_lot.get(lot)
-        result[lot] = None
+        a = projection.by_lot.get(lot)
+        result[lot] = [], []
         if (not a or a.protected or a.conflict or a.item['url'] != item['url']
                 or a.item.get('source_fingerprint') != item.get('source_fingerprint')):
             continue
-        result[lot] = a
-    return result
+        a = projection.visible(a)
+        if lot in ordinary and not (a.mixed or a.owner or a.answer):
+            portraits = a.shown
+        else:
+            ordinary.discard(lot)
+            portraits = [name for name in a.shown if name in a.assigned]
+        result[lot] = portraits, [name for name in a.shown if name in a.accessories]
+    return result, ordinary
+
+
+def evidence(c, items, *, delivery=False):
+    """Distinguish filtered ordinary albums from owner-selected evidence."""
+    current, ordinary = _current(c, items, delivery=delivery)
+    return {lot: portraits for lot, (portraits, _) in current.items()}, ordinary
 
 
 def scoped(c, items, *, delivery=False):
     """Return portrait names only. Missing key keeps legacy handling, [] blocks fallback."""
-    return {lot: [n for n in a.shown if n in a.assigned] if a else []
-            for lot, a in _current(c, items, delivery=delivery).items()}
+    return evidence(c, items, delivery=delivery)[0]
 
 
 def gallery(c, items):
     """Keep accessories separate from the portrait list used as evidence."""
-    result = {}
-    for lot, album in _current(c, items).items():
-        portraits, accessories = [], []
-        if album:
-            for name in album.shown:
-                if name in album.assigned:
-                    portraits.append('/api/media/' + name)
-                if name in album.accessories:
-                    accessories.append('/api/media/' + name)
-        result[lot] = portraits, accessories
-    return result
+    current, _ = _current(c, items)
+    return {lot: (['/api/media/' + n for n in portraits], ['/api/media/' + n for n in accessories])
+            for lot, (portraits, accessories) in current.items()}
 
 
 def blocked_covers(c, presentations):
@@ -96,11 +139,4 @@ def blocked_covers(c, presentations):
         return set()
     # The same publication can acquire a new lot on reimport. Limit the exclusion
     # to its families, so an unrelated listing can still use the same image.
-    claims = c.execute("""SELECT m.family, frame.key
-        FROM metadata p
-        JOIN json_each(p.value, '$.labels') frame
-        JOIN listings l ON l.lot=json_extract(p.value,'$.lot')
-                      OR json_extract(l.value,'$.url')=json_extract(p.value,'$.source')
-        JOIN family_members m ON m.edition=l.edition
-        WHERE p.key GLOB 'photo-clarification:*' AND frame.value='accessory'""")
-    return {family for family, name in claims if covers.get(family) == name}
+    return {family for family, names in family_accessories(c).items() if covers.get(family) in names}

@@ -96,6 +96,27 @@ const url='http://127.0.0.1:8787/'
    await labels.last().click()
    assert.match(await labels.last().innerText(),/Ферн · 1\/5 · 43 см/)
    await page.locator('#panel .close').click()
+   await page.route('**/api/media/base.png',route=>route.fulfill({contentType:'image/png',
+     body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64')}))
+   const groupCount=await page.evaluate(()=>{
+     const groups=['На выбор · А / Б','Б'].map((variant_label,i)=>({
+       variant_label,key:'item'+i,family_id:'pair',variant_id:'v'+i,
+       offers:[{...state.library[0].offers[0],key:'item'+i,lot:'l'+i,photos:i?[]:['/static/marin.png'],
+         accessory_photos:i?['/api/media/base.png']:[],price:i?1900:2300,currency:i?'JPY':'RUB'}]
+     }))
+     const cards=modelOptions(groups)
+     showEdition(cards[0])
+     return cards.length
+   })
+   assert.equal(groupCount,1)
+   assert.match(await labels.first().innerText(),/На выбор · А \/ Б/)
+   assert.equal(await labels.count(),2)
+   await labels.last().click()
+   await page.locator('#panel .photo-caption').filter({hasText:'Элемент комплектации'}).waitFor()
+   assert.equal(await page.locator('#panel .art img').first().getAttribute('src'),'/api/media/base.png')
+   await labels.first().click()
+   assert.equal(await page.locator('#panel .art img').first().getAttribute('src'),'/static/marin.png')
+   await page.locator('#panel .close').click()
    await card.hover()
    assert.equal(await card.locator('.photo-nav span').innerText(),'1 / 3')
    assert(!(await card.innerText()).includes('18+'))
