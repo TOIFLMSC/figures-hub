@@ -93,6 +93,14 @@ dialog::backdrop { background: #142016b3; }
 dialog img { display: block; width: 100%; height: min(73vh,780px); object-fit: contain; background: #e7ebe7; border-radius: 8px; touch-action: pan-y; }
 #photo-close { display: block; margin: 0 0 8px auto; min-height: 40px; }
 [hidden] { display: none!important; }
+.photo-form .case-actions:has(.photo-all) { grid-template-columns: auto minmax(0,1fr); }
+.photo-form .photo-all { min-height: 44px; font-weight: 650; color: var(--accent); }
+@media(max-width: 760px) {
+    .photo-form .photo-status { grid-column: 1/-1; }
+}
+@media(min-width: 761px) {
+    .photo-form .case-actions:has(.photo-all) { grid-template-columns: minmax(0,1fr) auto minmax(0,2fr); align-items: center; }
+}
 @media(max-width: 1050px) {
     body { padding: 0 14px 20px; }
     .toolbar { gap: 8px; }

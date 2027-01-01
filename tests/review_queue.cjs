@@ -143,7 +143,25 @@ async function checkFastPhotos(browser, report, queues, mode='normal') {
             await page.evaluate(() => { refreshQueue(); });
             await oldPoll;
         }
-        await current.locator('.photo-check').evaluateAll(inputs => inputs.forEach(input => input.click()));
+        const all = current.getByRole('button', {name:'На всех', exact:true});
+        const firstLabel = current.locator('.photo-choice select').first();
+        if (mode === 'normal') {
+            await page.setViewportSize({width:375, height:812});
+            await firstLabel.selectOption('shared');
+            assert.equal(await current.locator('.photo-submit').isDisabled(), true);
+        }
+        await all.click();
+        assert.equal(await current.locator('.photo-check:checked').count(), 5);
+        assert.equal(await current.locator('.photo-choice select').evaluateAll(
+            fields => fields.every(field => field.value === 'character')), true);
+        assert.equal(await current.locator('.photo-status').textContent(), 'Отмечено 5 из 5');
+        assert.equal(await current.locator('.photo-submit').isEnabled(), true);
+        assert.equal(requests, 0);
+        if (mode === 'normal') {
+            assert.equal(await page.locator('[data-id=CD] .photo-check:checked').count(), 0);
+            await firstLabel.selectOption('shared');
+            assert.equal(await current.locator('.photo-check:checked').count(), 4);
+        }
         const ack = page.waitForResponse(response => response.url().endsWith('/api/photos'));
         await current.locator('.photo-submit').click();
         if (mode === 'moved') {
@@ -152,7 +170,11 @@ async function checkFastPhotos(browser, report, queues, mode='normal') {
             assert.equal(await current.getAttribute('data-id'), 'F0');
             releaseAck();
         }
-        await ack;
+        const response = await ack;
+        const labels = Object.values(response.request().postDataJSON().labels);
+        assert.equal(labels.length, 5);
+        assert.equal(labels.filter(label => label === 'character').length, mode === 'normal' ? 4 : 5);
+        if (mode === 'normal') assert.ok(labels.includes('shared'));
         assert.equal(requests, 1);
         const expected = ['busy','neighbor'].includes(mode) ? 'EF' : mode === 'only' ? '' :
             mode === 'saved' ? 'F3' : 'F0';

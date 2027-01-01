@@ -579,6 +579,12 @@ function initializePhotos(card) {
     const choices = [...form.querySelectorAll('.photo-choice')];
     const submit = form.querySelector('.photo-submit');
     const status = form.querySelector('.photo-status');
+    const all = document.createElement('button');
+    all.type = 'button';
+    all.className = 'photo-all';
+    all.textContent = 'На всех';
+    all.title = 'Отметить персонажа на всех фото этого вопроса';
+    submit.before(all);
     if (!card.dataset.questionRevision) {
         form.querySelectorAll('input,select,button').forEach(input => input.disabled=true);
         status.textContent = 'Проверяем актуальность альбома…';
@@ -589,6 +595,13 @@ function initializePhotos(card) {
         const count = Object.values(values()).filter(Boolean).length;
         status.textContent = `Отмечено ${count} из ${choices.length}`;
         submit.disabled = count !== choices.length;
+    };
+    all.onclick = () => {
+        for (const row of choices) {
+            row.querySelector('.photo-check').checked = true;
+            row.querySelector('select').value = 'character';
+        }
+        update();
     };
     const gallery = {
         index: 0,
