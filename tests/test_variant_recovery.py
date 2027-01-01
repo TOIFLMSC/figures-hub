@@ -93,6 +93,24 @@ class PriceLine(TestCase):
         storage.remember(c,'feed-composition:changed',dict(url=URL,fingerprint=discovery.fingerprint(self.post),last_attempt=dict(category_restriction=True)))
         self.assertFalse(list(same_post_quotes.current(c)))
 
+    def test_first_and_later_reparse_keep_exact_pair_only(self):
+        self.apply()
+        offers = [json.loads(v) for v, in self.c.execute('SELECT value FROM listings')
+                  if json.loads(v).get('variant')]
+        for targets in ([], [dict(id=1,revision='edit')]):
+            report = feed_composition.stage(self.c,self.post,offers,targets)
+            result = feed_composition.finish(self.c,self.post,report)
+            self.assertTrue(result['stored_complete'])
+            self.assertEqual(len(result['stored_lots']),2)
+            self.assertEqual(len(list(same_post_quotes.current(self.c))),1)
+            self.assertEqual(len([d for g in storage.library(self.c) for d in g['offers']
+                                  if not d.get('repeated_offer_of')]),2)
+        offers[0] = dict(offers[0],tags=['changed'])
+        report = feed_composition.stage(self.c,self.post,offers,[])
+        result = feed_composition.finish(self.c,self.post,report)
+        self.assertFalse(result['stored_complete'])
+        self.assertFalse(list(same_post_quotes.current(self.c)))
+
     def test_changed_observation_or_conflicting_suffix(self):
         self.assertIsNotNone(self.plan())
         for changed in (dict(text=POST.replace('31900','45500')),dict(edited='later'),dict(photo_ids=[1,2,4])):
@@ -142,6 +160,27 @@ class PriceLine(TestCase):
             same_post_review.apply(c,self.manifest,URL,plan,observation=self.post)
         storage.remember(c,'manual-edition:'+self.a['lot'],True)
         self.assertIsNone(self.plan())
+
+    def test_worker_stages_ruble_price_before_storage_sets_unit_rate(self):
+        import worker
+        c = self.c
+        c.execute('DELETE FROM listings WHERE lot=?',(self.b['lot'],))
+        items = [anchor(date='2026-12-01', source_photo_count=3, nsfw_reason=nsfw_policy.SOURCE_RULE_REASON)]
+        worker._recover_feed_quotes({URL:self.post}, items)
+        report, offers = worker.prepare_composition(
+            c,self.post,items,[],storage.rows(c,'shops'),reviews=False)
+        self.assertEqual(len(offers),2)
+        self.assertIsNone(report['offers'][0]['rate'])
+        for offer in offers:
+            row = Item.model_validate(offer).normalized()
+            self.assertEqual(row['rate'],1)
+            storage.store_item(c,row)
+            albums.attach(c,row['lot'],self.files)
+        feed_composition.finish(c,self.post,report)
+        plan = variant_recovery.plan(c,URL)
+        self.assertIsNotNone(plan)
+        same_post_review.apply(c,self.manifest,URL,plan)
+        self.assertEqual(c.execute('SELECT count(DISTINCT variant) FROM family_members').fetchone()[0],2)
 
     def test_reimport_binding_and_sibling_preservation(self):
         c = self.c

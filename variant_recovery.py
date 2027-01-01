@@ -55,12 +55,11 @@ def _source(c, url, items, fingerprint, observation):
         table = r.get('variant_prices')
         if not table or len(r['offers']) != len(table):
             return None
-        for d in items:
-            if not d.get('variant'):
-                if digest(storage.dump(d)) not in r.get('variant_headings', []):
-                    return None
-            elif Item.model_validate(d).model_dump() not in r['offers']:
-                return None
+        if not feed_composition.same_staged_offers(r['offers'], items):
+            return None
+        if any(digest(storage.dump(d)) not in r.get('variant_headings', [])
+               for d in items if not d.get('variant')):
+            return None
         return table, latest, r
     # For the historical audit the caller supplies the seller's exact original.
     # Do not infer a lost heading from the shortened notes on the listing.

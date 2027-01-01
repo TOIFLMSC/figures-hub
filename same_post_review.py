@@ -163,6 +163,8 @@ def _apply(c, manifest, url, plan, observation):
     proof = dict(url=url, keys=keys, lots=plan.get('repeated',plan['lots']), files=plan['files'],
                  fingerprint=plan['fingerprint'], primary=primary, family=family,
                  revision=plan['revision'], stamp=same_post_quotes.stamp(c, url))
+    if pair:
+        proof['price_heading'] = plan['repeated'][0]
     proof['source'] = next((d['source_url'] for d in offers if d['url'] == url and d.get('source_url')), '')
     proof['latest'] = same_post_quotes.latest(c, proof)
     proof['composition'] = publication_gallery.compositions(c, {url: proof})[url]

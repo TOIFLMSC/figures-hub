@@ -214,11 +214,62 @@ def _quote(item):
             item.get('source_photo_count'), tuple(item.get('gallery_urls') or []), item.get('photo_scope'))
 
 
+def same_staged_offers(offers, items):
+    # Reports precede storage normalization of RUB rates and tags.
+    try:
+        staged = [Item.model_validate(o).normalized() for o in offers]
+        return all(Item.model_validate(d).normalized() in staged for d in items if d.get('variant'))
+    except ValueError:
+        return False
+
+
+def _confirmed_heading(c, report, rows=None):
+    # The historical heading remains a listing for its history. Count the
+    # two named quotes only while all three rows still match the same proof.
+    if (not report.get('variant_prices') or report.get('complete') is not True
+            or report.get('verified_variants') is not True or report.get('last_attempt')
+            or report.get('unresolved_revision') or report.get('mixed_reason')
+            or report.get('products') or report.get('separate_products') is not False
+            or has_category_restriction(report) or len(report['offers']) != 2):
+        return None
+    url = report['url']
+    proof = s.meta(c, 'same-post-quote:'+digest(url))
+    if (not proof or not proof.get('price_heading') or proof['latest'] != report['fingerprint']
+            or proof['fingerprint'] != report['source_fingerprint'] or proof['source'] != report['source']
+            or len(proof['files']) != len(report['photo_ids'])):
+        return None
+    if rows is None:
+        rows = [json.loads(v) for v, in c.execute(
+            "SELECT value FROM listings WHERE json_extract(value,'$.url')=?", (url,))]
+    headings = [d for d in rows if not d.get('variant')]
+    if (len(rows) != 3 or len(headings) != 1 or headings[0]['lot'] != proof['price_heading']
+            or digest(s.dump(headings[0])) not in report.get('variant_headings', [])):
+        return None
+    if not same_staged_offers(report['offers'], rows):
+        return None
+    import same_post_quotes
+    return proof if proof in same_post_quotes.current(c) else None
+
+
+def _remember_report(c, post, report):
+    # Rebind only a still-current proof. The first full reimport may add a
+    # composition, and later ones may update interest targets and matches.
+    proof = _confirmed_heading(c, report)
+    s.remember(c, _key(post), report)
+    if proof and report.get('stored_complete') is not False:
+        import publication_gallery
+        url = report['url']
+        proof['composition'] = publication_gallery.compositions(c, {url:proof})[url]
+        s.remember(c, 'same-post-quote:'+digest(url), proof)
+
+
 def _stored(c, report):
     rows = [json.loads(row[0]) for row in c.execute(
         "SELECT value FROM listings WHERE json_extract(value,'$.url')=?", (report['url'],))]
     offers = [d for d in rows if not d.get('source_superseded') and sale_policy.active_result(c, d)
               and not _blocked(c, d)]
+    if len(offers) == 3 and (proof := _confirmed_heading(c, report, offers)):
+        offers = [d for d in offers if d['lot'] != proof['price_heading']]
     expected = {_quote(item) for item in report['offers']}
     saved = [d for d in offers if _quote(d) in expected]
     if not report.get('products') and len(offers) == len(report['offers']) == 1:
@@ -355,7 +406,7 @@ def stage(c, post, offers, targets):
             json.loads(row[0]) for row in c.execute(
                 "SELECT value FROM listings WHERE json_extract(value,'$.url')=?", (post['url'],)))
             if not d.get('variant') and variant_prices.matches(post['text'], d))
-    s.remember(c, _key(post), report)
+    _remember_report(c, post, report)
     if report.get('mixed_reason'):
         s.remember(c, _context_key(post['url']), _key(post))
         s.remember(c, 'feed-composition-mixed:' + digest(post['url'], report['source_fingerprint']), True)
@@ -366,7 +417,7 @@ def finish(c, post, report):
     if report is None:
         return None
     result = _stored(c, report)
-    s.remember(c, _key(post), result)
+    _remember_report(c, post, result)
     return _with_related(c, post, result)
 
 
