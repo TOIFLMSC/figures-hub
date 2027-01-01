@@ -22,11 +22,12 @@ function samePhotoFingerprint(a,b){
 function ordinaryGallery(groups,media){
   return groups.map(g=>({...g,family_cover:undefined,family_cover_kind:undefined,photoOffers:undefined,
     offers:g.offers.map(d=>({...d,photos:media?.[d.lot]||[],gallery_urls:[],gallery_cache:{},image:'',
-      art:undefined,cover:undefined,shared_photos:undefined,accessory_photos:undefined,family_cover:undefined,album_version:undefined,
+      art:undefined,cover:undefined,shared_photos:undefined,accessory_photos:undefined,publication_photos:undefined,
+      family_cover:undefined,album_version:undefined,
       photo_scope:'assigned',gallery_source:undefined}))}))
 }
 function albumFrames(d,g){
-  const confirmed=[],siblings=[],accessories=[],shared=[]
+  const confirmed=[],siblings=[],accessories=[],shared=[],publication=[]
   function add(item,other=false){
     const assigned=item.photo_scope==='assigned'
     const local=item.photos||[],remote=item.gallery_urls||[]
@@ -43,13 +44,18 @@ function albumFrames(d,g){
     const choice=item.shared_variant_ids?.length>1
     const unassigned=item.photo_scope==='shared'||choice
     const caption=choice?'Общие фото предложения · '+item.shared_choice_label:
-      unassigned?'Общие фото объявления · требуется привязка':
+      unassigned?'Общие фото объявления':
       other?'Другая комплектация · '+(item.variant||item.scale||item.name):item.photo_caption||''
     const target=unassigned?shared:other?siblings:confirmed
     for(const [i,url] of urls.entries()){
       if(!url)continue
       const fallback=assigned?local[i]:mapped?remote[i]:!assigned&&complete&&remote.length===local.length?remote[i]:!assigned&&complete&&!remote.length&&i===0?item.image:''
       target.push({url,photoId:item.photo_ids?.[url],fingerprint:item.photo_fingerprints?.[url],fallback:fallback!==url?fallback:'',caption,vendor:item.vendor||item.maker||'',sourceUrl:item.gallery_source||item.url,shared:unassigned,other})
+    }
+    for(const url of item.publication_photos||[]){
+      if(!url.startsWith('/api/media/')||window.figuresHub&&!window.figuresHub.hasPhoto(url))continue
+      publication.push({url,caption:'Общий альбом объявления',shared:true,other:false,
+        vendor:item.vendor||item.maker||'',sourceUrl:item.gallery_source||item.url})
     }
     for(const url of item.accessory_photos||[]){
       if(!url.startsWith('/api/media/')||window.figuresHub&&!window.figuresHub.hasPhoto(url))continue
@@ -64,7 +70,7 @@ function albumFrames(d,g){
         if(!url)continue
         const mappedUrl=item.gallery_cache?.[url]||url
         if(window.figuresHub&&!window.figuresHub.hasPhoto(mappedUrl))continue
-        shared.push({url:mappedUrl,photoId:item.photo_ids?.[mappedUrl],fallback:mappedUrl!==url?url:'',fingerprint:item.photo_fingerprints?.[mappedUrl],caption:'Общие фото объявления · требуется привязка',vendor:item.vendor||item.maker||'',sourceUrl:item.gallery_source||item.url,shared:true,other:false})
+        shared.push({url:mappedUrl,photoId:item.photo_ids?.[mappedUrl],fallback:mappedUrl!==url?url:'',fingerprint:item.photo_fingerprints?.[mappedUrl],caption:'Общие фото объявления',vendor:item.vendor||item.maker||'',sourceUrl:item.gallery_source||item.url,shared:true,other:false})
       }
     }
   }
@@ -74,7 +80,7 @@ function albumFrames(d,g){
   // Never attribute a source album to a specific figurine by default. It is
   // nevertheless a usable labeled preview when no assigned photo exists.
   const preferred=[...sorted,...siblings,...accessories]
-  const available=g?.includeShared||!preferred.length?[...preferred,...shared]:preferred
+  const available=g?.includeShared||!preferred.length?[...publication,...preferred,...shared]:preferred
   const coverUrl=g?.includeFamilyCover&&g.family_cover&&(!window.figuresHub||window.figuresHub.hasPhoto(g.family_cover))&&g.family_cover
   const cover=coverUrl&&available.find(frame=>frame.url===coverUrl)
   const frames=coverUrl?[{...(cover||{}),url:coverUrl,caption:g.family_cover_kind==='composite'?'Коллаж комплектаций':'Общий вид комплектаций',vendor:cover?.vendor||'',shared:false,other:false},...available]:available

@@ -1243,17 +1243,26 @@ def library(c,*,family_ids=None,category_links=None):
     import photo_attribution
     import sfw_media
     attributed=photo_attribution.gallery(c,by_lot.values())
+    hidden_sources={d['url'] for d in by_lot.values() if any(d.get(flag) for flag in
+                    ('private','source_private','restricted','age_restricted','source_restricted'))}
     for lot,d in by_lot.items():
         d['history'],d['history_count']=histories.get(lot,([],0))
         d.pop('accessory_photos',None)
-        if lot in attributed:
+        if d['url'] in hidden_sources:
+            sfw_media.restrict(d,[])
+            d.pop('portrait',None)
+        elif lot in attributed:
             portraits,accessories=attributed[lot]
             sfw_media.restrict(d,[url for url in portraits if not albums.is_promotional(url,excluded)])
             accessories=[url for url in accessories if not albums.is_promotional(url,excluded)]
             if accessories:
                 d['accessory_photos']=accessories
     presentations=families.library_presentations(c,grouped)
+    import publication_gallery
+    publication_gallery.present(c,by_lot,presentations)
     blocked_covers=photo_attribution.blocked_covers(c,presentations)
+    blocked_covers.update(presentations[d['key']]['family_id'] for d in by_lot.values()
+                          if d['url'] in hidden_sources and d['key'] in presentations)
     families.annotate(c,[dict(g,offers=g['all']) for g in grouped.values()],presentations)
     sources={}
     for group in grouped.values():

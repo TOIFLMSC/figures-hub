@@ -18,6 +18,10 @@ def apply(c, keys, revision):
     if not compatible(relevant):
         raise ValueError(photo_clarification.CHANGED)
     choice_offers.apply(c, keys, revision)
+    carry(c, keys, relevant)
+
+
+def carry(c, keys, relevant):
     # Membership participates in the photo journal key. The only change allowed
     # here is this transaction's move to the new family, never a change of lot.
     after = photo_clarification.Projection(c, keys)

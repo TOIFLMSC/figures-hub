@@ -31,6 +31,10 @@ def load_catalogue(data):
             if sale_policy.supported(item) and not item.get('identity_ambiguous') and not item.get('source_superseded'):
                 offers[item['lot']] = (item, row['family'], row['variant'])
         feedback = {(r[0],r[1]):r[2] for r in c.execute('SELECT left_key,right_key,decision FROM duplicate_feedback')}
+        import publication_gallery
+        for publication in publication_gallery.records(c):
+            for pair in combinations(sorted(publication['keys']), 2):
+                feedback.setdefault(pair, 'choice')
         owner = {}
         for row in c.execute('''SELECT a.keys_json,a.decision FROM duplicate_review_answers a
                 LEFT JOIN duplicate_review_derived d ON a.case_id=d.case_id

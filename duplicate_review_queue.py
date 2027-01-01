@@ -121,6 +121,14 @@ def archived_cases(c,cases,priorities=None):
                     or row['state']=='pending' and not matches_category(c,row,spec)):
                 result.add(spec['id'])
     result.update(reviewed_choice_cases(c,{case['id'] for case in cases}-result))
+    import publication_gallery
+    grouped = {key: family for family, proof in publication_gallery.current(c).items()
+               for key in proof['keys']}
+    for case in cases:
+        pair = case.get('keys', ())
+        if (case.get('kind') != 'nsfw' and len(set(pair)) >= 2 and set(pair) <= grouped.keys()
+                and len({grouped[k] for k in pair}) == 1):
+            result.add(case['id'])
     return result
 
 
@@ -491,9 +499,14 @@ def _photo_form(album, suggestions):
 def _photo_comparison(spec, photos):
     cards = []
     notes = []
+    shared = photos.get('gallery')
     for i, side in enumerate(photos['sides']):
         paths = {}
         for album in side:
+            if shared:
+                if album.item.get('evidence'):
+                    notes.append(f'<p class="reason">{chr(65 + i)} · {esc(album.item["evidence"])}</p>')
+                continue
             if album.mixed:
                 notes.append(_album_note(album))
             for name in album.shown:
@@ -505,9 +518,14 @@ def _photo_comparison(spec, photos):
                     paths.setdefault('media/' + name, 'Совместный кадр')
                 elif not album.mixed:
                     paths.setdefault('media/' + name, 'Привязка кадра не подтверждена')
+        if shared and not i:
+            paths = {'media/' + name: 'Общая галерея публикации' for name in shared}
         item = side[0].item
-        cards.append(card(item, [a.item for a in side], list(paths), chr(65 + i), key=side[0].key,
-                          confirmed=paths, separate_terms=True))
+        rendered = card(item, [a.item for a in side], list(paths), chr(65 + i), key=side[0].key,
+                        confirmed=paths, separate_terms=True)
+        if shared and i:
+            rendered = rendered.replace(gallery([]), '<div class="preview">Общий альбом A и B</div>', 1)
+        cards.append(rendered)
     basis = photos['basis'] or 'Сравните привязку кадров и условия предложений.'
     html = section(dict(spec, reason=basis, warnings=[]), cards)
     banner = re.search(r'<div class="pilot-proposal">.*?</div>', spec.get('html', ''), re.S)

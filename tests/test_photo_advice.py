@@ -1,11 +1,12 @@
 import json
 from threading import Event
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import httpx
 
 import photo_advice as advice
+import photo_quality
 import photo_sol
 import storage
 from tests import test_photo_clarification as fixture
@@ -82,6 +83,83 @@ class Advice(TestCase):
         self.assertEqual(advice._character({'character':'A2'}),'A2')
         self.assertEqual(advice._character({'character':'2B'}),'2B')
         self.assertEqual(advice._character({'character':'アンジェラ'}),'アンジェラ')
+
+    def test_shared_publication_and_originals_without_a_title_skip_inference(self):
+        f = self.f
+        for character, franchise in [('', ''), ('Оригинальный персонаж', 'Art Unknown'), ('Nora', '')]:
+            with self.subTest(character=character):
+                with storage.db(f.path) as c:
+                    c.execute("""UPDATE listings SET value=json_set(value,'$.name','Moonlight',
+                              '$.character',?,'$.franchise',?) WHERE lot=?""", (character, franchise, f.a['lot']))
+                self.assertEqual(self.process(), 0)
+                self.assertNotIn('photo-form', f.review.live_questions(set())['cases'][0]['html'])
+        f.shared_post()
+        self.assertEqual(self.process(), 0)
+        self.handler.assert_not_called()
+        self.hub.usage.assert_not_called()
+
+    def test_legacy_cast_preserves_hints_and_quality_but_only_named_candidates_are_sent(self):
+        f = self.f
+        with storage.db(f.path) as c:
+            for i, (character, franchise) in enumerate([('', ''), ('Неизвестный', 'Story'),
+                                                        ('Nora', 'Без тайтла'), ('A2', 'Story')]):
+                sibling = dict(f.a, lot=f'sibling{i}', key=f'other{i}', character=character, franchise=franchise)
+                c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                          (sibling['lot'], sibling['key'], storage.dump(sibling)))
+            album = f.review.current_questions(c)[0].photos['AB']['album']
+            cast = ('', 'A2', 'Hero', 'Nora', 'Неизвестный')
+            key = 'photo-advice:' + advice._hash([album.proof, cast, 'sol-medium-2'])
+            storage.remember(c, key, dict.fromkeys(album.choices, 'character'))
+            request, _, _ = advice.candidate(album, f.folder, album.choices)
+            self.assertCountEqual(request['candidates'].values(), ['Hero', 'A2'])
+            self.assertEqual(advice._key(album), key)
+        self.assertEqual(self.process(), 0)
+        self.handler.assert_not_called()
+        self.hub.usage.assert_not_called()
+        with patch.object(photo_quality, 'record'):
+            f.review.clarify_photos(f.payload())
+        with storage.db(f.path, read_only=True) as c:
+            score = photo_quality.summary(c)
+            self.assertEqual(score['albums'], 1)
+            self.assertEqual(score['matched'], 1)
+            self.assertEqual(score['unverified_albums'], 0)
+
+    def test_only_unresolved_frames_with_no_shared_claim_are_sent(self):
+        f = self.f
+        with storage.db(f.path) as c:
+            storage.remember(c, 'owner-gallery-order:' + f.a['lot'],
+                             dict(url=f.url, shared=['/api/media/' + f.files[0]]))
+            album = f.review.current_questions(c)[0].photos['AB']['album']
+            _, mapping, _ = advice.candidate(album, f.folder, f.files)
+            self.assertCountEqual([v for frames in mapping.values() for v in frames], f.files[1:5])
+        self.assertEqual(self.process(), 4)
+        self.handler.assert_called_once()
+
+    def test_other_offer_frames_are_skipped_even_if_they_are_in_the_mixed_album(self):
+        f = self.f
+        with storage.db(f.path) as c:
+            fixture.albums.attach(c, f.b['lot'], [f.files[0]])
+            c.execute("UPDATE listings SET value=json_set(value,'$.photo_scope','shared') WHERE lot=?",
+                      (f.b['lot'],))
+            jobs = list(advice.pending(c, f.review, f.folder))
+        self.assertTrue(jobs)
+        for *_, (_, mapping, _) in jobs:
+            self.assertNotIn(f.files[0], [name for group in mapping.values() for name in group])
+        self.assertEqual(self.process(), 4)
+
+    def test_restricted_copy_in_another_publication_is_never_sent(self):
+        f = self.f
+        with storage.db(f.path) as c:
+            blocked = dict(f.a, lot='blocked', key='other', url='https://t.me/other/22',
+                           source_restricted=True, source_fingerprint='other')
+            c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                      (blocked['lot'], blocked['key'], storage.dump(blocked)))
+            fixture.albums.attach(c, blocked['lot'], [f.files[0]])
+        self.assertEqual(self.process(), 4)
+        self.assertEqual(f.client.get('/media/' + f.files[0]).status_code, 404)
+        with storage.db(f.path, read_only=True) as c:
+            album = f.review.current_questions(c)[0].photos['AB']['album']
+            self.assertNotIn(f.files[0], advice.suggestions(c, album))
 
     def test_no_unresolved_frames_when_source_removed(self):
         with storage.db(self.f.path) as c:

@@ -302,6 +302,12 @@ def _family_conflict(c, family, d):
 def assign(c,d):
     edition=d['key']
     current=c.execute('SELECT * FROM family_members WHERE edition=?',(edition,)).fetchone()
+    if current:
+        from storage import meta
+        publication=meta(c,'publication-family:'+current['family'],{})
+        if (edition in publication.get('keys',()) and d['url']==publication.get('source')
+                and d.get('source_fingerprint')==publication.get('fingerprint')):
+            return dict(current)
     if current and (current['manual'] or c.execute('SELECT 1 FROM duplicate_identity WHERE edition=?',(edition,)).fetchone() or c.execute('SELECT 1 FROM duplicate_baseline WHERE edition=?',(edition,)).fetchone()):
         return dict(current)
     signature,title,explicit=descriptor(d)

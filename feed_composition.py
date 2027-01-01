@@ -11,11 +11,15 @@ import local_extract
 import nsfw_policy
 import sale_policy
 import storage as s
-from domain import Item, accepts, digest, score
+from domain import Item, accepts, digest, norm, score
 
 
 VERSION = 1
 _CATEGORY_RESTRICTION = 'Действует ограничение категории.'
+SEPARATE_PRODUCTS = re.compile(
+    r'\b(?:разные модели|отдельные товары|разные серии|независимые товары|'
+    r'разные производители|продаются только вместе|не продаются отдельно|'
+    r'(?:три|трех|четыре|четырех|[3-9]\d*) (?:фигурки|фигурок|статуи|статуй|персонаж(?:а|ей)))\b')
 
 
 def has_category_restriction(report):
@@ -338,6 +342,9 @@ def stage(c, post, offers, targets):
                 entries = s.meta(c, index, [])
                 if _key(post) not in entries:
                     s.remember(c, index, [*entries, _key(post)])
+    # The normalized offers do not retain the post text. Keep explicit
+    # contradictions even when a failed reparse preserves the prior offers.
+    report['separate_products'] = bool(SEPARATE_PRODUCTS.search(norm(post['text'])))
     s.remember(c, _key(post), report)
     if report.get('mixed_reason'):
         s.remember(c, _context_key(post['url']), _key(post))
