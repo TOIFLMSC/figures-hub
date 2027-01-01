@@ -264,6 +264,21 @@ async function checkFastPhotos(browser, report, queues, mode='normal') {
 async function checkTarget(browser, report, queues, target, failure) {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
+    if (target === 'live') await page.addInitScript(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        const deadlines = new WeakMap();
+        AbortSignal.timeout = ms => {
+            const signal = timeout(ms);
+            deadlines.set(signal, ms);
+            return signal;
+        };
+        const original = window.fetch;
+        window.budgets = {};
+        window.fetch = (url, opts) => {
+            window.budgets[new URL(url).pathname] = deadlines.get(opts.signal);
+            return original(url, opts);
+        };
+    });
     if (target === 'stored') await page.addInitScript(() => {
         localStorage.setItem('figures-hub-review-v2-unified-active-case', 'AB');
     });
@@ -283,10 +298,15 @@ async function checkTarget(browser, report, queues, target, failure) {
     });
     try {
         const url = pathToFileURL(report).href;
-        await page.goto(url + (target === 'explicit' ? '?case=AB' : ''));
+        await page.goto(url + (target === 'stored' ? '' : '?case=AB'));
         const current = page.locator('.case:visible');
         await current.waitFor();
         assert.equal(await current.getAttribute('data-id'), failure ? 'F0' : 'AB');
+        if (target === 'live') {
+            const limits = await page.evaluate(() => window.budgets);
+            assert.ok(limits['/api/queue'] >= 30000);
+            assert.equal(limits['/api/state'], 12000);
+        }
         if (!failure) assert.equal(await current.locator('.photo-check').count(), 5);
     } finally {
         await page.close();
@@ -439,6 +459,7 @@ async function check(browser, report, queues) {
     try {
         const queues = JSON.parse(execFileSync(process.env.REVIEW_PYTHON || 'python',
             ['-B', '-c', fixture, report], {encoding:'utf8'}));
+        await checkTarget(browser, report, queues, 'live');
         await checkChoice(browser, path.join(folder, 'choice.html'), queues);
         await check(browser, report, queues);
         await checkRecovery(browser, path.join(folder, 'pilot.html'), queues, false);

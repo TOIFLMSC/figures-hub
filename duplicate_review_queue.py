@@ -423,10 +423,10 @@ def display_quotes(folder):
         return prices
 
 
-def card(item,offers,paths,letter,link='',key='',confirmed=None,*,separate_terms=False):
+def card(item,offers,paths,letter,link='',key='',confirmed=None,*,separate_terms=False,comparison=''):
     prices=[]
     for d in offers:
-        value=offer_price(d)
+        value=_comparison_price(d) if comparison else offer_price(d)
         bonus=preorder_bonus(d)
         gift=f' <span class="offer-bonus">Бонус за предзаказ — {esc(bonus)}</span>' if bonus else ''
         source=safe_link(d.get('url'))
@@ -444,8 +444,11 @@ def card(item,offers,paths,letter,link='',key='',confirmed=None,*,separate_terms
     source_links=list(dict.fromkeys(filter(None,[safe_link(d.get('url')) for d in offers])))
     links=([f'<a href="{esc(link)}" target="_blank" rel="noreferrer">Открыть в Figures Hub ↗</a>'] if link else [])
     links.extend(f'<a href="{esc(url)}" target="_blank" rel="noreferrer">Источник {i+1} · {esc(source_platform(url))} ↗</a>' for i,url in enumerate(source_links))
+    summary = f'<p><strong>{esc(comparison)}</strong></p>' if comparison else ''
+    if comparison:
+        variants = ''
     return (f'<article data-edition="{esc(key)}"><div class="card-letter">Карточка {esc(letter)}</div>{gallery(paths,confirmed)}'
-            f'<h3>{esc(item.get("name"))}</h3><p>{esc(item.get("maker"))} · {esc(item.get("character"))}</p>'
+            f'<h3>{esc(item.get("name"))}</h3>{summary}<p>{esc(item.get("maker"))} · {esc(item.get("character"))}</p>'
             f'<p>{esc(item.get("franchise"))}</p><p>{esc(item.get("scale"))} {esc(height)} {esc(variants)}</p>'
             f'<ul>{"".join(prices)}</ul>{" ".join(links)}</article>')
 
@@ -498,15 +501,75 @@ def _photo_form(album, suggestions):
             '<button class="photo-submit" type="submit" disabled>Сохранить привязку</button></div></form>')
 
 
+def _comparison_price(item):
+    value = item.get('price')
+    currency = item.get('currency')
+    if type(value) not in (int, float) or not 0 < value <= 10**10 or currency not in ('RUB', 'CNY', 'JPY', 'USD', 'EUR'):
+        return 'Цена неизвестна'
+    number = f'{value:,}'.removesuffix('.0').replace(',', ' ').replace('.', ',')
+    return f'{number} {currency if currency != "RUB" else "₽"}'
+
+
+def _other_package(item):
+    """Only an explicit, separate ruble amount can be explained outside the quoted note."""
+    if item.get('currency') != 'RUB' or _comparison_price(item) == 'Цена неизвестна':
+        return ''
+    evidence = item.get('evidence') or ''
+    matches = re.findall(r'(?:^|(?<=[.!;\n]))\s*Другая комплектация — '
+                         r'([1-9][0-9]{0,9}|[1-9][0-9]{0,2}(?:[ \u00a0\u202f][0-9]{3}){1,3}) ₽(?=[.!;\n]|$)',
+                         evidence)
+    if len(matches) != 1:
+        return ''
+    amount = int(''.join(matches[0].split()))
+    if amount == item['price'] or amount > 10**10:
+        return ''
+    return f'{amount:,} ₽'.replace(',', ' ')
+
+
+def _shared_terms(spec, photos):
+    items = [side[0].item for side in photos['sides']]
+    labels = [(d.get('variant') or '').strip() for d in items]
+    prices = [_comparison_price(d) for d in items]
+    terms = [f'{letter} · {price} · {label or "Комплектация не указана"}'
+             for letter, price, label in zip('AB', prices, labels)]
+    rows = [f'<strong>{esc(term)}</strong>' for term in terms]
+    prior = re.search(r'<p class="shared-question">(.*?)</p>', spec.get('html', ''), re.S)
+    question = unescape(prior[1]) if prior else ''
+    left, right = items
+    if (not question and photos['basis'] == 'Один пост. Сверьте состав и условия предложений.'
+            and labels.count('') == 1 and prices[0] == prices[1] != 'Цена неизвестна'
+            and im.same_character(left, right) and families.producer_identity(left)
+            and families.producer_identity(left) == families.producer_identity(right)
+            and (not left.get('franchise') or not right.get('franchise')
+                 or edition_checks.compatible_title(left['franchise'], right['franchise']))
+            and all(not left.get(k) or not right.get(k) or left[k] == right[k]
+                    for k in ('scale', 'height_cm', 'model_family', 'production'))):
+        empty = labels.index('')
+        question = f'В {"AB"[empty]} тоже «{labels[1-empty]}»? Обе записи по {prices[0]}.'
+    if question:
+        rows.append(f'<p class="shared-question">{esc(question)}</p>')
+    for letter, item in zip('AB', items):
+        amount = _other_package(item)
+        if amount:
+            rows.append(f'<span>В примечании {letter} сумма {amount} относится к другой комплектации.</span>')
+    return terms, '<aside class="shared-source">' + ''.join(rows) + '</aside>'
+
+
 def _photo_comparison(spec, photos):
     cards = []
     notes = []
     shared = photos.get('gallery')
+    terms = []
+    if (shared and len(photos['sides']) == 2 and all(len(side) == 1 for side in photos['sides'])
+            and not (spec.get('signed_pilot') or spec.get('nightly_control')
+                     or spec.get('reason') == 'Контрольная выборка.')):
+        terms, note = _shared_terms(spec, photos)
+        notes.append(note)
     for i, side in enumerate(photos['sides']):
         paths = {}
         for album in side:
             if shared:
-                if album.item.get('evidence'):
+                if not terms and album.item.get('evidence'):
                     notes.append(f'<p class="reason">{chr(65 + i)} · {esc(album.item["evidence"])}</p>')
                 continue
             if album.mixed:
@@ -524,7 +587,11 @@ def _photo_comparison(spec, photos):
             paths = {'media/' + name: 'Общая галерея публикации' for name in shared}
         item = side[0].item
         rendered = card(item, [a.item for a in side], list(paths), chr(65 + i), key=side[0].key,
-                        confirmed=paths, separate_terms=True)
+                        confirmed=paths, separate_terms=True, comparison=terms[i] if terms else '')
+        if terms and item.get('evidence'):
+            details = (f'<details class="offer-details"><summary>Примечание {chr(65+i)}</summary>'
+                       f'<div style="white-space: pre-wrap">{esc(item["evidence"])}</div></details>')
+            rendered = rendered.replace('</article>', details + '</article>', 1)
         if shared and i:
             rendered = rendered.replace(gallery([]), '<div class="preview">Общий альбом A и B</div>', 1)
         elif not paths and any(a.legacy for a in side):
