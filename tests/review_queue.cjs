@@ -63,10 +63,47 @@ try:
     plain = test.review.live_controls({'AB','AB#refresh'}, versioned=True)
     assert plain['controls'] == ['AB'] and 'data-step=' not in plain['cases'][0]['html']
     assert not plain_signed['controls'] and 'data-step=' not in plain_signed['cases'][0]['html']
-    print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed)))
+    from tests.test_choice_review import ChoiceReview
+    choice = ChoiceReview()
+    try:
+        choice.setUp()
+        choices = choice.f.review.live_questions(set())
+        queue.assemble(report.parent/'choice.html', dict(cases=[]), 'test-token', 8792, set())
+    finally:
+        choice.doCleanups()
+    print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed, choices=choices)))
 finally:
     test.doCleanups()
 `;
+
+async function checkChoice(browser, report, queues) {
+    const page = await browser.newPage({viewport:{width:390,height:844}});
+    page.setDefaultTimeout(4000);
+    const headers = {'access-control-allow-origin':'*','access-control-allow-headers':'*'};
+    let submitted;
+    await page.route('http://**/*', async route => {
+        const request=route.request(), url=new URL(request.url());
+        if(request.method()==='OPTIONS')return route.fulfill({headers});
+        let json={};
+        if(url.pathname==='/api/queue')json=queues.choices;
+        if(url.pathname==='/api/photo-quality')json={matched:9,different:1,missing:2,owner_unsure:1,accessory:3,abstained:0};
+        if(url.pathname==='/api/decisions'){
+            submitted=request.postDataJSON();
+            json={AB:{decision:'choice',status:'applied',note:'',detail:''}};
+        }
+        await route.fulfill({headers,json});
+    });
+    try {
+        await page.goto(pathToFileURL(report).href);
+        await page.locator('.model-details summary').click();
+        await page.locator('#photo-quality').filter({hasText:'9 из 10 (90%)'}).waitFor();
+        await page.locator('.model-details summary').click();
+        await page.locator('[data-choice="choice"]').click();
+        await page.waitForFunction(()=>confirmed.AB?.decision==='choice');
+        assert.equal(submitted.AB.decision,'choice');
+        assert.equal(submitted.AB.question_revision,queues.choices.question_revisions.AB);
+    } finally {await page.close();}
+}
 
 async function checkFastPhotos(browser, report, queues, mode='normal') {
     const page = await browser.newPage();
@@ -159,8 +196,10 @@ async function checkFastPhotos(browser, report, queues, mode='normal') {
         assert.equal(requests, 0);
         if (mode === 'normal') {
             assert.equal(await page.locator('[data-id=CD] .photo-check:checked').count(), 0);
-            await firstLabel.selectOption('shared');
+            await firstLabel.selectOption({label:'Элемент комплектации'});
+            assert.equal(await firstLabel.inputValue(),'accessory');
             assert.equal(await current.locator('.photo-check:checked').count(), 4);
+            await current.locator('.photo-choice select').nth(1).selectOption('shared');
         }
         const ack = page.waitForResponse(response => response.url().endsWith('/api/photos'));
         await current.locator('.photo-submit').click();
@@ -173,8 +212,8 @@ async function checkFastPhotos(browser, report, queues, mode='normal') {
         const response = await ack;
         const labels = Object.values(response.request().postDataJSON().labels);
         assert.equal(labels.length, 5);
-        assert.equal(labels.filter(label => label === 'character').length, mode === 'normal' ? 4 : 5);
-        if (mode === 'normal') assert.ok(labels.includes('shared'));
+        assert.equal(labels.filter(label => label === 'character').length, mode === 'normal' ? 3 : 5);
+        if (mode === 'normal') assert.ok(labels.includes('shared') && labels.includes('accessory'));
         assert.equal(requests, 1);
         const expected = ['busy','neighbor'].includes(mode) ? 'EF' : mode === 'only' ? '' :
             mode === 'saved' ? 'F3' : 'F0';
@@ -400,6 +439,7 @@ async function check(browser, report, queues) {
     try {
         const queues = JSON.parse(execFileSync(process.env.REVIEW_PYTHON || 'python',
             ['-B', '-c', fixture, report], {encoding:'utf8'}));
+        await checkChoice(browser, path.join(folder, 'choice.html'), queues);
         await check(browser, report, queues);
         await checkRecovery(browser, path.join(folder, 'pilot.html'), queues, false);
         await checkRecovery(browser, path.join(folder, 'signed.html'), queues, true);

@@ -27,6 +27,13 @@ const url='http://127.0.0.1:8787/'
      return modelOptions([{family_id:'figure',variant_id:'base',key:'offer',offers:rows}])[0].offers.length
    })
    assert.equal(offers,4)
+   const accessory=await page.evaluate(()=>{
+     const a={lot:'1',photos:['/api/media/portrait.jpg'],accessory_photos:['/api/media/base.jpg']}
+     const b={...a,photos:[]}
+     return [albumFrames(a,{offers:[a]}).map(f=>f.url),albumFrames(b)[0].caption,
+       art(b,{}).includes('base.jpg'),ordinaryGallery([{offers:[a]}],{})[0].offers[0].accessory_photos||[]]
+   })
+   assert.deepEqual(accessory,[['/api/media/portrait.jpg','/api/media/base.jpg'],'Элемент комплектации',false,[]])
    const repeatCounts=await page.evaluate(()=>{
      const a={lot:'1',url:'https://t.me/shop/1',shop_id:1,price:100,currency:'RUB'}
      const b={...a,lot:'2',url:'https://t.me/shop/2',repeated_offer_of:'1'}

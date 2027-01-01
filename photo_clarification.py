@@ -2,7 +2,7 @@
 
 The stored labels are scoped to the lot, commercial identity, source revision and
 set of original files. They never replace an existing owner selection or count
-as a control answer. A frame marked shared, other, ad or unsure is not a portrait.
+as a control answer. Only character frames establish portrait attribution.
 
 POST /api/photos accepts {case_id, revision, labels: {filename: label}} for
 the currently shown frames. The server resolves the lot in the same SQLite
@@ -10,7 +10,7 @@ write transaction. Only the separate comparison POST can close the case.
 Unresolved cases wait for independent evidence without asking the same question.
 """
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
@@ -30,7 +30,8 @@ import storage
 from duplicate_review_pilot import bundle_contains_single, pilot_signature
 
 
-LABELS = {'character': 'Персонаж', 'shared': 'Совместное', 'other': 'Другой товар',
+LABELS = {'character': 'Персонаж', 'accessory': 'Элемент комплектации',
+          'shared': 'Совместное', 'other': 'Другой товар',
           'ad': 'Реклама', 'unsure': 'Не уверен'}
 ADVICE = {'character': 'этот персонаж', 'shared': 'совместное фото',
           'other': 'другой персонаж', 'ad': 'реклама', 'unsure': 'не уверен'}
@@ -151,6 +152,7 @@ class Album:
     legacy: bool = False
     version_conflict: bool = False
     cast: tuple = ()
+    accessories: set = field(default_factory=set)
 
     @property
     def lot(self):
@@ -275,13 +277,16 @@ class Projection:
         for album in siblings:
             labels = album.answer.get('labels', {})
             others = set().union(*(other.owner | {n for n, v in other.answer.get('labels', {}).items()
-                                                  if v == 'character'}
+                                                  if v in ('character', 'accessory')}
                                    for other in siblings if other is not album))
             assigned = album.owner | {n for n, value in labels.items() if value == 'character'}
-            album.conflict |= bool(assigned & (shared | others)
+            accessories = {n for n, value in labels.items() if value == 'accessory'}
+            album.conflict |= bool((assigned | accessories) & (shared | others)
                                    or any(name in labels and labels[name] != 'character' for name in album.owner))
             album.common = shared & set(album.shown)
             album.assigned = assigned & set(album.shown) - shared - others
+            if accessories and album.answer.get('ownership') == pilot_signature(album.ownership):
+                album.accessories = accessories & set(album.shown) - shared - others
             album.choices = [name for name in album.shown
                              if name not in shared | others | assigned and name not in labels]
 

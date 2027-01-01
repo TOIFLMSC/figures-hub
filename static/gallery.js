@@ -22,11 +22,11 @@ function samePhotoFingerprint(a,b){
 function ordinaryGallery(groups,media){
   return groups.map(g=>({...g,family_cover:undefined,family_cover_kind:undefined,photoOffers:undefined,
     offers:g.offers.map(d=>({...d,photos:media?.[d.lot]||[],gallery_urls:[],gallery_cache:{},image:'',
-      art:undefined,cover:undefined,shared_photos:undefined,family_cover:undefined,album_version:undefined,
+      art:undefined,cover:undefined,shared_photos:undefined,accessory_photos:undefined,family_cover:undefined,album_version:undefined,
       photo_scope:'assigned',gallery_source:undefined}))}))
 }
 function albumFrames(d,g){
-  const confirmed=[],siblings=[],shared=[]
+  const confirmed=[],siblings=[],accessories=[],shared=[]
   function add(item,other=false){
     const assigned=item.photo_scope==='assigned'
     const local=item.photos||[],remote=item.gallery_urls||[]
@@ -51,6 +51,12 @@ function albumFrames(d,g){
       const fallback=assigned?local[i]:mapped?remote[i]:!assigned&&complete&&remote.length===local.length?remote[i]:!assigned&&complete&&!remote.length&&i===0?item.image:''
       target.push({url,photoId:item.photo_ids?.[url],fingerprint:item.photo_fingerprints?.[url],fallback:fallback!==url?fallback:'',caption,vendor:item.vendor||item.maker||'',sourceUrl:item.gallery_source||item.url,shared:unassigned,other})
     }
+    for(const url of item.accessory_photos||[]){
+      if(!url.startsWith('/api/media/')||window.figuresHub&&!window.figuresHub.hasPhoto(url))continue
+      const variant=other?' · '+(item.variant_label||item.variant||item.name):''
+      accessories.push({url,caption:'Элемент комплектации'+variant,accessory:true,other,shared:false,
+        vendor:item.vendor||item.maker||'',sourceUrl:item.gallery_source||item.url})
+    }
     // Assigned photos stay specific to this variant; remaining source photos
     // are only shown as unassigned images in the full/source gallery.
     if(assigned&&g?.includeShared){
@@ -67,7 +73,7 @@ function albumFrames(d,g){
   const sorted=confirmed.sort((a,b)=>Number(Boolean(a.caption))-Number(Boolean(b.caption)))
   // Never attribute a source album to a specific figurine by default. It is
   // nevertheless a usable labeled preview when no assigned photo exists.
-  const preferred=[...sorted,...siblings]
+  const preferred=[...sorted,...siblings,...accessories]
   const available=g?.includeShared||!preferred.length?[...preferred,...shared]:preferred
   const coverUrl=g?.includeFamilyCover&&g.family_cover&&(!window.figuresHub||window.figuresHub.hasPhoto(g.family_cover))&&g.family_cover
   const cover=coverUrl&&available.find(frame=>frame.url===coverUrl)
@@ -86,7 +92,7 @@ function photoAttribute(url){
   return (window.figuresHub?'data-photo':'src')+'="'+esc(url)+'"'
 }
 function art(d,g){
-  const first=albumFrames(d,g)[0]
+  const first=albumFrames(d,g).find(frame=>!frame.accessory)
   let content=''
   if(first){
     content='<img loading="lazy" decoding="async" referrerpolicy="no-referrer" '+photoAttribute(first.url)+' alt="">'
@@ -128,8 +134,14 @@ function photoAlbum(root,d,g,mode='grid',selected='',onChange=()=>{}){
   const frames=albumFrames(d,g)
   if(!frames.length)return
   const stage=root.querySelector('.art')
-  const img=stage.querySelector('img')
   const grid=mode==='grid', zoom=mode==='zoom'
+  let img=stage.querySelector('img')
+  if(!img){
+    if(grid)return
+    img=document.createElement('img')
+    img.referrerPolicy='no-referrer'
+    stage.replaceChildren(img)
+  }
   const parent=grid?root:root.querySelector('.photo-stage')
   let index=Math.max(0,frames.findIndex(f=>f.url===selected))
   const caption=document.createElement('span')

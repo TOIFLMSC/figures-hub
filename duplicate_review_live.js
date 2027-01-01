@@ -454,6 +454,7 @@ function updatePhotoAdvice(card, fresh) {
 function protectSignedCard(card, controls) {
     if (!signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) return;
     card.dataset.signedPilot='true';
+    card.querySelector('option[value="choice"]')?.remove();
     for (const hint of card.querySelectorAll('.photo-advice')) {
         hint.textContent='';
         hint.hidden=true;
@@ -658,6 +659,7 @@ function initializePhotos(card) {
             savingPhotos = false;
         }
         refreshAfterPhotos(payload.case_id, result);
+        if(result?.saved && modelDetails.open)refreshPhotoQuality();
     };
     update();
 }
@@ -691,6 +693,7 @@ function initializeCase(card) {
         button.type = 'button';
         button.className = 'decision-action';
         button.dataset.choice = option.value;
+        if(option.value==='choice')button.title='Сохранить оба предложения, их цены и условия как отдельные варианты';
         button.textContent = option.textContent;
         button.setAttribute('aria-pressed', 'false');
         button.onclick = event => {
@@ -912,6 +915,24 @@ benchmarkStatus.className='hint';
 benchmarkStatus.id='nsfw-benchmark-status';
 const modelDetails=document.createElement('details');modelDetails.className='model-details';
 const modelSummary=document.createElement('summary');modelSummary.textContent='Статистика моделей';modelDetails.append(modelSummary,learningStatus,benchmarkStatus);connection.after(modelDetails);
+const solStatus=document.createElement('span');
+solStatus.className='hint';
+solStatus.id='photo-quality';
+let qualityVersion=0;
+async function refreshPhotoQuality(){
+    if(apiNamespace||!versionedQuestions)return;
+    const version=++qualityVersion;
+    try{
+        const q=await request('/api/photo-quality');
+        if(version!==qualityVersion)return;
+        const n=q.matched+q.different;
+        const agreement=n?`Совпало с вашими ответами ${q.matched} из ${n} (${Math.round(q.matched*1000/n)/10}%) · расхождений ${q.different}`:'Пока нет сопоставимых ответов';
+        solStatus.textContent=`Sol Medium · ${agreement}. Вне расчёта · без подсказки ${q.missing} · Sol не уверен ${q.abstained} · вы не уверены ${q.owner_unsure} · элементы комплектации ${q.accessory}.`+
+            (q.unverified_albums?` Старые альбомы без подтверждённой связи с прогнозом · ${q.unverified_albums}.`:'');
+    }catch{if(version===qualityVersion)solStatus.textContent='Статистика Sol временно недоступна.';}
+}
+modelDetails.append(solStatus);
+modelDetails.addEventListener('toggle',()=>{if(modelDetails.open)refreshPhotoQuality();});
 
 function appendQueue(queue, family=false) {
     for (const entry of queue.cases || []) {
@@ -956,7 +977,7 @@ function appendQueue(queue, family=false) {
         learningStatus.textContent=`Обучение: ${l.pairs} подтверждённых пар · ${l.groups} независимых групп · проверено новых прогнозов: ${l.verified_correct+l.verified_wrong} · автообъединений по обучению: ${l.automatic_count || 0}`;
     }
     if (queue.nsfw_benchmark?.length) {
-        const maximum=Math.max(...queue.nsfw_benchmark.map(m=>m.total));modelSummary.textContent=`NSFW-модели · ${maximum} проверенных ответов`;
+        const maximum=Math.max(...queue.nsfw_benchmark.map(m=>m.total));modelSummary.textContent=`Статистика моделей · NSFW · ${maximum} проверенных ответов`;
         benchmarkStatus.textContent='NSFW · '+queue.nsfw_benchmark.map(m=>{
             const [label,version]=m.model.split('@');
             const name=label.replace('-image',' фото').replace('-fusion',' фото+текст').replace('+seller-18plus',' + 18+')+' ('+version.slice(0,6)+')';

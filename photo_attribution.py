@@ -22,8 +22,8 @@ def _legacy(c, shared):
     return singletons, warnings
 
 
-def scoped(c, items, *, delivery=False):
-    """Return lot -> local names. Missing key keeps legacy handling, [] blocks fallback."""
+def _current(c, items, *, delivery=False):
+    """Resolve guarded lots once. A blocked lot must still suppress legacy fallback."""
     mixed = {k.split(':', 1)[1] for k, in c.execute(
         "SELECT key FROM metadata WHERE key GLOB 'feed-composition-mixed:*'")}
     answers = c.execute("""SELECT json_extract(value,'$.lot'),json_extract(value,'$.source')
@@ -59,9 +59,30 @@ def scoped(c, items, *, delivery=False):
     result = {}
     for lot, item in targets.items():
         a = by_lot.get(lot)
-        result[lot] = []
+        result[lot] = None
         if (not a or a.protected or a.conflict or a.item['url'] != item['url']
                 or a.item.get('source_fingerprint') != item.get('source_fingerprint')):
             continue
-        result[lot] = [n for n in a.shown if n in a.assigned]
+        result[lot] = a
+    return result
+
+
+def scoped(c, items, *, delivery=False):
+    """Return portrait names only. Missing key keeps legacy handling, [] blocks fallback."""
+    return {lot: [n for n in a.shown if n in a.assigned] if a else []
+            for lot, a in _current(c, items, delivery=delivery).items()}
+
+
+def gallery(c, items):
+    """Keep accessories separate from the portrait list used as evidence."""
+    result = {}
+    for lot, album in _current(c, items).items():
+        portraits, accessories = [], []
+        if album:
+            for name in album.shown:
+                if name in album.assigned:
+                    portraits.append('/api/media/' + name)
+                if name in album.accessories:
+                    accessories.append('/api/media/' + name)
+        result[lot] = portraits, accessories
     return result

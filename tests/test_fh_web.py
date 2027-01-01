@@ -158,6 +158,14 @@ class Protection(unittest.TestCase):
             f.now += 2 ** n
         self.assertIsNone(f.owner.device(token))
 
+    def test_accessory_grant_is_separate_from_portraits(self):
+        from fh_web.hub import project
+        url = "/api/media/" + self.f.files[0]
+        grants = {}
+        item = project(dict(photos=[], accessory_photos=[url]), grants)
+        self.assertEqual(set(grants), {url})
+        self.assertFalse(list(photos(item)))
+
     def test_assigned_and_untouched_media(self):
         f = self.f
         url = "https://example.invalid/one"

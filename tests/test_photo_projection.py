@@ -1,6 +1,11 @@
 import json
 from unittest import TestCase
 import albums
+import identity_merge
+import learning_refresh
+import nsfw_policy
+import nsfw_visual_learning
+import photo_clarification
 import sfw_media
 import storage
 import photo_attribution
@@ -36,6 +41,100 @@ class LibraryProjection(TestCase):
         with storage.db(env.path) as c:
             env.context(c,restricted=True)
         self.assertEqual(self.inspect()[1],[])
+
+    def test_accessories_are_separate_from_portraits_and_learning(self):
+        env = self.env
+        payload = env.payload()
+        payload['labels'] = dict(zip(env.files, ('accessory', 'character', 'accessory', 'ad', 'unsure')))
+        env.review.clarify_photos(payload)
+        with storage.db(env.path, read_only=True) as c:
+            offers = {d['lot']: d for g in storage.library(c) for d in g['offers']}
+            item = offers[env.a['lot']]
+            self.assertEqual(item['photos'], ['/api/media/' + env.files[1]])
+            self.assertEqual(item['accessory_photos'], ['/api/media/' + env.files[i] for i in (0, 2)])
+            self.assertFalse(offers[env.b['lot']].get('accessory_photos'))
+            key = nsfw_policy.identity(env.a)
+            row = dict(item=env.a, key=key, state='pending')
+            self.assertEqual(nsfw_visual_learning.current_gallery(
+                c, row, env.folder, {env.url: {key}}, {env.url: [env.a]}), [env.files[1]])
+            self.assertEqual(learning_refresh.assigned_owner_photos(c)['nsfw:feedback:' + key],
+                             [(env.a['lot'], env.url, [env.files[1]])])
+        groups, _ = identity_merge.read_snapshot(env.path)
+        self.assertFalse(set(groups[env.a['key']].photos) & {'file:' + env.files[i] for i in (0, 2)})
+        self.assertEqual(albums.for_delivery(env.path, env.a['lot']),
+                         [(env.folder / 'media' / env.files[1]).read_bytes()])
+
+    def test_listing_json_cannot_supply_accessories(self):
+        env = self.env
+        with storage.db(env.path) as c:
+            c.execute("UPDATE listings SET value=json_set(value,'$.accessory_photos',json(?))",
+                      (json.dumps(['/api/media/' + env.files[-1]]),))
+            for group in storage.library(c):
+                for offer in group['offers']:
+                    self.assertNotIn('accessory_photos', offer)
+        payload = env.payload()
+        payload['labels'][env.files[2]] = 'accessory'
+        env.review.clarify_photos(payload)
+        with storage.db(env.path, read_only=True) as c:
+            offers = {d['lot']: d for g in storage.library(c) for d in g['offers']}
+            self.assertEqual(offers[env.a['lot']]['accessory_photos'], ['/api/media/' + env.files[2]])
+            self.assertNotIn('accessory_photos', offers[env.b['lot']])
+
+    def test_accessory_only_gallery_is_guarded_by_current_revision(self):
+        env = self.env
+        payload = env.payload()
+        payload['labels'] = dict.fromkeys(env.files[:5], 'accessory')
+        env.review.clarify_photos(payload)
+        self.assertEqual(albums.for_delivery(env.path, env.a['lot']), [])
+        with storage.db(env.path) as c:
+            def current():
+                return next(d for g in storage.library(c) for d in g['offers'] if d['lot'] == env.a['lot'])
+
+            self.assertEqual(current()['photos'], [])
+            self.assertEqual(current()['accessory_photos'], ['/api/media/' + n for n in env.files[:5]])
+            albums.mark_promotional(env.folder, env.files[0], 'synthetic')
+            self.assertEqual(current()['accessory_photos'], ['/api/media/' + n for n in env.files[1:5]])
+            env.context(c, restricted=True)
+            self.assertFalse(current().get('accessory_photos'))
+            env.context(c)
+            self.assertEqual(current()['accessory_photos'], ['/api/media/' + n for n in env.files[1:5]])
+            storage.remember(c, 'feed-composition-media:album', env.files[1:5])
+            self.assertFalse(current().get('accessory_photos'))
+
+    def test_same_source_sibling_cannot_reuse_an_accessory(self):
+        env = self.env
+        with storage.db(env.path) as c:
+            sibling = dict(env.a, lot='sibling', key='other', name='Other', character='Other')
+            c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                      ('sibling', 'other', json.dumps(sibling)))
+            albums.attach(c, 'sibling', env.files[:5])
+        payload = env.payload()
+        payload['labels'][env.files[2]] = 'accessory'
+        env.review.clarify_photos(payload)
+        with storage.db(env.path, read_only=True) as c:
+            projection = photo_clarification.Projection(c, env.keys)
+            self.assertNotIn(env.files[2], projection.by_lot['sibling'].choices)
+            self.assertFalse(photo_attribution.scoped(c, [sibling])['sibling'])
+        self.assertEqual(albums.for_delivery(env.path, 'sibling'), [])
+        with storage.db(env.path) as c:
+            storage.remember(c, 'photo-assignment:sibling', ['/api/media/' + env.files[2]])
+            self.assertEqual(photo_attribution.scoped(c, [env.a, sibling]), {env.a['lot']: [], 'sibling': []})
+            self.assertFalse(photo_attribution.gallery(c, [env.a])[env.a['lot']][1])
+        self.assertEqual(albums.for_delivery(env.path, 'sibling'), [])
+
+    def test_accessory_cannot_become_a_family_cover(self):
+        env = self.env
+        payload = env.payload()
+        payload['labels'][env.files[2]] = 'accessory'
+        env.review.clarify_photos(payload)
+        with storage.db(env.path) as c:
+            family = c.execute('SELECT family FROM family_members WHERE edition=?', (env.a['key'],)).fetchone()[0]
+            storage.remember(c, 'owner-family-presentation:' + family,
+                             dict(title='Hero', cover=env.files[2]))
+            group = next(g for g in storage.library(c) if g['key'] == env.a['key'])
+            self.assertNotIn('family_cover', group)
+            self.assertNotIn('family_cover', group['offers'][0])
+            self.assertEqual(group['offers'][0]['accessory_photos'], ['/api/media/' + env.files[2]])
 
     def test_only_answered_sources_use_the_override(self):
         env=self.env

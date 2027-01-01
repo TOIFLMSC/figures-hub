@@ -743,6 +743,30 @@ class PhotoTests(TestCase):
         with ThreadPoolExecutor(2) as pool:
             self.assertCountEqual(pool.map(post, (self.review, second), ('character', 'shared')), ['saved', 'conflict'])
 
+    def test_accessory_is_a_lot_label_not_a_comparison_frame(self):
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('<option value="accessory">Элемент комплектации</option>', html)
+        payload = self.payload()
+        payload['labels'][self.files[2]] = 'accessory'
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 200)
+        self.assertEqual(self.client.post('/api/photos', json=payload).status_code, 200)
+        html = self.review.live_questions(set())['cases'][0]['html']
+        self.assertIn('data-step="comparison"', html)
+        self.assertNotIn(self.files[2], html)
+        with storage.db(self.path, read_only=True) as c:
+            self.assertEqual(photo_clarification.confirmed(c, self.a, self.files), ['/api/media/' + self.files[0]])
+            row = dict(item=self.a, key=nsfw_policy.identity(self.a), state='pending')
+            self.assertEqual(queue.category_media(c, row, self.folder)[0], ['media/' + self.files[0]])
+
+    def test_only_accessories_leave_the_comparison_unresolved(self):
+        payload = self.payload()
+        payload['labels'] = dict.fromkeys(self.files[:5], 'accessory')
+        self.review.clarify_photos(payload)
+        self.assert_deferred(photo_clarification.UNRESOLVED)
+        self.assertFalse(self.review.state())
+        with storage.db(self.path, read_only=True) as c:
+            self.assertEqual(photo_clarification.confirmed(c, self.a, self.files), [])
+
     def test_uncertain_input_waits_without_repeating_question(self):
         payload = self.payload()
         payload['labels'][self.files[0]] = 'unsure'
