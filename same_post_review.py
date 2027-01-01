@@ -122,9 +122,12 @@ def apply(c, manifest, url, plan):
     proof = dict(url=url, keys=keys, lots=plan['lots'], files=plan['files'],
                  fingerprint=plan['fingerprint'], primary=primary, family=family,
                  revision=plan['revision'], stamp=same_post_quotes.stamp(c, url))
-    proof['latest'] = same_post_quotes.latest(c, url)
+    proof['source'] = next((d['source_url'] for d in offers if d['url'] == url and d.get('source_url')), '')
+    proof['latest'] = same_post_quotes.latest(c, proof)
     proof['composition'] = publication_gallery.compositions(c, {url: proof})[url]
     storage.remember(c, 'same-post-quote:'+digest(url), proof)
+    if proof not in same_post_quotes.current(c):
+        raise ValueError('После объединения не подтверждена исходная публикация.')
     return family
 
 

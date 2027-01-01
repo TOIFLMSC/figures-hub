@@ -187,6 +187,19 @@ class Reconciliation(unittest.TestCase):
             self.assertFalse(grants)
         self.assertEqual(trusted(), 0)
 
+    def test_vk_recheck_uses_the_actual_community_not_the_post_prefix(self):
+        import feed_queue
+        url, source = 'https://vk.ru/wall-100_1', 'https://vk.ru/club100'
+        latest = feed_queue.latest_key(dict(url=url, source=source))
+        with storage.db(self.path) as c:
+            c.execute("UPDATE listings SET value=json_set(value,'$.url',?,'$.source_url',?)", (url, source))
+            storage.remember(c, latest, 'first')
+        self.assertEqual(self.sweep(), 1)
+        with storage.db(self.path) as c:
+            self.assertEqual(len(same_post_quotes.archived(c, self.manifest['cases'])), 3)
+            storage.remember(c, latest, 'second')
+            self.assertFalse(same_post_quotes.archived(c, self.manifest['cases']))
+
     def test_partial_assignment_cannot_merge_the_post(self):
         with storage.db(self.path) as c:
             a = photos.Projection(c, self.keys).by_lot[self.items[-1]['lot']]

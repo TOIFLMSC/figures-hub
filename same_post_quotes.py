@@ -10,9 +10,9 @@ def records(c):
         yield json.loads(value)
 
 
-def latest(c, url):
+def latest(c, proof):
     from storage import meta
-    return meta(c, feed_queue.latest_key(dict(url=url)))
+    return meta(c, feed_queue.latest_key(proof))
 
 
 def stamp(c, url):
@@ -32,7 +32,7 @@ def current(c):
     from photo_clarification import allowed_frames
     from storage import meta
 
-    proofs = {p['url']: p for p in records(c) if p['latest'] == latest(c, p['url'])
+    proofs = {p['url']: p for p in records(c) if p['latest'] == latest(c, p)
               and p['stamp'] == stamp(c, p['url'])}
     if not proofs:
         return

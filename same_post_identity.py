@@ -210,7 +210,7 @@ def _album(c, items, rows):
     for d, row in zip(items, rows):
         if (json.loads(row['files'] or '[]') != files or d.get('source_photo_count') not in (None, 0, len(files))
                 or d.get('gallery_source') not in (None, '', url)
-                or storage.meta(c, 'photo-history-warning:'+digest(url, d.get('source_fingerprint')))):
+                or photo_clarification._history_warning(c, d)):
             return None
         remote = d.get('gallery_urls') or []
         cache = d.get('gallery_cache') or {}

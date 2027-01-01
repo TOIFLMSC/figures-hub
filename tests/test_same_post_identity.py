@@ -231,6 +231,22 @@ class SamePostTests(TestCase):
             albums.attach(c, d['lot'], self.files[:2])
         self.assertEqual(identity.inspect(c, URL), (None, 'album'))
 
+    def test_legacy_warning_blocks_both_empty_fingerprint_representations(self):
+        c = self.c
+        for missing, marker in ((False, None), (True, '')):
+            with self.subTest(missing=missing, marker=marker):
+                c.execute('SAVEPOINT legacy_warning')
+                try:
+                    if missing:
+                        c.execute("UPDATE listings SET value=json_remove(value,'$.source_fingerprint') WHERE lot=?",
+                                  (self.items[0]['lot'],))
+                    self.assertIsNotNone(identity.plan(c, URL))
+                    storage.remember(c, 'photo-history-warning:'+digest(URL, marker), True)
+                    self.assertEqual(identity.inspect(c, URL), (None, 'album'))
+                finally:
+                    c.execute('ROLLBACK TO legacy_warning')
+                    c.execute('RELEASE legacy_warning')
+
     def test_vendor_alias_requires_one_registered_owner_of_the_channel(self):
         c = self.c
         source = URL.rsplit('/', 1)[0]
