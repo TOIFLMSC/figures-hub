@@ -50,12 +50,30 @@ def connected_groups(rows,base_groups,fingerprints,similar):
         for filename in row['files']:
             if filename in seen_files:join(ident,seen_files[filename])
             else:seen_files[filename]=ident
+    import albums
+    from heapq import merge
+    # A matching pair can differ by at most 18 in every channel. Index one
+    # channel and preserve insertion order for the union-find representative.
+    buckets = defaultdict(list)
     previous=[]
+    indexed = similar is albums.same_fingerprint and all(
+        not fp or (isinstance(fp[1],str) and len(fp[1]) == 384 and
+                   all(ch in '0123456789abcdefABCDEF' for ch in fp[1][:2]))
+        for fp in fingerprints.values())
     for filename,ident in seen_files.items():
         fingerprint=fingerprints.get(filename)
         if not fingerprint:continue
-        for other,other_id in previous:
+        if indexed:
+            channel_value = int(fingerprint[1][:2], 16)
+            low, high = (channel_value-18)//19, (channel_value+18)//19
+            possible = merge(*(buckets[i] for i in range(low, high+1)))
+            candidates = (previous[i] for i in possible)
+        else:
+            candidates = previous
+        for other,other_id in candidates:
             if find(ident)!=find(other_id) and similar(fingerprint,other):join(ident,other_id)
+        if indexed:
+            buckets[channel_value//19].append(len(previous))
         previous.append((fingerprint,ident))
     return {ident:find(ident) for ident in parents}
 
@@ -135,7 +153,35 @@ def current_gallery(c,row,folder,identities,source_items):
     return files_for(row,items)[0]
 
 
-def build_dataset(database,output,*,channel_weak=False,held_keys=(),audit_only=False):
+def training_fingerprints(folder, names, memo=None):
+    import albums
+    result = {}
+    for name in sorted(names):
+        payload = albums.cached(folder, name)
+        if not payload:
+            continue
+        # The content-addressed name is verified on every pass. Reuse only
+        # a derived signature whose source sidecar still has the same generation.
+        sidecar = folder / 'media' / '.fingerprints' / (name + '.json')
+        try:
+            stat = sidecar.stat()
+            revision = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+        except FileNotFoundError:
+            revision = None
+        if memo is not None and name in memo and memo[name][0] == revision:
+            result[name] = memo[name][1]
+        else:
+            if memo is not None:
+                stored = albums._read_fingerprint(folder, name, build=False, write=False)
+            else:
+                stored = albums.stored_fingerprint(folder, name)
+            result[name] = stored or albums.fingerprint(payload)
+            if memo is not None:
+                memo[name] = (revision, result[name])
+    return result
+
+
+def build_dataset(database,output,*,channel_weak=False,held_keys=(),audit_only=False,fingerprint_memo=None):
     """Capture only current owner labels; retain pending cases separately for predictions."""
     import albums
     import duplicate_review_queue as queue
@@ -288,8 +334,7 @@ def build_dataset(database,output,*,channel_weak=False,held_keys=(),audit_only=F
     labelled=[r for r in samples if r['label'] in LABELS]
     grouped=[r for r in samples if r['label'] in LABELS or r['key'] in held_keys]
     file_names={name for row in grouped for name in row['files']}
-    fingerprints={name:albums.stored_fingerprint(folder,name) or albums.fingerprint(payload) for name in sorted(file_names)
-                  if (payload:=albums.cached(folder,name))}
+    fingerprints=training_fingerprints(folder,file_names,fingerprint_memo)
     for row in grouped:row['files']=[name for name in row['files'] if name in fingerprints]
     grouping=connected_groups(grouped,learning.groups(label_rows),fingerprints,albums.same_fingerprint)
     held_groups={grouping[row['id']] for row in grouped if row['key'] in held_keys}
@@ -312,7 +357,7 @@ ENCODERS={
 
 def atomic_json(path,value):
     from mlhub_release import OWNER_INPUTS, lock, replace_snapshot
-    if path.name not in OWNER_INPUTS:
+    if path.name not in OWNER_INPUTS and path.name != 'nightly-family-candidates.json':
         temporary=path.with_suffix('.tmp');temporary.write_text(json.dumps(value,ensure_ascii=False,indent=2),'utf-8');temporary.replace(path)
         return
     # Only the final rename competes with regression publication.
@@ -431,7 +476,7 @@ def score_predictions(labels,probabilities):
     return result
 
 
-def features(mode,rows,indices,images,vectorizer=None):
+def features(mode,rows,indices,images,vectorizer=None,*,text_cache=None):
     import numpy as np
     from scipy.sparse import csr_matrix,hstack
     from sklearn.feature_extraction.text import TfidfVectorizer
@@ -439,7 +484,9 @@ def features(mode,rows,indices,images,vectorizer=None):
     if mode!='text':values.append(csr_matrix(np.stack([images[rows[i]['id']] for i in indices])))
     if mode in ('text','fusion'):
         descriptions=[rows[i]['text'] for i in indices]
-        if vectorizer is None:
+        if vectorizer is None and text_cache is not None:
+            result,vectorizer=text_cache(tuple(descriptions))
+        elif vectorizer is None:
             vectorizer=TfidfVectorizer(analyzer='char_wb',ngram_range=(3,5),min_df=1,sublinear_tf=True)
             result=vectorizer.fit_transform(descriptions)
         else:result=vectorizer.transform(descriptions)
@@ -701,12 +748,12 @@ if __name__=='__main__':
     args=parser.parse_args();workspace=args.data/'nsfw-vision';workspace.mkdir(exist_ok=True);dataset=workspace/'dataset.json'
     from contextlib import nullcontext
     from mlhub_link import gate
-    operation = "inference" if args.action == "predict" else "train"
-    from mlhub_release import version
-    pinned=version(args.model_id) if args.action=="predict" and args.model_id else "current"
-    with nullcontext() if args.action == "dataset" else gate("figures.category", operation, until_exit=True,version=pinned):
+    if args.action=='predict':
+        from category_inference import run
+        run(args.data,ids=args.model_id)
+        raise SystemExit(0)
+    with nullcontext() if args.action == "dataset" else gate("figures.category", "train", until_exit=True):
         if args.action=='dataset':build_dataset(args.data/'personal.sqlite',dataset)
         elif args.action=='train':evaluate_encoders(dataset,workspace,args.data,args.encoders,args.include_pending)
         elif args.action=='train-text':train_text_baseline(dataset,workspace)
         elif args.action=='train-max-pooling':train_max_pooling(dataset,workspace)
-        else:predict_pending(dataset,workspace,args.data,model_ids=set(args.model_id) if args.model_id else None,require_gallery=True)

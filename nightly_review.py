@@ -94,9 +94,10 @@ def current_category_forecasts(data):
     snapshot=read_json(workspace/'dataset.json')
     pending={row['id']:row for row in snapshot['rows'] if row['origin']=='pending'}
     predictions=defaultdict(dict)
-    path=workspace/'shadow-predictions.json'
+    from review_inference_cache import read_shadow, shadow_path
+    path=shadow_path(workspace)
     prediction_revision=path.stat().st_mtime_ns
-    for forecast in read_json(path):
+    for forecast in read_shadow(path):
         row=pending.get(forecast['id']);mode=modes.get(forecast['model'])
         if not row or not mode:continue
         expected=row['text_input'] if mode=='text' else row['input']
@@ -104,7 +105,7 @@ def current_category_forecasts(data):
             predictions[row['id']][mode]=forecast
     if any(row['files'] for row in pending.values()) and not any('text' in values for values in predictions.values()):
         raise ValueError('Ожидаются прогнозы новой версии моделей.')
-    if path.stat().st_mtime_ns!=prediction_revision:
+    if path!=shadow_path(workspace) or path.stat().st_mtime_ns!=prediction_revision:
         raise ValueError('Прогнозы обновились во время чтения.')
     return dict(modes=modes,captured=snapshot['captured'],pending=pending,predictions=predictions,
                 prediction_revision=prediction_revision)
@@ -484,7 +485,8 @@ def tick(data,*,advice_ready=False):
     identity_scope=read_json(workspace/'auto-identity-learning-report.json')['scope']
     category_models=sorted(read_json(workspace/'active-shadow-models.json')['models'])
     changed=identity_scope!=forecast.get('identity_scope') or category_models!=forecast.get('category_models')
-    fresh_predictions=(workspace/'shadow-predictions.json').stat().st_mtime_ns!=forecast.get('prediction_revision')
+    from review_inference_cache import shadow_path
+    fresh_predictions=shadow_path(workspace).stat().st_mtime_ns!=forecast.get('prediction_revision')
     if age>=600 or changed or fresh_predictions or advice_ready:
         prepare(data,refresh=True,min_candidates=1)
         result=render_control(data,regression)

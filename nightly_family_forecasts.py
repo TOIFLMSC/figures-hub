@@ -8,7 +8,6 @@ from tempfile import NamedTemporaryFile
 import json
 import re
 import secrets
-import shutil
 import sqlite3
 
 import nsfw_visual_learning as visual
@@ -233,73 +232,46 @@ def capture(data):
 
 
 def forecast(data):
-    import numpy as np
-    workspace=data/'nsfw-vision';snapshot=json.loads((workspace/'nightly-family-candidates.json').read_text('utf-8'))
-    roster=json.loads((workspace/'active-shadow-models.json').read_text('utf-8'))['models']
-    # The shared cache is refreshed by the live worker. Use a separate cache
-    # containing a snapshot of the required embeddings and encode missing frames there.
-    inference=workspace/'nightly-family-cache';inference.mkdir(exist_ok=True)
-    manifest=[model for model in json.loads((workspace/'trained-models.json').read_text('utf-8')) if model['model'] in roster]
-    if {model['model'] for model in manifest}!=set(roster):raise ValueError('Incomplete current family model roster')
-    for model in manifest:
-        path=workspace/model['file']
-        if not (inference/path.name).exists():shutil.copy2(path,inference/path.name)
-    visual.atomic_json(inference/'trained-models.json',manifest)
-    positions={cid:i for i,cid in enumerate(snapshot.pop('execution_order',[]))}
-    ordered=sorted(snapshot['rows'],key=lambda row:positions.get(row['id'],len(positions)))
-    model_rows=visual.model_rows(data,ordered,build=True)
-    required=list(dict.fromkeys(name for row in model_rows for name in row['files']))
-    required_names=set(required)
-    cached=None
-    for encoder,config in visual.ENCODERS.items():
-        model=workspace/config['file']
-        if not (inference/model.name).exists():shutil.copy2(model,inference/model.name)
-        cache_name=encoder+'-embeddings.npz';vectors={}
-        for path in (workspace/cache_name,inference/cache_name):
-            if not path.exists():continue
-            with np.load(path,allow_pickle=False) as stored:
-                if str(stored['model'])!=config['sha']:raise ValueError('Unexpected gallery encoder revision')
-                names=stored['names'].tolist();values=stored['vectors']
-                vectors.update({name:values[i] for i,name in enumerate(names) if name in required_names})
-        if vectors:
-            cache=inference/cache_name;temporary=cache.with_suffix('.snapshot.npz')
-            np.savez_compressed(temporary,model=config['sha'],names=np.asarray(list(vectors)),vectors=np.stack(list(vectors.values())))
-            temporary.replace(cache)
-        names=set(visual.encode_images(data,inference,encoder,required))
-        cached=names if cached is None else cached&names
-    # Use the full frozen gallery or defer it. The continuous shadow worker owns cache updates.
-    ready_ids={row['id'] for row in model_rows if set(row['files'])<=cached}
-    ready=[row for row in snapshot['rows'] if row['id'] in ready_ids]
-    snapshot=dict(snapshot,rows=ready,coverage=dict(snapshot['coverage'],waiting_for_embeddings=len(snapshot['rows'])-len(ready)))
-    input_path=workspace/'nightly-family-model-input.json';output_path=workspace/'nightly-family-predictions.json'
-    visual.atomic_json(input_path,snapshot)
-    if ready:
-        execution=[row for row in ordered if row['id'] in ready_ids]
-        if execution==ready:
-            visual.predict_pending(input_path,inference,data,output=output_path,model_ids=roster)
-        else:
-            # The cache verifies the original ordered input and its full gallery.
-            with NamedTemporaryFile(dir=workspace,suffix='.json',delete=False) as temporary:
-                path=Path(temporary.name)
-            try:
-                visual.atomic_json(path,dict(snapshot,rows=execution))
-                visual.predict_pending(path,inference,data,output=output_path,model_ids=roster)
-            finally:path.unlink(missing_ok=True)
-    else:visual.atomic_json(output_path,[])
-    visual.atomic_json(workspace/'nightly-family-roster.json',dict(models=roster))
-    print('Family predictions:',len(ready),'waiting for cached gallery',snapshot['coverage']['waiting_for_embeddings'],flush=True)
+    from category_inference import run
+    run(data, family=True)
 
 
 def report(data):
     import shared_gallery_resolution as shared
     workspace=data/'nsfw-vision'
-    snapshot=json.loads((workspace/'nightly-family-model-input.json').read_text('utf-8'))
-    roster=json.loads((workspace/'nightly-family-roster.json').read_text('utf-8'))['models']
-    output_path=workspace/'nightly-family-predictions.json'
+    import mlhub_release as rel
+    from category_inference import FAMILY_OUTPUT, FAMILY_SOURCE, commit_lock
+    from review_inference_cache import complete, read_publication
+    from nightly_regression import stamp
+    output=workspace/FAMILY_OUTPUT
+    with commit_lock(workspace):
+        if output.exists() or output.with_suffix('.cache.json').exists():
+            generation,_=read_publication(output)
+            snapshot=generation['snapshot']
+            roster=generation['models']
+            predictions=generation['predictions']
+        else:
+            # Old standalone reports can still consume an entire legacy trio.
+            # A failed or incomplete new generation must never fall back.
+            paths=[workspace/name for name in ('nightly-family-model-input.json',
+                   'nightly-family-roster.json','nightly-family-predictions.json')]
+            before=[stamp(path) for path in paths]
+            snapshot,old_roster,predictions=[rel.read(path) for path in paths]
+            roster=old_roster['models']
+            if before!=[stamp(path) for path in paths] or not complete(snapshot['rows'],roster,predictions):
+                raise ValueError('Incomplete legacy family forecast')
+            if (workspace/FAMILY_SOURCE).exists():
+                source=rel.read(workspace/FAMILY_SOURCE)
+                ready={row['id'] for row in snapshot['rows']}
+                if (source['captured']!=snapshot['captured']
+                        or [r for r in source['rows'] if r['id'] in ready]!=snapshot['rows']):
+                    raise ValueError('Stale legacy family forecast')
+            if (workspace/rel.ROSTER).exists() and rel.read(workspace/rel.ROSTER)['models']!=roster:
+                raise ValueError('Changed legacy family roster')
     modes={model:model.split('@',1)[0] for model in roster}
     modes={model:('text' if name.startswith('text-') else 'dinov2-fusion' if 'fusion' in name else 'clip-per-frame' if 'per-frame' in name else 'dinov2-image' if name.startswith('dinov2-') else 'clip-image') for model,name in modes.items()}
     if set(modes.values())!={'text','clip-image','dinov2-image','dinov2-fusion','clip-per-frame'}:raise ValueError('Incomplete family model roster')
-    report=shared.family_results(data,snapshot,json.loads(output_path.read_text('utf-8')),modes,report_path=workspace/'nightly-family-results.json',render_page=False)
+    report=shared.family_results(data,snapshot,predictions,modes,report_path=workspace/'nightly-family-results.json',render_page=False)
     print('Family forecasts:',report['summary'],'waiting for cached gallery',snapshot['coverage']['waiting_for_embeddings'],flush=True)
     return report
 
@@ -414,8 +386,5 @@ def register_controls(data, *, manual=False, existing_only=False, report=None, r
 
 if __name__=='__main__':
     parser=ArgumentParser();parser.add_argument('action',choices=['capture','score','report','controls','manual']);parser.add_argument('--data',type=Path,default=Path('data'));args=parser.parse_args()
-    from contextlib import nullcontext
-    from mlhub_link import gate
-    with gate("figures.category", until_exit=True) if args.action == "score" else nullcontext():
-        {'capture':capture,'score':forecast,'report':report,'controls':register_controls,
-         'manual':lambda data:register_controls(data,manual=True)}[args.action](args.data.resolve())
+    {'capture':capture,'score':forecast,'report':report,'controls':register_controls,
+     'manual':lambda data:register_controls(data,manual=True)}[args.action](args.data.resolve())

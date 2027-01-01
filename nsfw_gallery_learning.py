@@ -97,11 +97,14 @@ def prepare_dataset(data):
     visual.build_dataset(data/'personal.sqlite',dataset,held_keys=held)
 
 
-def run(data,freeze=False,dataset=None,report_path=None,*,workspace=None):
+def run(data,freeze=False,dataset=None,report_path=None,*,workspace=None,labelled=None):
     import numpy as np
     workspace=workspace or data/'nsfw-vision';dataset=dataset or workspace/'gallery-experiment-dataset.json'
     snapshot=json.loads(dataset.read_text('utf-8'))
-    owner=visual.model_rows(data,[row for row in snapshot['rows'] if row['origin']=='owner' and row['files']],build=True)
+    if labelled is None:
+        owner=visual.model_rows(data,[row for row in snapshot['rows'] if row['origin']=='owner' and row['files']],build=True)
+    else:
+        owner=[row for row in labelled if row['origin']=='owner' and row['files']]
     report=dict(captured=snapshot['captured'],owner_gallery_labels=len(owner),models={})
     for encoder,config in visual.ENCODERS.items():
         with np.load(workspace/(encoder+'-embeddings.npz'),allow_pickle=False) as cached:

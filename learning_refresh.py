@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from time import perf_counter_ns
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import json
 import sqlite3
 from background_python import run_python
@@ -90,14 +91,15 @@ def prepare_nsfw(data,baseline_path,target):
     import shared_gallery_resolution as shared
     baseline=json.loads(baseline_path.read_text('utf-8'))
     raw_path=target.with_name('auto-nsfw-base.json')
-    visual.build_dataset(data/'personal.sqlite',raw_path,channel_weak=True)
+    fingerprints={}
+    visual.build_dataset(data/'personal.sqlite',raw_path,channel_weak=True,fingerprint_memo=fingerprints)
     raw=json.loads(raw_path.read_text('utf-8'))
     base=retain_owner_rows(raw,baseline)
     approved={row['id'] for row in baseline['rows'] if row['origin']=='owner' and row.get('family_scope')}
     families=shared.family_dataset(data,shared.inspect(data))
     families['rows']=[row for row in families['rows'] if row['id'] in approved or
                       row.get('answered_at','')>baseline['captured']]
-    snapshot=shared.augment_training(data,base,families)
+    snapshot=shared.augment_training(data,base,families,fingerprint_memo=fingerprints)
     import mlhub_release
     mlhub_release.holdout(snapshot["rows"],visual.LABELS)
     visual.atomic_json(target,snapshot)
@@ -140,6 +142,11 @@ def _train(data,dataset,variants_path,workspace,*,resume_gallery=False,timing):
     variants={row['mode']:row['variant'] for row in json.loads(variants_path.read_text('utf-8'))['candidates']}
     timing.stage = 4
     labelled=visual.model_rows(data,[row for row in snapshot['rows'] if row['label'] in visual.LABELS],build=True)
+    if any(row['origin']=='owner' and row['files'] and row['label'] not in visual.LABELS
+           for row in snapshot['rows']):
+        gallery_rows=None
+    else:
+        gallery_rows=labelled
     images={name for row in labelled for name in row['files']}
     timing.finish('prepare')
     timing.stage = 5
@@ -157,11 +164,11 @@ def _train(data,dataset,variants_path,workspace,*,resume_gallery=False,timing):
                 or any(not (workspace/manifest[row['model']]['file']).is_file() for row in completed['candidates'])):
             raise ValueError('The completed classifier stage does not match the training snapshot')
     else:
-        comments.run(workspace,dataset,evaluation_path,fixed_variants=variants,data_root=data)
+        comments.run(workspace,dataset,evaluation_path,fixed_variants=variants,data_root=data,labelled=labelled,check=timing.check)
     timing.finish('fit')
     timing.check()
     timing.stage = 5
-    gallery.run(data,freeze=True,dataset=dataset,report_path=gallery_path,workspace=workspace)
+    gallery.run(data,freeze=True,dataset=dataset,report_path=gallery_path,workspace=workspace,labelled=gallery_rows)
     timing.finish('gallery')
     timing.check()
     timing.stage = 6
@@ -224,13 +231,55 @@ class StopCategory(RetryCategory, Stopped):
     """Stop at the next safe boundary and leave the job for the project queue."""
 
 
-def prepare_category(data,scope):
-    # Runs in the application environment, where the catalogue dependencies live.
+def prepare_category(data,scope,stage):
+    # The app environment owns catalogue dependencies. The child may only
+    # write into the empty, private directory allocated by the admitted parent.
     workspace=data/'nsfw-vision'
+    if (stage.parent.resolve()!=workspace.resolve() or not stage.name.startswith('prepare-')
+            or stage.is_symlink() or not stage.is_dir() or any(stage.iterdir())):
+        raise ValueError('Expected a private preparation directory')
     config=json.loads((workspace/'learning-refresh-config.json').read_text('utf8'))
     if owner_signatures(data/'personal.sqlite')[1]!=scope:return False
-    prepare_nsfw(data,workspace/config['nsfw_baseline_dataset'],workspace/'auto-nsfw-owner-training.json')
+    prepare_nsfw(data,workspace/config['nsfw_baseline_dataset'],stage/'auto-nsfw-owner-training.json')
     return owner_signatures(data/'personal.sqlite')[1]==scope
+
+
+def publish_preparation(workspace,stage,timing,verify_scope):
+    import mlhub_release as releases
+    from nightly_regression import payload, stamp
+    targets=[workspace/name for name in ('auto-nsfw-base.json','auto-nsfw-owner-training.json')]
+    prepared={target:stage/target.name for target in targets}
+    revisions={path:stamp(path) for path in prepared.values()}
+    for path in prepared.values():
+        if path.is_symlink() or not path.is_file() or not isinstance(releases.read(path)['rows'],list):
+            raise ValueError('Invalid prepared category input')
+    with releases.lock(workspace,'owner-inputs',wait=True):
+        timing.check()
+        backups={}
+        for target in targets:
+            previous=payload(target,optional=True)
+            if previous is not None:
+                backup=stage/(target.name+'.previous')
+                backup.write_bytes(previous)
+                backups[target]=backup
+        # Recheck the actual database in the app environment. ML Hub may
+        # withdraw this grant while either child is running or waiting.
+        verify_scope()
+        committed=[]
+        try:
+            for target,path in prepared.items():
+                timing.check()
+                if stamp(path)!=revisions[path]:
+                    raise ValueError('Changed prepared category input')
+                releases.replace_snapshot(path,target)
+                committed.append(target)
+        except BaseException:
+            for target in reversed(committed):
+                if target in backups:
+                    releases.replace_snapshot(backups[target],target)
+                else:
+                    target.unlink(missing_ok=True)
+            raise
 
 
 def auto_category(data,scope):
@@ -253,11 +302,17 @@ def auto_category(data,scope):
                 timing.stage = 4
                 script=Path(__file__).resolve()
                 app=script.parent/'.venv'/('Scripts/python.exe' if os.name=='nt' else 'bin/python')
-                try:
-                    run_python([str(app),str(script),'prepare-nsfw','--data',str(data),'--auto-scope',scope])
-                except subprocess.CalledProcessError as exc:
-                    if exc.returncode!=RETRY_INPUT:raise
-                    raise RetryCategory('owner answers changed') from exc
+                def child(action,*options):
+                    try:
+                        run_python([str(app),str(script),action,'--data',str(data),'--auto-scope',scope,*options])
+                    except subprocess.CalledProcessError as exc:
+                        if exc.returncode!=RETRY_INPUT:raise
+                        raise RetryCategory('owner answers changed') from exc
+                with TemporaryDirectory(dir=workspace,prefix='prepare-') as temporary:
+                    stage=Path(temporary)
+                    child('prepare-nsfw','--prepare-dir',str(stage))
+                    timing.check()
+                    publish_preparation(workspace,stage,timing,lambda:child('verify-nsfw'))
                 timing.check()
                 train_nsfw(data,dataset,workspace/config['nsfw_variants'],timing=timing)
     except RetryCategory as exc:
@@ -311,13 +366,17 @@ def _refresh(data):
 
 
 if __name__=='__main__':
-    parser=ArgumentParser();parser.add_argument('action',choices=['refresh','train-nsfw','prepare-nsfw']);parser.add_argument('--data',type=Path,default=Path('data'));parser.add_argument('--dataset',type=Path);parser.add_argument('--variants',type=Path)
+    parser=ArgumentParser();parser.add_argument('action',choices=['refresh','train-nsfw','prepare-nsfw','verify-nsfw']);parser.add_argument('--data',type=Path,default=Path('data'));parser.add_argument('--dataset',type=Path);parser.add_argument('--variants',type=Path)
     parser.add_argument('--auto-scope')
+    parser.add_argument('--prepare-dir',type=Path)
     parser.add_argument('--resume-gallery',action='store_true')
     args=parser.parse_args()
     if args.action=='prepare-nsfw':
+        if not args.auto_scope or args.prepare_dir is None:parser.error('Expected owner scope and private directory')
+        if not prepare_category(args.data.resolve(),args.auto_scope,args.prepare_dir):raise SystemExit(RETRY_INPUT)
+    elif args.action=='verify-nsfw':
         if not args.auto_scope:parser.error('Expected owner scope')
-        if not prepare_category(args.data.resolve(),args.auto_scope):raise SystemExit(RETRY_INPUT)
+        if owner_signatures(args.data.resolve()/'personal.sqlite')[1]!=args.auto_scope:raise SystemExit(RETRY_INPUT)
     elif args.auto_scope is not None:
         if args.action!='train-nsfw' or args.dataset or args.variants or args.resume_gallery:
             parser.error('Automatic training uses the configured owner dataset')

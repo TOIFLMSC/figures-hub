@@ -55,7 +55,7 @@ def comment_projection(matrix,rows,indices,*,targets=comment_targets):
     return projector,projected
 
 
-def fit_model(mode,rows,train,test,images,variant,*,targets=comment_targets):
+def fit_model(mode,rows,train,test,images,variant,*,targets=comment_targets,text_cache=None):
     import numpy as np
     from scipy.sparse import csr_matrix,hstack
     from scipy.special import expit
@@ -63,7 +63,7 @@ def fit_model(mode,rows,train,test,images,variant,*,targets=comment_targets):
     annotate,include_weak=VARIANTS[variant]
     held={rows[i]['group'] for i in test};train=list(train)
     if include_weak:train.extend(i for i,row in enumerate(rows) if row['origin'] in ('seller-18plus','seller-channel') and not row.get('pilot_held') and row['group'] not in held)
-    x,vectorizer=visual.features(mode,rows,train,images);width=x.shape[1];projector=None
+    x,vectorizer=visual.features(mode,rows,train,images,text_cache=text_cache);width=x.shape[1];projector=None
     if annotate:
         projector,projected=comment_projection(x,rows,train,targets=targets)
         if projector is not None:x=hstack([x,csr_matrix(projected*.5)],format='csr')
@@ -82,14 +82,14 @@ def fit_model(mode,rows,train,test,images,variant,*,targets=comment_targets):
     return probability,dict(coef=coef,intercept=intercept,vectorizer=vectorizer,train=train,comment_projection=projector is not None)
 
 
-def evaluate(mode,rows,images,variant,*,targets=comment_targets):
+def evaluate(mode,rows,images,variant,*,targets=comment_targets,text_cache=None):
     import numpy as np
     from sklearn.model_selection import StratifiedGroupKFold
     owners=[i for i,r in enumerate(rows) if r['origin']=='owner'];y=np.array([visual.LABELS[rows[i]['label']] for i in owners]);groups=np.array([rows[i]['group'] for i in owners])
     folds=StratifiedGroupKFold(n_splits=5,shuffle=True,random_state=47);probability=np.full(len(owners),np.nan);comment_folds=0
     for train,test in folds.split(np.zeros(len(owners)),y,groups):
         if len(set(y[train]))<2:continue
-        scores,head=fit_model(mode,rows,[owners[i] for i in train],[owners[i] for i in test],images,variant,targets=targets);probability[test]=scores;comment_folds+=head['comment_projection']
+        scores,head=fit_model(mode,rows,[owners[i] for i in train],[owners[i] for i in test],images,variant,targets=targets,text_cache=text_cache);probability[test]=scores;comment_folds+=head['comment_projection']
     valid=~np.isnan(probability);report=dict(grouped=visual.score_predictions(y[valid],probability[valid]),comment_folds=comment_folds,temporal={})
     report['grouped']['outcomes']=[dict(id=rows[i]['id'],label=rows[i]['label'],score=float(value)) for i,value in zip(owners,probability) if not np.isnan(value)]
     if VARIANTS[variant][1]:
@@ -101,19 +101,28 @@ def evaluate(mode,rows,images,variant,*,targets=comment_targets):
         if not boundaries:continue
         boundary=min(boundaries,key=lambda i:abs(i-target));test=ordered[boundary:];held={rows[i]['group'] for i in test};train=[i for i in ordered[:boundary] if rows[i]['group'] not in held]
         if len(train)<10 or len({rows[i]['label'] for i in train})<2:continue
-        scores,head=fit_model(mode,rows,train,test,images,variant,targets=targets)
+        scores,head=fit_model(mode,rows,train,test,images,variant,targets=targets,text_cache=text_cache)
         report['temporal'][name]=dict(train=len(train),comments_used=head['comment_projection'],**visual.score_predictions([visual.LABELS[rows[i]['label']] for i in test],scores))
     return report
 
 
-def run(workspace,dataset=None,report_path=None,*,fixed_variants=None,data_root=None):
+def run(workspace,dataset=None,report_path=None,*,fixed_variants=None,data_root=None,labelled=None,check=None):
     from functools import lru_cache
     import numpy as np
-    # Only the ordered target text is shared across modes and variants.
-    # Every fold, projection and classifier still fits on its own feature matrix.
-    targets=lru_cache(maxsize=32)(comment_targets)
+    # Share only deterministic text features for an exact ordered training
+    # sequence. Every projection and classifier keeps its original folds.
+    @lru_cache(maxsize=16)
+    def text_cache(descriptions):
+        rows = [dict(text=text) for text in descriptions]
+        return visual.features('text', rows, range(len(rows)), {})
+    cached_targets=lru_cache(maxsize=32)(comment_targets)
+    def targets(text):
+        if check:
+            check()
+        return cached_targets(text)
     snapshot=json.loads((dataset or workspace/'comment-experiment-dataset.json').read_text('utf-8'))
-    labelled=visual.model_rows(data_root or workspace.parent,[r for r in snapshot['rows'] if r['label'] in visual.LABELS],build=True)
+    if labelled is None:
+        labelled=visual.model_rows(data_root or workspace.parent,[r for r in snapshot['rows'] if r['label'] in visual.LABELS],build=True)
     all_images={}
     for encoder,cfg in visual.ENCODERS.items():
         with np.load(workspace/(encoder+'-embeddings.npz'),allow_pickle=False) as stored:
@@ -122,21 +131,22 @@ def run(workspace,dataset=None,report_path=None,*,fixed_variants=None,data_root=
         all_images[encoder]=visual.card_embeddings(labelled,vectors)
     manifest=workspace/'trained-models.json';models=json.loads(manifest.read_text('utf-8'));report=dict(captured=snapshot['captured'],coverage=snapshot['coverage'],models={},candidates=[])
     for encoder,mode in MODES:
+        if check:check()
         images={} if mode=='text' else all_images[encoder];rows=labelled if mode=='text' else [r for r in labelled if r['id'] in images]
         name=encoder if mode=='text' else encoder+'-'+mode;results={}
         variants=tuple(VARIANTS) if fixed_variants is None else (fixed_variants[name],)
         for variant in variants:
-            result=evaluate(mode,rows,images,variant,targets=targets);results[variant]=result;g=result['grouped'];print(name,variant,g['correct'],'/',g['total'],'comment folds',result['comment_folds'],flush=True)
+            result=evaluate(mode,rows,images,variant,targets=targets,text_cache=text_cache);results[variant]=result;g=result['grouped'];print(name,variant,g['correct'],'/',g['total'],'comment folds',result['comment_folds'],flush=True)
         # Keep all owner cases in the retrospective report, but choose the
         # forward model using only groups outside the frozen pilot.
         selection_rows=[r for r in rows if not r.get('pilot_held')]
         selection_variants=('comments','comments-source') if fixed_variants is None else variants
-        selection={variant:results[variant] if len(selection_rows)==len(rows) else evaluate(mode,selection_rows,images,variant,targets=targets)
+        selection={variant:results[variant] if len(selection_rows)==len(rows) else evaluate(mode,selection_rows,images,variant,targets=targets,text_cache=text_cache)
                    for variant in selection_variants}
         report['models'][name]=dict(owner_labels=dict(Counter(r['label'] for r in rows if r['origin']=='owner')),comments=sum(bool(r.get('owner_comment')) for r in rows if r['origin']=='owner'),experiments=results,selection_without_pilot_groups=selection)
         chosen=max(selection,key=lambda k:(selection[k]['grouped'].get('balanced_accuracy',0),selection[k]['comment_folds']))
         owners=[i for i,r in enumerate(rows) if r['origin']=='owner' and not r.get('pilot_held')]
-        _,head=fit_model(mode,rows,owners,[],images,chosen,targets=targets);vectorizer=head['vectorizer'];scope=visual.training_scope([rows[i] for i in head['train']]);vocabulary={word:int(index) for word,index in vectorizer.vocabulary_.items()} if vectorizer else None;idf=vectorizer.idf_.tolist() if vectorizer else None
+        _,head=fit_model(mode,rows,owners,[],images,chosen,targets=targets,text_cache=text_cache);vectorizer=head['vectorizer'];scope=visual.training_scope([rows[i] for i in head['train']]);vocabulary={word:int(index) for word,index in vectorizer.vocabulary_.items()} if vectorizer else None;idf=vectorizer.idf_.tolist() if vectorizer else None
         version=visual.head_version(encoder,head['coef'],head['intercept'],scope,vocabulary,idf);identifier=name+'-'+chosen+'@'+version;filename=identifier+'-head.npz';np.savez_compressed(workspace/filename,coef=head['coef'],intercept=head['intercept'],encoder=encoder)
         model=dict(model=identifier,encoder=encoder,file=filename,scope=scope,training=len(head['train']))
         if vocabulary is not None:model.update(vocabulary=vocabulary,idf=idf)

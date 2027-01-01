@@ -22,7 +22,10 @@ class TrainingQueueTests(TestCase):
         (self.w/'learning-refresh-config.json').write_text(json.dumps(self.config),'utf8')
         self.state=self.w/'learning-refresh-state.json'
         self.owners=self.enterContext(patch.object(refresh,'owner_signatures',return_value=([],self.scope)))
-        self.prepare=self.enterContext(patch.object(refresh,'prepare_nsfw'))
+        def prepare(data,baseline,target):
+            target.with_name('auto-nsfw-base.json').write_text('{"rows":[]}','utf8')
+            target.write_text('{"rows":[]}','utf8')
+        self.prepare=self.enterContext(patch.object(refresh,'prepare_nsfw',side_effect=prepare))
         self.train=self.enterContext(patch.object(refresh,'train_nsfw'))
         self.enterContext(patch.object(hub,'configured',return_value=self.data))
         self.enterContext(patch.object(hub.time,'sleep'))
@@ -47,7 +50,13 @@ class TrainingQueueTests(TestCase):
     def run_child(self,args,env=None):
         if args[2]=='prepare-nsfw':
             self.assertIn('.venv',Path(args[0]).parts)
-            if not refresh.prepare_category(self.data,args[args.index('--auto-scope')+1]):
+            stage=Path(args[args.index('--prepare-dir')+1])
+            if not refresh.prepare_category(self.data,args[args.index('--auto-scope')+1],stage):
+                raise subprocess.CalledProcessError(refresh.RETRY_INPUT,args)
+            return
+        if args[2]=='verify-nsfw':
+            self.assertIn('.venv',Path(args[0]).parts)
+            if refresh.owner_signatures(self.data/'personal.sqlite')[1]!=args[args.index('--auto-scope')+1]:
                 raise subprocess.CalledProcessError(refresh.RETRY_INPUT,args)
             return
         self.assertIn('nsfw-vision',Path(args[0]).parts)
@@ -66,7 +75,7 @@ class TrainingQueueTests(TestCase):
             self.assertEqual((c['profile'],c['operation'],c['version']),('figures.category','train','stage-'+self.scope))
         self.assertEqual(json.loads(self.state.read_text('utf8'))['nsfw_scope'],self.scope)
         refresh.refresh(self.data)
-        self.assertEqual([c.args[0][2] for c in self.child.call_args_list],['train-nsfw','prepare-nsfw'])
+        self.assertEqual([c.args[0][2] for c in self.child.call_args_list],['train-nsfw','prepare-nsfw','verify-nsfw'])
         self.prepare.assert_called_once()
         self.train.assert_called_once()
         self.assertEqual(self.phases[-1],'finished')
@@ -80,18 +89,70 @@ class TrainingQueueTests(TestCase):
         self.assertEqual(self.phases[-1],'failed')
 
     def test_changed_during_preparation(self):
+        target = self.w / 'auto-nsfw-owner-training.json'
+        target.write_text('previous', 'utf8')
         self.owners.side_effect=[([],self.scope),([],self.scope),([],'b'*64)]
         refresh.refresh(self.data)
         self.assertFalse(self.state.exists())
         self.prepare.assert_called_once()
+        self.assertEqual(target.read_text('utf8'), 'previous')
         self.train.assert_not_called()
         self.assertEqual(self.phases[-1],'failed')
 
+    def prior_inputs(self):
+        paths=[self.w/name for name in ('auto-nsfw-base.json','auto-nsfw-owner-training.json')]
+        for i,path in enumerate(paths):
+            path.write_bytes(b'prior'+bytes([i]))
+        return paths
+
     def test_stop_before_training(self):
-        self.prepare.side_effect=lambda *a:setattr(self,'stop',True)
+        paths=self.prior_inputs()
+        prepare = self.prepare.side_effect
+        def stop(*args):
+            prepare(*args)
+            self.stop = True
+        self.prepare.side_effect = stop
         refresh.refresh(self.data)
+        self.assertEqual([p.read_bytes() for p in paths],[b'prior\x00',b'prior\x01'])
         self.assertFalse(self.state.exists())
         self.train.assert_not_called()
+        self.assertEqual(self.phases[-1],'failed')
+
+    def test_scope_changed_after_child_keeps_prior_files(self):
+        paths=self.prior_inputs()
+        self.owners.side_effect=[([],self.scope)]*3+[([],'b'*64)]
+        refresh.refresh(self.data)
+        self.assertEqual([p.read_bytes() for p in paths],[b'prior\x00',b'prior\x01'])
+        self.train.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_stop_between_replaces_rolls_back(self):
+        import mlhub_release as rel
+        paths=self.prior_inputs()
+        replace=rel.replace_snapshot
+        def stop(source,target):
+            replace(source,target)
+            if target==paths[0]:
+                self.stop=True
+        with patch.object(rel,'replace_snapshot',side_effect=stop):
+            refresh.refresh(self.data)
+        self.assertEqual([p.read_bytes() for p in paths],[b'prior\x00',b'prior\x01'])
+        self.train.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_failure_on_second_replace_restores_both_files(self):
+        import mlhub_release as rel
+        paths=self.prior_inputs()
+        replace=rel.replace_snapshot
+        def fail(source,target):
+            if target==paths[1]:
+                raise PermissionError()
+            replace(source,target)
+        with patch.object(rel,'replace_snapshot',side_effect=fail), self.assertRaises(PermissionError):
+            refresh.refresh(self.data)
+        self.assertEqual([p.read_bytes() for p in paths],[b'prior\x00',b'prior\x01'])
+        self.train.assert_not_called()
+        self.assertFalse(self.state.exists())
         self.assertEqual(self.phases[-1],'failed')
 
     def test_unavailable_or_failed_job_does_not_advance_scope(self):

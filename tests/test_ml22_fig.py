@@ -318,6 +318,13 @@ class Evaluation(TestCase):
         self.assertEqual([event[1]['operation'] for event in self.events if event[0]=='claim'],['train','evaluate'])
 
 
+def prepared_child(args):
+    if args[2]=='prepare-nsfw':
+        stage=Path(args[args.index('--prepare-dir')+1])
+        for name in ('auto-nsfw-base.json','auto-nsfw-owner-training.json'):
+            rel.save(stage/name,dict(captured='fixture',rows=[]))
+
+
 class Timing(TestCase):
     def test_selected_and_payload_read_old_generations_during_atomic_replace(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -454,7 +461,7 @@ class Timing(TestCase):
                 timing.finish(name)
         with patch.object(hub,'configured',return_value=data), patch.object(hub,'request',side_effect=transport), \
              patch.object(refresh,'perf_counter_ns',side_effect=range(0,8_000_000,1_000_000)), \
-             patch.object(refresh,'train_nsfw',side_effect=train), patch.object(refresh,'run_python'):
+             patch.object(refresh,'train_nsfw',side_effect=train), patch.object(refresh,'run_python',side_effect=prepared_child):
             self.assertTrue(refresh.auto_category(data,'a'*64))
         self.assertEqual(reports[-1]['phase'],'finished')
         self.assertEqual(reports[-1]['metrics'],dict(prepare_ms=1,encode_ms=1,fit_ms=1,gallery_ms=1,
@@ -486,8 +493,12 @@ class Timing(TestCase):
                 (workspace/(str(i)+'.npz')).write_bytes(b'fake')
         def validate(*args):
             calls.append('validate')
+        def child(args):
+            prepared_child(args)
+            if args[2]=='prepare-nsfw':
+                calls.append('prepare')
         with patch.object(hub,'configured',return_value=data), patch.object(hub,'request',side_effect=transport), \
-             patch.object(refresh,'run_python',side_effect=lambda args:calls.append('prepare')), \
+             patch.object(refresh,'run_python',side_effect=child), \
              patch.object(visual,'ENCODERS',{}), patch('nsfw_comment_learning.run',comments), \
              patch('nsfw_gallery_learning.run',gallery), patch.object(rel,'validate',validate), \
              patch.object(rel,'persist_embeddings',side_effect=lambda *args:calls.append('merge')):

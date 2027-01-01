@@ -16,23 +16,57 @@ class FamilyForecastTests(TestCase):
         folder=Path(self.enterContext(TemporaryDirectory()))
         workspace=folder/'nsfw-vision'
         workspace.mkdir()
-        rows=[dict(id='old',files=['a','shared']),dict(id='new',files=['b','shared'])]
+        import category_inference as inference
+        import mlhub_release as rel
+        from hashlib import sha256
+        media=folder/'media'
+        media.mkdir()
+        files=[]
+        for raw in (b'first',b'second'):
+            name=sha256(raw).hexdigest()+'.jpg'
+            (media/name).write_bytes(raw)
+            files.append(name)
+        rows=[dict(id=key,files=[file],label='pending',media='m',input='i')
+              for key,file in zip(('old','new'),files)]
         snapshot=dict(rows=rows,coverage={},execution_order=['new','old'])
-        (workspace/'nightly-family-candidates.json').write_text(json.dumps(snapshot),'utf8')
-        (workspace/'active-shadow-models.json').write_text('{"models":[]}','utf8')
-        (workspace/'trained-models.json').write_text('[]','utf8')
-        (workspace/'encoder.bin').write_bytes(b'dummy')
-        def predict(path,*args,**kwargs):
-            self.assertEqual(json.loads(path.read_text('utf8'))['rows'],rows[::-1])
-        with (patch.dict('sys.modules',{'numpy':object()}),
-              patch.object(family.visual,'ENCODERS',{'test':dict(file='encoder.bin')}),
-              patch.object(family.visual,'model_rows',side_effect=lambda folder,rows,build:rows),
-              patch.object(family.visual,'encode_images',return_value=['b','shared','a']) as encode,
-              patch.object(family.visual,'predict_pending',side_effect=predict) as score):
+        rel.save(workspace/inference.FAMILY_SOURCE,snapshot)
+        rel.save(workspace/rel.ROSTER,dict(models=['head']))
+        rel.save(workspace/rel.MANIFEST,[dict(model='head',file='head.npz',encoder='text')])
+        (workspace/'head.npz').write_bytes(b'dummy')
+        with (patch('mlhub_link.configured',return_value=None),
+              patch.object(family.visual,'ENCODERS',{}),
+              patch.object(family.visual,'score_rows',return_value=[]) as score):
             family.forecast(folder)
-        self.assertEqual(encode.call_args.args[-1],['b','shared','a'])
-        self.assertFalse(score.call_args.args[0].exists())
-        self.assertEqual(json.loads((workspace/'nightly-family-model-input.json').read_text('utf8'))['rows'],rows)
+        self.assertEqual(score.call_args.args[0],rows[::-1])
+        from review_inference_cache import read_publication
+        self.assertEqual(read_publication(workspace/inference.FAMILY_OUTPUT)[0]['snapshot']['rows'],rows)
+
+    def test_report_uses_only_one_generation_and_accepts_complete_legacy_triplet(self):
+        import category_inference as inference
+        import mlhub_release as rel
+        import nightly_family_forecasts as family
+        folder=Path(self.enterContext(TemporaryDirectory()))
+        root=folder/'nsfw-vision'
+        root.mkdir()
+        models=['text-owner@1','dinov2-image@1','dinov2-fusion@1','clip-image@1','clip-per-frame@1']
+        row=dict(id='old',cycle='a',evidence='b',media='c',input='i',text_input='t',fusion_input='f')
+        snapshot=dict(captured='old',coverage={'waiting_for_embeddings':0},rows=[row])
+        predictions=[dict(row,model=m,input='t' if m.startswith('text') else 'f' if 'fusion' in m else 'i')
+                     for m in models]
+        rel.save(root/'nightly-family-model-input.json',snapshot)
+        rel.save(root/'nightly-family-roster.json',dict(models=models))
+        rel.save(root/'nightly-family-predictions.json',predictions)
+        with patch('shared_gallery_resolution.family_results',return_value=dict(summary={})) as report:
+            family.report(folder)
+            self.assertEqual(report.call_args.args[1:3],(snapshot,predictions))
+            rel.save(root/inference.FAMILY_SOURCE,dict(snapshot,captured='changed'))
+            with self.assertRaisesRegex(ValueError,'Stale legacy'):
+                family.report(folder)
+            output=root/inference.FAMILY_OUTPUT
+            rel.save(output,dict(snapshot=snapshot,models=models,predictions=predictions))
+            with self.assertRaises(ValueError):
+                family.report(folder)
+            self.assertEqual(report.call_count,1)
 
     def test_short_complete_gallery_needs_identical_single_offer_and_distinct_frames(self):
         from model_family_link import short_gallery_match

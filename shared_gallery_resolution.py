@@ -674,7 +674,7 @@ def family_dataset(folder,report):
     return dict(captured=now(),family_scope=True,rows=rows,coverage=dict(families=len(rows),owner=sum(bool(row['owner_category']) for row in rows)))
 
 
-def augment_training(folder,base,family_data):
+def augment_training(folder,base,family_data,*,fingerprint_memo=None):
     """Use a single owner-confirmed label per shared family and keep related samples in one fold."""
     rows=base['rows'];added=[];family_rows=list(family_data['rows']);related_groups=[]
     database=Path(folder)/'personal.sqlite'
@@ -698,8 +698,7 @@ def augment_training(folder,base,family_data):
         added.append(row)
     rows.extend(added);grouped=[row for row in rows if row['label'] in visual.LABELS or row.get('pilot_held')]
     file_names={name for row in grouped for name in row['files']}
-    fingerprints={name:albums.stored_fingerprint(folder,name) or albums.fingerprint(payload) for name in sorted(file_names)
-                  if (payload:=albums.cached(folder,name))}
+    fingerprints=visual.training_fingerprints(folder,file_names,fingerprint_memo)
     base_groups={row['id']:row.get('group',row['id']) for row in grouped}
     for relationship in related_groups:
         related_families=set(relationship.get('families',[]));review_ids=set(relationship.get('review_ids',[]))
