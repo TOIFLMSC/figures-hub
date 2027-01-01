@@ -42,9 +42,11 @@ _CLOTHING_LABEL = re.compile(
     r'\bв\s+одежде(?:\s*\+\s*(?:голое|дополнительное)\s+тело|'
     r'\s+с\s+(?:голым|дополнительным)\s+телом)?\b', re.I)
 _OTHER_CLOTHING = re.compile(
-    r'\b(?:без\s+одежды|гол(?:ое|ым)\s+тел(?:о|ом)|обнаж[её]нн\w*|'
-    r'(?:сменн\w*|дополнительн\w*)\s+тел(?:о|ом)|(?:в|без)\s+купальник\w*|'
-    r'в\s+нижнем\s+белье|(?:стандартная|обычная|расширенная|эксклюзивная)\s+версия)\b', re.I)
+    r'\+|\b(?:тел(?:о|а|у|ом|е|ам|ами|ах)?|body|bodies|одежд\w*|обнаж[её]нн\w*|'
+    r'купальник\w*|бель[еёя]|юбк\w*|плать\w*|костюм\w*|наряд\w*|вариант\w*|верси\w*|'
+    r'голов\w*|бюст\w*|подставк\w*|поз[аеуыой]|подсвет\w*|глаз\w*|прическ\w*|'
+    r'сменн\w*|аксессуар\w*|дополнительн\w*|набор\w*|dlc|deluxe|exclusive|standard|'
+    r'version|edition|variant|outfit|dress|head|bust|lighting|на выбор)\b', re.I)
 
 
 @dataclass
@@ -267,9 +269,6 @@ def matches(text: str, item: dict) -> bool:
     if not _model(name, parsed):
         return False
     evidence = ' '.join([item.get('evidence') or '', *(item.get('tags') or [])])
-    # Check the longer option before testing the remaining text for an unbound body.
-    if _OTHER_CLOTHING.search(_CLOTHING_LABEL.sub(' ', evidence)):
-        return False
     labels = ['В одежде + голое тело' if 'телом' in value.casefold() else value
               for value in _CLOTHING_LABEL.findall(evidence)]
     if suffix:
@@ -278,6 +277,9 @@ def matches(text: str, item: dict) -> bool:
         variant = item.get('variant') or resolve(_table(parsed), item.get('price'), item.get('currency'))
         if not all(equivalent(variant, label) for label in labels):
             return False
+    # Only confirmed labels may consume a plus sign or a body mention.
+    if _OTHER_CLOTHING.search(_CLOTHING_LABEL.sub(' ', evidence)):
+        return False
     dimension = _SIZE.fullmatch(fields.get('высота') or fields.get('масштаб') or '')
     if item.get('height_cm') and (not dimension or float(dimension[1].replace(',', '.')) != item['height_cm']):
         return False

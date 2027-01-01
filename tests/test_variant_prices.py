@@ -270,3 +270,22 @@ class VariantPricesTests(TestCase):
         versions = local_extract.versioned_preorder(dict(url=URL, source=SOURCE, text=text), item)
         self.assertEqual(versions[0], item)
         self.assertEqual(versions[1]['price'], 31900)
+
+    def test_no_extra_options_in_current_or_legacy_evidence_or_tags(self):
+        post = dict(url=URL, source=SOURCE, text=POST)
+        for phrase in ('В одежде + второе тело.', 'С двумя телами.', 'В одежде + сменная голова.',
+                       'В одежде + детали.', 'В одежде + голое тело + вторая голова.',
+                       'Другой вариант.', 'Вариант с юбкой.', 'Другая поза.', 'С подсветкой.',
+                       'Бюст отдельно.', 'В одежде с подставкой.', 'Две версии.', 'Тела на выбор.'):
+            with self.subTest(phrase=phrase):
+                for fields in (dict(evidence=phrase), dict(tags=[phrase])):
+                    self.assertFalse(local_extract.versioned_preorder(post, anchor(**fields)))
+                    legacy = anchor(name='Mira', variant='', source_fingerprint='', model_family='',
+                                    evidence='Другая комплектация — 31900 ₽.')
+                    if 'evidence' in fields:
+                        fields['evidence'] += ' '+legacy['evidence']
+                    self.assertFalse(variant_prices.matches(POST, legacy | fields))
+        exact = anchor(name='Mira 1/6 (В одежде + голое тело)', variant='В одежде + голое тело',
+                       price=31900, evidence='В одежде + голое тело. Полная стоимость 31900 ₽.')
+        self.assertTrue(local_extract.versioned_preorder(post, exact))
+        self.assertFalse(local_extract.versioned_preorder(post, dict(exact, tags=['сменная голова'])))

@@ -16,6 +16,7 @@ import discovery
 import feed_queue
 import nsfw_policy
 import photo_clarification as photos
+import review_media
 import same_post_quotes
 import same_post_review
 import storage
@@ -113,6 +114,14 @@ class PriceLine(TestCase):
             c.execute('ROLLBACK TO old')
             c.execute('RELEASE old')
 
+    def test_historical_album_cannot_contradict_review_media(self):
+        key = review_media.key(self.b)
+        for version, files in [('old', self.files), (discovery.fingerprint(self.post), self.files[:2])]:
+            storage.remember(self.c, key, dict(feed_version=version, files=files))
+            self.assertIsNone(self.plan())
+        storage.remember(self.c, key, dict(feed_version=discovery.fingerprint(self.post), files=self.files))
+        self.assertIsNotNone(self.plan())
+
     def test_competing_seller_blocks_recovery(self):
         self.assertIsNotNone(self.plan())
         storage.save(self.c,'shops',dict(self.shop,name='Other'))
@@ -139,14 +148,26 @@ class PriceLine(TestCase):
         post = dict(source=SOURCE,url=URL,text=POST,photo_ids=[1,2,3])
         second = self.store(name='Mira 1/6 — В одежде + голое тело',variant='В одежде + голое тело',
                             price=31900, source_photo_count=3)
-        with patch('feed_composition._source_allowed', return_value=True):
-            report = feed_composition.stage(c,post,[self.b,second],[])
+        for ids in ([], [1,2], [1,2,2]):
+            wrong = dict(post,photo_ids=ids)
+            storage.remember(c,feed_queue.latest_key(post),discovery.fingerprint(wrong))
+            feed_composition.stage(c,wrong,[self.b,second],[])
+            self.assertIsNone(variant_recovery.plan(c,URL))
+        storage.remember(c,feed_queue.latest_key(post),discovery.fingerprint(post))
+        report = feed_composition.stage(c,post,[self.b,second],[])
         self.assertTrue(report['verified_variants'])
         self.assertTrue(report['variant_headings'])
         storage.remember(c,feed_queue.latest_key(post),report['fingerprint'])
         plan = variant_recovery.plan(c, URL)
         self.assertIsNotNone(plan)
         self.assertIsNone(plan['extra'])
+        for row in (self.b, second):
+            for change in (dict(evidence='Без одежды.'),dict(tags=['С двумя телами']),dict(height_cm=99)):
+                c.execute('SAVEPOINT modified')
+                c.execute('UPDATE listings SET value=? WHERE lot=?',(storage.dump(dict(row,**change)),row['lot']))
+                self.assertIsNone(variant_recovery.plan(c,URL))
+                c.execute('ROLLBACK TO modified')
+                c.execute('RELEASE modified')
         same_post_review.apply(c,self.manifest,URL,plan)
         self.assertEqual(c.execute('SELECT count(*) FROM listings').fetchone()[0],3)
         a,b,d = [families.membership(c,i['key']) for i in (self.a,self.b,second)]

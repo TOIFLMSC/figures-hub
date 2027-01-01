@@ -11,11 +11,18 @@ import feed_composition
 import feed_queue
 import local_extract
 import nsfw_policy
+import review_media
 import same_post_identity as identity
 import same_post_options
 import storage
 import stores
 import variant_prices as prices
+
+
+def _observed_album(ids, items):
+    return (isinstance(ids, list) and bool(ids) and all(type(n) is int and n > 0 for n in ids)
+            and ids == sorted(set(ids))
+            and any(i.get('source_photo_count') == len(ids) for i in items if i.get('source_fingerprint')))
 
 
 def _source(c, url, items, fingerprint, observation):
@@ -38,7 +45,8 @@ def _source(c, url, items, fingerprint, observation):
         if len(active) != 1:
             return None
         r = active[0]
-        if (r.get('source_fingerprint') != fingerprint or r.get('source') != source
+        if (not latest or not _observed_album(r.get('photo_ids'), items)
+                or r.get('source_fingerprint') != fingerprint or r.get('source') != source
                 or r.get('complete') is not True or r.get('verified_variants') is not True
                 or r.get('last_attempt') or r.get('unresolved_revision') or r.get('products')
                 or r.get('mixed_reason') or r.get('separate_products') is not False
@@ -51,9 +59,7 @@ def _source(c, url, items, fingerprint, observation):
             if not d.get('variant'):
                 if digest(storage.dump(d)) not in r.get('variant_headings', []):
                     return None
-            elif not any(feed_composition._quote(d) == feed_composition._quote(o)
-                         and all(d.get(k) == o.get(k) for k in ('maker','name','character','franchise','scale'))
-                         for o in r['offers']):
+            elif Item.model_validate(d).model_dump() not in r['offers']:
                 return None
         return table, latest, r
     # For the historical audit the caller supplies the seller's exact original.
@@ -62,9 +68,7 @@ def _source(c, url, items, fingerprint, observation):
         return None
     text = observation.get('text')
     ids = observation.get('photo_ids')
-    if (not text or digest(text) != fingerprint or not isinstance(ids, list)
-            or not ids or not all(type(n) is int and n > 0 for n in ids) or ids != sorted(set(ids))
-            or not any(i.get('source_photo_count') == len(ids) for i in items if i.get('source_fingerprint'))
+    if (not text or digest(text) != fingerprint or not _observed_album(ids, items)
             or 'edited' not in observation or latest != discovery.fingerprint(observation)
             or not all(prices.matches(text, d) for d in items)):
         return None
@@ -175,6 +179,11 @@ def plan(c, url, observation=None):
     files = identity._album(c, items, rows)
     if not files:
         return None
+    for item in items:
+        proof = storage.meta(c, review_media.key(item))
+        if proof is not None and (not isinstance(proof, dict)
+                or proof.get('feed_version') != source[1] or proof.get('files') != files):
+            return None
     extra = None
     if len(named) < len(table):
         if source[2] or not observation:
