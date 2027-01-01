@@ -153,6 +153,7 @@ class Album:
     legacy: bool = False
     version_conflict: bool = False
     cast: tuple = ()
+    named_cast: tuple = ()
     accessories: set = field(default_factory=set)
 
     @property
@@ -292,9 +293,12 @@ class Projection:
                 if hidden_accessories:
                     self.excluded[lot] = hidden_accessories
                 siblings.append(album)
-            cast = tuple(sorted({a.item['character'] for a in siblings if _named_character(a.item)}))
+            # The full cast is part of existing advice keys, including empty labels.
+            cast = tuple(sorted({str(a.item.get('character') or '') for a in siblings}))
+            named_cast = tuple(sorted({a.item['character'] for a in siblings if _named_character(a.item)}))
             for album in siblings:
                 album.cast = cast
+                album.named_cast = named_cast
             self._assign(siblings)
             self._posts[url] = siblings
 

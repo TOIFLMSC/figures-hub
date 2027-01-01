@@ -1,11 +1,12 @@
 import json
 from threading import Event
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import httpx
 
 import photo_advice as advice
+import photo_quality
 import photo_sol
 import storage
 from tests import test_photo_clarification as fixture
@@ -96,6 +97,32 @@ class Advice(TestCase):
         self.assertEqual(self.process(), 0)
         self.handler.assert_not_called()
         self.hub.usage.assert_not_called()
+
+    def test_legacy_cast_preserves_hints_and_quality_but_only_named_candidates_are_sent(self):
+        f = self.f
+        with storage.db(f.path) as c:
+            for i, (character, franchise) in enumerate([('', ''), ('Неизвестный', 'Story'),
+                                                        ('Nora', 'Без тайтла'), ('A2', 'Story')]):
+                sibling = dict(f.a, lot=f'sibling{i}', key=f'other{i}', character=character, franchise=franchise)
+                c.execute('INSERT INTO listings(lot,edition,value) VALUES(?,?,?)',
+                          (sibling['lot'], sibling['key'], storage.dump(sibling)))
+            album = f.review.current_questions(c)[0].photos['AB']['album']
+            cast = ('', 'A2', 'Hero', 'Nora', 'Неизвестный')
+            key = 'photo-advice:' + advice._hash([album.proof, cast, 'sol-medium-2'])
+            storage.remember(c, key, dict.fromkeys(album.choices, 'character'))
+            request, _, _ = advice.candidate(album, f.folder, album.choices)
+            self.assertCountEqual(request['candidates'].values(), ['Hero', 'A2'])
+            self.assertEqual(advice._key(album), key)
+        self.assertEqual(self.process(), 0)
+        self.handler.assert_not_called()
+        self.hub.usage.assert_not_called()
+        with patch.object(photo_quality, 'record'):
+            f.review.clarify_photos(f.payload())
+        with storage.db(f.path, read_only=True) as c:
+            score = photo_quality.summary(c)
+            self.assertEqual(score['albums'], 1)
+            self.assertEqual(score['matched'], 1)
+            self.assertEqual(score['unverified_albums'], 0)
 
     def test_only_unresolved_frames_with_no_shared_claim_are_sent(self):
         f = self.f

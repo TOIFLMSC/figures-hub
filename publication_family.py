@@ -32,9 +32,7 @@ _SINGLE = re.compile(r'\b(?:одиночн\w* фигурк\w*|одн(?:а|у|о�
 _PAIR = re.compile(r'\b(?:пар[ауые]|парн\w* (?:набор|комплект)|(?:набор|комплект) из (?:двух|2) '
                    r'(?:фигурок|статуй|персонажей))\b')
 _HEIGHT_PAIR = re.compile(r'\bв\s+паре\s+«\s*\d+(?:[.,]\d+)?\s*/\s*\d+(?:[.,]\d+)?\s*см\s*»', re.I)
-_SEPARATE = re.compile(r'\b(?:разные модели|отдельные товары|разные серии|независимые товары|'
-                       r'разные производители|продаются только вместе|не продаются отдельно|'
-                       r'(?:три|трех|четыре|четырех|[3-9]\d*) (?:фигурки|фигурок|статуи|статуй|персонаж\w*))\b')
+_SEPARATE = feed_composition.SEPARATE_PRODUCTS
 _UNIT_CHOICE = re.compile(r'\b(?:одного|одну) из (?:двух|2) (?:персонажей|фигурок|статуй)\b')
 _PRICE = re.compile(r'(?<!\d)(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*'
                     r'(CNY|JPY|RUB|USD|EUR|₽|руб(?:лей|ля|ль)?|юан\w*|иен\w*)(?!\w)', re.I)
@@ -47,8 +45,10 @@ _PRICE_UNCERTAIN = re.compile(r'\b(?:цена|стоимость)\s+(?:пока\
                               r'|\bне\s+(?:подтверждена|объявлена|указана|известна)\s+(?:цена|стоимость)\b', re.I)
 _PRICE_CONFLICT = re.compile(r'^\s*(?:[,—–:()\-]\s*)?(?:не\s+(?:подтверждена|объявлена|указана|известна)'
                              r'|депозит|аванс|задаток|доплата|доставка|предоплата|скидка)\b', re.I)
-_SERIES_MARKER = re.compile(r'\b(?:серия|серии|линейка|линейки|две фигурки|двух фигурок|две статуи|'
-                            r'два персонажа|двух персонажей|2 фигурки|2 фигурок)\b')
+_SERIES_MARKER = r'(?:серия|серии|линейка|линейки)'
+_FIGURES_MARKER = r'(?:две фигурки|двух фигурок|две статуи|два персонажа|двух персонажей|2 фигурки|2 фигурок)'
+_OUTFIT = re.compile(r'\b(?:dress|uniform|outfit|costume|suit|swimsuit|bikini|shirt|плать\w*|костюм\w*|'
+                     r'наряд\w*|купальник\w*|форма|одежда)\b')
 _GENERIC_SERIES = re.compile(r'\b(?:предзаказ\w*|pre order|preorder|stock|распродажа|доставка|'
                              r'лимитированное издание|limited edition|обычная версия|базовая версия)\b')
 _COLOR = re.compile(r'(?:черн|красн|син|голуб|фиолетов|сер|бел|розов|зелен|желт|оранжев)'
@@ -168,6 +168,16 @@ def _pair(items):
     return result
 
 
+def _named_series(items, title, *, explicit=False):
+    """Bind the exact heading to a series label, or to the group of figures in the post."""
+    name = norm(title)
+    if len(name.split()) < 2:
+        return False
+    marker = _SERIES_MARKER if explicit or _OUTFIT.search(name) else f'(?:{_SERIES_MARKER}|{_FIGURES_MARKER})'
+    pattern = re.compile(r'\b'+marker+' '+re.escape(name)+r'\b')
+    return all(pattern.search(norm(d.get('evidence') or '')) for d in items)
+
+
 def _series(items, rows):
     """An explicit common series and one unit price, with distinct represented characters."""
     if len(items) != 2 or not _known(items[0].get('franchise')):
@@ -209,6 +219,7 @@ def _series(items, rows):
             names.add(norm(character))
             titles.append(title)
     if (len(names) != 2 or not _known(titles[0]) or norm(titles[0]) != norm(titles[1])
+            or len(norm(titles[0]).split()) < 2 and _OUTFIT.fullmatch(norm(titles[0]))
             or _GENERIC_SERIES.search(norm(titles[0]))
             or _COLOR.fullmatch(norm(titles[0])) or norm(titles[0]) in _TIERS):
         return None
@@ -225,14 +236,8 @@ def _series(items, rows):
             return None
     if common_line:
         titles[0] = prefixes[0]+' '+titles[0]
-    if not items[0].get('variant'):
-        title = norm(titles[0])
-        if len(title.split()) < 2:
-            return None
-        for d in items:
-            evidence = norm(d.get('evidence') or '')
-            if not _SERIES_MARKER.search(evidence) or ' '+title+' ' not in ' '+evidence+' ':
-                return None
+    if not items[0].get('variant') and not _named_series(items, titles[0]):
+        return None
     return dict(title=titles[0], labels={d['key']: d['character'] for d in items},
                 reason='Одна серия с ценой за фигурку')
 
@@ -303,7 +308,8 @@ def _compatible(items):
            or d.get('source_text') and digest(d['source_text']) != d['source_fingerprint']
            or d.get('gallery_source') not in (None, '', d['url']) or d.get('defects')
            or preorder_bonus(d) or storage._raw_route_conflict(d)
-           or any(_SEPARATE.search(norm(d.get(field) or '')) for field in ('evidence', 'source_text'))
+           or any(_SEPARATE.search(norm(line)) for field in ('evidence', 'source_text')
+                  for line in (d.get(field) or '').splitlines())
            or d.get('deposit') and (not d.get('price') or d['deposit'] > d['price'])
            or any(canonical_scale(v) != d.get('scale') for v in _SCALE.findall(d['name']))
            for d in items):
@@ -367,7 +373,7 @@ def _source_report(c, items):
         return None
     report = active[0]
     if (report.get('source_fingerprint') != first['source_fingerprint'] or report.get('complete') is not True
-            or report.get('unresolved_revision') or report.get('last_attempt')
+            or report.get('unresolved_revision') or report.get('last_attempt') or report.get('separate_products')
             or feed_composition.has_category_restriction(report)
             or any(p.get('state') == 'restricted' for p in report.get('products', ()))):
         return None
@@ -512,6 +518,10 @@ def plan(c, url, *, carry_photos=False):
                 or any(edition_checks.barcode(d) for d in items)
                 or items[0].get('nsfw_status') and families.has_sku_conflict(
                     [(d, row['variant']) for d, row in zip(items, rows)])):
+            return None
+        # Older reports never checked the unabridged text for separate products.
+        if source[1].get('separate_products') is not False and not _named_series(
+                items, proposal['title'], explicit=True):
             return None
     revision = digest('publication-family-v1', json.dumps(
         [rows, source, decisions, proposal], sort_keys=True, ensure_ascii=False))

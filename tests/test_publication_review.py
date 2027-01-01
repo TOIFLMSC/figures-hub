@@ -124,6 +124,9 @@ class PublicationReviewTests(TestCase):
             grants = {}
             project(storage.library(c, family_ids={families.membership(c, self.keys[0])['family']}), grants)
             self.assertEqual(set(grants), {'/api/media/'+name for name in self.files[1:]})
+            all_grants = {}
+            project(storage.library(c), all_grants)
+            self.assertEqual(set(all_grants), set(grants))
 
     def test_revoke_and_split(self):
         self.assertEqual(self.sweep(), 1)
@@ -151,6 +154,15 @@ class PublicationReviewTests(TestCase):
                 for d in group['offers']:
                     self.assertNotIn('publication_price', d)
                     self.assertNotIn('publication_photos', d)
+
+    def test_terminal_punctuation_is_not_a_new_price_or_composition(self):
+        self.assertEqual(self.sweep(), 1)
+        with storage.db(self.path) as c:
+            for d in self.items:
+                storage.store_item(c, dict(d, evidence=d['evidence']+'.'))
+            self.assertEqual(len(self.archived(c)), 3)
+            self.assertTrue(all(d.get('publication_photos') for g in storage.library(c) for d in g['offers']))
+        self.assertEqual(self.sweep(), 0)
 
     def test_failed_reparse_revokes_even_an_unchanged_source(self):
         report = dict(url=URL, source=BASE['source_url'], fingerprint='post',

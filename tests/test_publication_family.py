@@ -13,6 +13,7 @@ import feed_queue
 import nsfw_policy
 import publication_family as publication
 import publication_gallery
+import publication_review
 import storage
 
 
@@ -229,6 +230,15 @@ class PublicationFamilyTests(TestCase):
         self.c.execute("UPDATE listings SET value=json_set(value,'$.source_text',?)", (text,))
         self.assertIsNone(publication.plan(self.c, URL))
 
+    def test_outfit_alone_does_not_establish_a_series(self):
+        for title in ('Summer Dress', 'School Uniform', 'Спортивный костюм'):
+            with self.subTest(title=title):
+                self.reject([dict(row, name=row['character']+' — '+title,
+                                  evidence='Две фигурки '+title+'. Цена за одну фигурку 1980 JPY.')
+                             for row in series()])
+        self.reject([dict(row, name=row['character']+' Dress', variant='Dress',
+                          evidence='Цена за одного из двух персонажей 1980 JPY.') for row in series()])
+
     def test_only_the_photo_answer_can_be_carried(self):
         c = self.c
         first, second = self.store(series())
@@ -243,7 +253,7 @@ class PublicationFamilyTests(TestCase):
         publication.apply(c, URL, candidate['revision'], carry_photos=True)
         self.assertEqual(storage.meta(c, 'photo-clarification:old'), dict(source=URL, lot=first['lot']))
 
-    def test_complete_product_report_and_exact_source_revision(self):
+    def product_post(self, *, extra='', bundle=True):
         c = self.c
         source = BASE['source_url']
         post = dict(url=URL, source=source, text="""Предзаказ открыт
@@ -256,9 +266,17 @@ class PublicationFamilyTests(TestCase):
 Персонаж: Lina
 Артикул: 12346
 Высота: 10 см
-Цена за одну фигурку: 1 980 ₽
-Цена за комплект: 3 650 ₽""")
+Цена за одну фигурку: 1 980 ₽""")
+        if bundle:
+            post['text'] += '\nЦена за комплект: 3 650 ₽'
+        if extra:
+            post['text'] += '\n'+extra
         storage.save(c, 'shops', dict(sources=[dict(url=source, role='Каталог')]))
+        return post
+
+    def test_complete_product_report_and_exact_source_revision(self):
+        c = self.c
+        post = self.product_post()
         rows = [
             dict(name=person+' 1/6', character=person, height_cm=10, price=1980, evidence='Артикул '+sku)
             for person, sku in [('Nora', '12345'), ('Lina', '12346')]]
@@ -268,6 +286,7 @@ class PublicationFamilyTests(TestCase):
         report = feed_composition.stage(c, post, items, [])
         self.assertTrue(report['complete'])
         self.assertEqual(report['mixed_reason'], 'multiple_products')
+        self.assertIs(report['separate_products'], False)
         key = feed_composition._key(post)
         storage.remember(c, feed_queue.latest_key(post), report['fingerprint'])
         plan = publication.plan(c, URL)
@@ -276,7 +295,7 @@ class PublicationFamilyTests(TestCase):
                         dict(offers=report['offers'][:-1]), dict(products=[dict(state='restricted'), *report['products'][1:]]),
                         dict(products=[dict(state='unresolved'), *report['products'][1:]]),
                         dict(blocks=[dict(status='missing'), *report['blocks'][1:]]),
-                        dict(source_fingerprint='old'), dict(price_scope='unknown')):
+                        dict(source_fingerprint='old'), dict(price_scope='unknown'), dict(separate_products=True)):
             with self.subTest(changed=changed):
                 storage.remember(c, key, dict(report, **changed))
                 self.assertIsNone(publication.plan(c, URL))
@@ -286,6 +305,52 @@ class PublicationFamilyTests(TestCase):
         storage.remember(c, feed_queue.latest_key(post), report['fingerprint'])
         publication.apply(c, URL, plan['revision'])
         self.assertEqual(feed_composition.review_context(c, URL)['restricted_count'], 0)
+
+    def test_separate_products_in_original_text_survive_the_normal_import_path(self):
+        c = self.c
+        post = self.product_post(extra='Разные модели. Разные серии. Две фигурки в костюмах Summer Dress.',
+                                 bundle=False)
+        rows = [dict(name=person+' — Summer Dress', character=person, height_cm=10, price=1980,
+                     evidence='Артикул '+sku+'. Две фигурки Summer Dress. Цена за одну фигурку 1980 ₽.')
+                for person, sku in [('Nora', '12345'), ('Lina', '12346')]]
+        items = self.store(rows, source_fingerprint=digest(post['text']), source_text=post['text'],
+                           currency='RUB', franchise='Night Sky')
+        self.assertTrue(all('source_text' not in d for d in items))
+        report = feed_composition.stage(c, post, items, [])
+        self.assertTrue(report['complete'])
+        self.assertEqual(report['mixed_reason'], 'multiple_products')
+        storage.remember(c, feed_queue.latest_key(post), report['fingerprint'])
+        manifest = dict(cases=[])
+        proposals = list(publication_review.proposals(c, manifest))
+        for url, plan in proposals:
+            publication_review.apply(c, manifest, url, plan)
+        self.assertEqual(proposals, [])
+        self.assertIs(report['separate_products'], True)
+        self.assertEqual(len({families.membership(c, d['key'])['family'] for d in items}), 2)
+
+    def test_legacy_report_with_distinct_skus_needs_an_explicit_series(self):
+        c = self.c
+        post = self.product_post(bundle=False)
+        rows = [dict(name=person+' — Tiny Stars Mini', character=person, height_cm=10, price=1980,
+                     evidence='Артикул '+sku+'. Две фигурки Tiny Stars Mini. Цена за одну фигурку 1980 ₽.')
+                for person, sku in [('Nora', '12345'), ('Lina', '12346')]]
+        items = self.store(rows, source_fingerprint=digest(post['text']), currency='RUB', franchise='Night Sky')
+        report = feed_composition.stage(c, post, items, [])
+        self.assertTrue(report['complete'])
+        key = feed_composition._key(post)
+        report.pop('separate_products', None)
+        storage.remember(c, key, report)
+        storage.remember(c, feed_queue.latest_key(post), report['fingerprint'])
+        self.assertIsNone(publication.plan(c, URL))
+        for d in items:
+            d['evidence'] = d['evidence'].replace('Две фигурки', 'Серия')
+            storage.store_item(c, d)
+        report = feed_composition.stage(c, post, items, [])
+        report.pop('separate_products', None)
+        storage.remember(c, key, report)
+        self.assertEqual(publication.plan(c, URL)['title'], 'Tiny Stars Mini')
+        storage.remember(c, key, dict(report, separate_products=True))
+        self.assertIsNone(publication.plan(c, URL))
 
     def test_mismatched_bundle_and_terms(self):
         for change in (dict(name='Lina & Iva 1/6 — парный набор'), dict(character='Lina & Iva'),

@@ -15,7 +15,9 @@ def item_proof(d):
               'deposit', 'status', 'nsfw', 'nsfw_status', 'source_photo_count', 'photo_scope',
               'source_text', 'source_superseded', 'source_restricted', 'restricted', 'identity_ambiguous',
               'condition', 'deadline', 'expected_by', 'released_on', 'defects', 'gallery_source')
-    return digest(json.dumps([d.get(field) for field in fields], sort_keys=True, ensure_ascii=False))
+    values = [d.get(field) if field != 'evidence' else (d.get(field) or '').strip().rstrip('.')
+              for field in fields]
+    return digest(json.dumps(values, sort_keys=True, ensure_ascii=False))
 
 
 def records(c):

@@ -65,7 +65,7 @@ def candidate(album, data, selected):
     target = _character({'character': album.item.get('character')})
     if not target:
         return
-    names = sorted(set(filter(None, (_character({'character': n}) for n in album.cast))) | {target})
+    names = sorted(set(filter(None, (_character({'character': n}) for n in album.named_cast))) | {target})
     if len(names) > 10:
         names = [target] + [n for n in names if n != target][:9]
     candidates = {'C'+_hash(name)[:8]: name for name in names}
