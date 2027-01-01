@@ -200,6 +200,27 @@ class Reconciliation(unittest.TestCase):
             storage.remember(c, latest, 'second')
             self.assertFalse(same_post_quotes.archived(c, self.manifest['cases']))
 
+    def test_options_in_raw_post_survive_normalization(self):
+        import feed_composition
+        import feed_queue
+        source = URL.rsplit('/', 1)[0]
+        text = ('Предзаказ открыт. Mira 1/4 от Maple Dream Studio. '
+                'Можно выбрать фигурку с подсветкой или без неё. Цена 17 740 ₽.')
+        post = dict(url=source+'/88', source=source, text=text, photo_ids=list(range(6)), date=BASE['date'])
+        with storage.db(self.path) as c:
+            shop = storage.save(c, 'shops', dict(name='Example', sources=[dict(url=source, role='Товары')]))
+            items = [Item(**(BASE | row | dict(url=post['url'], source_text=text, source_fingerprint=digest(text),
+                                              shop_id=shop))).normalized() for row in offers()]
+            report = feed_composition.stage(c, post, items[-1:], [])
+            storage.remember(c, feed_queue.latest_key(post), report['fingerprint'])
+            for item in items:
+                self.assertFalse(item.get('source_text'))
+                storage.store_item(c, item)
+                albums.attach(c, item['lot'], self.files)
+            feed_composition.finish(c, post, report)
+            self.assertIs(storage.meta(c, feed_composition._key(post))['possible_options'], True)
+            self.assertNotIn(post['url'], dict(review.proposals(c, self.manifest)))
+
     def test_partial_assignment_cannot_merge_the_post(self):
         with storage.db(self.path) as c:
             a = photos.Projection(c, self.keys).by_lot[self.items[-1]['lot']]

@@ -84,6 +84,7 @@ requirements.txt
 review_media.py
 review_priority.py
 sale_policy.py
+same_post_options.py
 same_post_quotes.py
 sample.py
 schedule.py

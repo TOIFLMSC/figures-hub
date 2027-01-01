@@ -11,6 +11,7 @@ from domain import Item, digest
 import families
 import feed_queue
 import same_post_identity as identity
+import same_post_options
 import storage
 
 
@@ -153,6 +154,28 @@ class SamePostTests(TestCase):
                 self.c.execute('RELEASE variants')
         self.change(2, name='Mira — с открытыми глазами')
         self.assertEqual(identity.inspect(self.c, URL), (None, 'option'))
+
+    def test_text_screen_can_run_before_normalization(self):
+        for text in ('Можно выбрать фигурку с подсветкой или без неё', 'На выбор два цвета',
+                     'С закрытыми глазами', 'Продаются по отдельности', 'Доплата за пару'):
+            self.assertTrue(same_post_options.possible(text), text)
+        self.assertFalse(same_post_options.possible('Предзаказ открыт. Доставка отдельно. Депозит включён.'))
+
+    def test_composition_requires_explicitly_complete_and_option_free_report(self):
+        c = self.c
+        key = 'feed-composition:single'
+        report = dict(url=URL, fingerprint='observation', source_fingerprint='fingerprint',
+                      complete=True, possible_options=False, separate_products=False, offers=[self.items[-1]])
+        storage.remember(c, key, report)
+        self.assertIsNotNone(identity.plan(c, URL))
+        for field, values in (('complete', (False, None, 1)), ('possible_options', (True, None, 0))):
+            with self.subTest(field=field, status='missing'):
+                storage.remember(c, key, {k: v for k, v in report.items() if k != field})
+                self.assertEqual(identity.inspect(c, URL), (None, 'composition'))
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    storage.remember(c, key, report | {field: value})
+                    self.assertEqual(identity.inspect(c, URL), (None, 'composition'))
 
     def test_identical_terms_and_complete_album_without_a_legacy_row(self):
         for i in range(3):

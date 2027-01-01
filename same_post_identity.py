@@ -16,6 +16,7 @@ import nsfw_policy
 import photo_clarification
 import review_media
 import sale_policy
+import same_post_options
 import storage
 import vk_dataset
 
@@ -23,19 +24,6 @@ import vk_dataset
 _SCALE = re.compile(r'(?<!\d)1\s*[/∶:⁄：]\s*[1-9]\d*(?![\d.])')
 _POST = re.compile(r'https://vk\.(?:ru|com)/wall-[1-9]\d*_[1-9]\d*')
 _HEADER = re.compile(r'^(?:предзаказ открыт|открыт предзаказ|фигурка|статуя|figure|statue)\b')
-_OPTION = re.compile(r'\b(?:верси\w*|вариант\w*|комплектаци\w*|набор\w*|комплект\w*|'
-                     r'парн\w*|пара|бюст|подставк\w*|бонус\w*|эксклюзив\w*|'
-                     r'обычная|расширенная|стандартная|делюкс|красн\w*|черн\w*|бел\w*|'
-                     r'син\w*|розов\w*|цвет\w*|version|ver|edition|type|deluxe|standard|'
-                     r'regular|bonus|exclusive|dx|ex|summer|winter|red|blue|black|white|'
-                     r'pink|green|bundle|set|bust|dress|outfit|variant|color)\b')
-_APPEARANCE = re.compile(
-    r'\b(?:подсвет\w*|светодиод\w*|глаз\w*|декал\w*|челк\w*|волос\w*|связыван\w*|'
-    r'связанн\w* рук\w*|бос\w*|чулк\w*|колгот\w*|гобелен\w*|открытк\w*|'
-    r'сидя|стоя|сидящ\w*|стоящ\w*|поз[аыауе]|плать\w*|наряд\w*|накидк\w*|облик\w*|'
-    r'белье|купальник\w*|костюм\w*|пеньюар\w*|шикиши|рубашк\w*|'
-    r'transparent|electroplating|eyes?|hair|led|lighting|light up|sitting|seated|standing|'
-    r'pose|stockings?|pantyhose|shirt|legs?|base)\b')
 _RELEASE = re.compile(r'\b(?:'+vk_dataset._RELEASE_Q+r'\s*[-–—]\s*)?'+vk_dataset._RELEASE_Q+
                       r'\s*(?:квартал(?:ах|е)?|кв\.?|quarter|q)\s*20\d{2}\b', re.I)
 _MONEY = re.compile(r'(?<!\d)(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?)\s*'
@@ -108,8 +96,7 @@ def _one_option(items):
         return False
     for d in items:
         text = '\n'.join((sale_policy.text_of(d), d.get('source_text') or ''))
-        words = norm(text)
-        if (_OPTION.search(words) or _APPEARANCE.search(words) or sale_policy.FIGURE_SET.search(text)
+        if (same_post_options.possible(text) or sale_policy.FIGURE_SET.search(text)
                 or any(feed_composition.SEPARATE_PRODUCTS.search(norm(line)) for line in text.splitlines())):
             return False
         if any(re.fullmatch(r'[a-dа-г]', norm(tag)) for tag in d.get('tags', ())):
@@ -244,7 +231,8 @@ def _source(c, items, fingerprint):
     if len(current) != 1:
         return None
     report = current[0]
-    if (report.get('source_fingerprint') != fingerprint or report.get('complete') is False
+    if (report.get('source_fingerprint') != fingerprint or report.get('complete') is not True
+            or report.get('possible_options') is not False
             or report.get('last_attempt') or report.get('unresolved_revision') or report.get('products')
             or report.get('mixed_reason') or report.get('separate_products') or report.get('verified_variants')
             or feed_composition.has_category_restriction(report)):
