@@ -15,7 +15,7 @@ def latest(c, proof):
     return meta(c, feed_queue.latest_key(proof))
 
 
-def stamp(c, url):
+def stamp(c, url, *, price_lines=False):
     """Only the exact, still-unified editions and album at this revision."""
     rows = c.execute("""SELECT l.value, a.files, m.family, m.variant, m.manual
           FROM listings l JOIN family_members m ON l.edition=m.edition
@@ -23,6 +23,17 @@ def stamp(c, url):
           WHERE json_extract(l.value,'$.url')=? ORDER BY l.lot""", (url,))
     from storage import meta
     state = [tuple(row) for row in rows]
+    if price_lines:
+        # A repeat import adds the derived count to older shared listings.
+        # Keep hashing the exact source count, ordered files and all other fields.
+        for i, (raw, files, *membership) in enumerate(state):
+            item = json.loads(raw)
+            count = item.get('source_photo_count')
+            if (item.get('variant') and item.get('photo_scope') == 'shared'
+                    and type(count) is int and count > 0 and len(json.loads(files or '[]')) == count
+                    and 'shared_photo_count' not in item):
+                item['shared_photo_count'] = count
+            state[i] = (json.dumps(item,sort_keys=True,ensure_ascii=False),files,*membership)
     state.append(meta(c, 'review-original-album:'+digest(url)))
     return digest(json.dumps(state, sort_keys=True, ensure_ascii=False))
 
@@ -33,7 +44,7 @@ def current(c, *, warnings=None):
     from storage import meta
 
     proofs = {p['url']: p for p in records(c) if p['latest'] == latest(c, p)
-              and p['stamp'] == stamp(c, p['url'])}
+              and p['stamp'] == stamp(c, p['url'], price_lines=bool(p.get('price_heading')))}
     if not proofs:
         return
     reports = publication_gallery.compositions(c, proofs)

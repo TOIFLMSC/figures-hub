@@ -129,6 +129,7 @@ def _apply(c, manifest, url, plan, observation):
         if extra := plan.get('extra'):
             import albums
             candidate = dict(extra)
+            storage.annotate_source_photos([candidate])
             storage.store_item(c, candidate)
             if (candidate['lot'] != extra['lot'] or candidate['key'] != extra['key']
                     or not publication_review.reserved(c, manifest).isdisjoint([candidate['key']])):
@@ -162,7 +163,7 @@ def _apply(c, manifest, url, plan, observation):
                 root=post['root'], variant=variant, previous=previous, offers=existing))
     proof = dict(url=url, keys=keys, lots=plan.get('repeated',plan['lots']), files=plan['files'],
                  fingerprint=plan['fingerprint'], primary=primary, family=family,
-                 revision=plan['revision'], stamp=same_post_quotes.stamp(c, url))
+                 revision=plan['revision'], stamp=same_post_quotes.stamp(c, url, price_lines=bool(pair)))
     if pair:
         proof['price_heading'] = plan['repeated'][0]
     proof['source'] = next((d['source_url'] for d in offers if d['url'] == url and d.get('source_url')), '')

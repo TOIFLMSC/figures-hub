@@ -93,6 +93,32 @@ class PriceLine(TestCase):
         storage.remember(c,'feed-composition:changed',dict(url=URL,fingerprint=discovery.fingerprint(self.post),last_attempt=dict(category_restriction=True)))
         self.assertFalse(list(same_post_quotes.current(c)))
 
+    def test_worker_after_historical_repair_with_derived_count(self):
+        self.c.execute('UPDATE listings SET value=? WHERE lot=?',
+                       (storage.dump(dict(self.b,shared_photo_count=3)), self.b['lot']))
+        self.test_worker_after_historical_repair_preserves_shared_album()
+
+    def test_worker_after_historical_repair_preserves_shared_album(self):
+        import worker
+        self.apply()
+        c = self.c
+        query = dict(id=1,kind='NSFW',query='NSFW',months=None,notify=False,nsfw_confirmed_only=True)
+        items = [anchor(date='2026-12-01', source_photo_count=3, nsfw_reason=nsfw_policy.SOURCE_RULE_REASON)]
+        worker._recover_feed_quotes({URL:self.post},items)
+        report, offers = worker.prepare_composition(
+            c,self.post,items,[],storage.rows(c,'shops'),reviews=False)
+        hits, rejected = storage.transfer(c,'interests',query,offers,semantic='feed',live=False)
+        self.assertEqual((len(hits),rejected),(2,0))
+        for d in hits:
+            albums.attach(c,d['lot'],self.files)
+        result = feed_composition.finish(c,self.post,report)
+        self.assertTrue(result['stored_complete'])
+        self.assertEqual(len(list(same_post_quotes.current(c))),1)
+        self.assertEqual(len([d for g in storage.library(c) for d in g['offers']
+                              if not d.get('repeated_offer_of')]),2)
+        c.execute("UPDATE listings SET value=json_set(value,'$.shared_photo_count',2) WHERE lot=?",(self.b['lot'],))
+        self.assertFalse(list(same_post_quotes.current(c)))
+
     def test_first_and_later_reparse_keep_exact_pair_only(self):
         self.apply()
         offers = [json.loads(v) for v, in self.c.execute('SELECT value FROM listings')
