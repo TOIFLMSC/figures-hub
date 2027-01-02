@@ -209,10 +209,25 @@ def _restricted_reports(c, posts):
     return restricted
 
 
+def _reviews_for_posts(c, posts, categories):
+    if categories is not None:
+        for _, review in categories.records:
+            if any(item.get('url') in posts for item in review.get('items', [review['item']])):
+                yield review
+        return
+    for value, in c.execute("""SELECT value FROM records WHERE kind='nsfw_reviews' AND
+            EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(records.value,'$.items'),
+                    json_array(json_extract(records.value,'$.item')))) AS offer
+                WHERE json_extract(offer.value,'$.url') IN (SELECT value FROM json_each(?)))""",
+            (json.dumps(sorted(posts)),)):
+        yield json.loads(value)
+
+
 class Projection:
     """Read only the editions in this review and the other rows of their source posts."""
-    def __init__(self, c, keys, *, warnings=None, reserved=None):
+    def __init__(self, c, keys, *, warnings=None, reserved=None, categories=None):
         self.connection = c
+        self._categories = categories
         self.by_key = defaultdict(list)
         self.by_lot = {}
         self.excluded = {}
@@ -239,12 +254,7 @@ class Projection:
             posts[item['url']].append((row, item))
         # A filtered sibling can survive only in the historical review journal.
         restricted = _restricted_reports(c, posts)
-        for value, in c.execute("""SELECT value FROM records WHERE kind='nsfw_reviews' AND
-                EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(records.value,'$.items'),
-                        json_array(json_extract(records.value,'$.item')))) AS offer
-                    WHERE json_extract(offer.value,'$.url') IN (SELECT value FROM json_each(?)))""",
-                (json.dumps(sorted(posts)),)):
-            review = json.loads(value)
+        for review in _reviews_for_posts(c, posts, categories):
             age = _review_age(c, review)
             for item in review.get('items', [review['item']]):
                 if _blocked(c, item, rule, category=True) or age:
@@ -396,21 +406,22 @@ def _mentions(c, query, columns, names):
             yield row, found
 
 
-def _category_sources(c, names):
+def _category_sources(c, names, categories=None):
     cache = {row['key']: found for row, found in _mentions(c,
         "SELECT key,value FROM metadata WHERE key GLOB 'review-media:*'", ('value',), names)}
     query = "SELECT value FROM records WHERE kind='nsfw_reviews'"
-    if not cache:
+    if not cache and categories is None:
         for row, found in _mentions(c, query, ('value',), names):
             yield json.loads(row['value']), found
         return
     suffixes = _image_suffixes(names)
-    for value, in c.execute(query):
-        row = json.loads(value)
+    records = categories.records if categories is not None else ((value, json.loads(value)) for value, in c.execute(query))
+    for value, row in records:
         found = _matches(value, names, suffixes)
-        for item in row.get('items', [row['item']]):
-            if item.get('url') and all(isinstance(v, str) for v in item.get('gallery_urls', [])):
-                found.update(cache.get(review_media.key(item), ()))
+        if cache:
+            for item in row.get('items', [row['item']]):
+                if item.get('url') and all(isinstance(v, str) for v in item.get('gallery_urls', [])):
+                    found.update(cache.get(review_media.key(item), ()))
         if found:
             yield row, found
 
@@ -440,7 +451,7 @@ def _listing_sources(c, names):
     return keys, detached, unresolved
 
 
-def allowed_frames(c, names, *, warnings=None):
+def allowed_frames(c, names, *, warnings=None, categories=None):
     """Resolve all requested thumbnails against one current, transaction-local projection."""
     names = {name for name in names if isinstance(name, str) and albums.FILE.fullmatch(name)}
     if not names:
@@ -450,7 +461,7 @@ def allowed_frames(c, names, *, warnings=None):
     keys, detached, denied = _listing_sources(c, names)
     listed = set().union(*keys.values())
     category = set()
-    for row, found in _category_sources(c, names):
+    for row, found in _category_sources(c, names, categories):
         if blocked_category(c, row, warnings=warnings):
             denied.update(found)
         elif row.get('state') in ('pending', 'adult', 'excluded') and found - listed - denied:
@@ -462,7 +473,7 @@ def allowed_frames(c, names, *, warnings=None):
         folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
         allowed.update(albums.usable_files(folder, category - albums.promotional_frames(folder)))
     if listed - denied:
-        projection = Projection(c, keys, warnings=warnings)
+        projection = Projection(c, keys, warnings=warnings, categories=categories)
         for siblings in projection._posts.values():
             requested = set().union(*(keys.get(a.key, ()) for a in siblings))
             for album in siblings:
@@ -489,7 +500,8 @@ def _legacy_visible(projection, album):
     if projection._legacy_permissions is None:
         c = projection.connection
         folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-        allowed = allowed_frames(c, projection._legacy_names, warnings=projection._warnings)
+        allowed = allowed_frames(c, projection._legacy_names, warnings=projection._warnings,
+                                 categories=projection._categories)
         projection._legacy_permissions = {n for n in allowed if albums.cached(folder, n)}
     return projection._legacy_permissions.intersection(projection._attachments[album.lot])
 

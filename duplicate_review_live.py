@@ -1381,6 +1381,10 @@ def create_app(review, report, token, port, *, advice=False):
 
 
 if __name__ == '__main__':
+    # Give latency-sensitive SQLite readers a turn between CPU-bound scans
+    # by the background refresh thread. Only changes this standalone server.
+    import sys
+    sys.setswitchinterval(min(sys.getswitchinterval(), 0.0002))
     parser = ArgumentParser()
     parser.add_argument('database', type=Path)
     parser.add_argument('report', type=Path)

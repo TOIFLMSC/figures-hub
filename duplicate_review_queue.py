@@ -90,7 +90,7 @@ def eligible_pair(keys,active,eligible,priorities):
     return set(keys)<=active or (set(keys)<=eligible and review_priority.rank(priorities.editions,keys)<2)
 
 
-def archived_cases(c,cases,priorities=None,*,warnings=None):
+def archived_cases(c,cases,priorities=None,*,warnings=None,categories=None):
     from offer_groups import reviewed_choice_cases
     priorities=priorities or ReviewPriorities(c)
     keys,eligible,category=priorities.scope
@@ -110,7 +110,8 @@ def archived_cases(c,cases,priorities=None,*,warnings=None):
     for case in cases:
         if tuple(sorted(case.get('keys',[]))) in resolved and case.get('kind')!='nsfw':result.add(case['id'])
     if any(case.get('kind')=='nsfw' and case['id'] not in result for case in cases):
-        rows={r[0]:dict(json.loads(r[1]),id=r[0]) for r in c.execute("SELECT id,value FROM records WHERE kind='nsfw_reviews'")}
+        rows=categories.by_id if categories is not None else {
+            r[0]:dict(json.loads(r[1]),id=r[0]) for r in c.execute("SELECT id,value FROM records WHERE kind='nsfw_reviews'")}
         answered={r[0] for r in c.execute('SELECT case_id FROM duplicate_review_answers')} if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='duplicate_review_answers'").fetchone() else set()
         for spec in cases:
             if spec.get('kind')!='nsfw':continue
@@ -130,7 +131,7 @@ def archived_cases(c,cases,priorities=None,*,warnings=None):
                 and len({grouped[k] for k in pair}) == 1):
             result.add(case['id'])
     import same_post_quotes
-    result.update(same_post_quotes.archived(c, cases, warnings=warnings))
+    result.update(same_post_quotes.archived(c, cases, warnings=warnings, categories=categories))
     return result
 
 
@@ -195,9 +196,8 @@ def category_media(c,row,folder,source_identities=None,*,warnings=None):
     offers=row.get('items',[row['item']]);files=[];reference_files=[]
     shared=False
     if source_identities is None:
-        source_identities=defaultdict(set)
-        for q in storage.rows(c,nsfw_policy.REVIEW_KIND):
-            for d in q.get('items',[q['item']]):source_identities[d['url']].add(q['key'])
+        from nsfw_shadow import media_identities
+        source_identities=media_identities(storage.rows(c,nsfw_policy.REVIEW_KIND))
     for d in offers:
         listings=c.execute("SELECT l.value,a.files FROM listings l LEFT JOIN albums a ON a.lot=l.lot WHERE json_extract(l.value,'$.url')=?",(d['url'],)).fetchall()
         parsed=[(item,json.loads(f or '[]')) for v,f in listings
