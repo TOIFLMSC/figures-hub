@@ -20,6 +20,7 @@ import review_media
 import same_post_quotes
 import same_post_review
 import storage
+import variant_prices
 import variant_recovery
 from tests.test_variant_prices import POST, SOURCE, URL, anchor
 
@@ -62,6 +63,152 @@ class PriceLine(TestCase):
         plan = self.plan()
         self.assertIsNotNone(plan)
         return same_post_review.apply(self.c, self.manifest, URL, plan, observation=self.post)
+
+    def dimension_post(self, evidence, *, cached=False, named_evidence=None, measurements='Масштаб: 36,2 см',
+                       heading_height=None):
+        c = self.c
+        text = POST.replace('Высота: 28 см', measurements)
+        self.post = dict(self.post, text=text)
+        storage.remember(c, feed_queue.latest_key(self.post), discovery.fingerprint(self.post))
+        self.a = dict(self.a, height_cm=heading_height, evidence=evidence+' Другая комплектация — 31900 ₽.')
+        self.b = dict(self.b, height_cm=36.2, source_fingerprint=digest(text))
+        if named_evidence is not None:
+            self.b['evidence'] = named_evidence
+        for item in (self.a, self.b):
+            c.execute('UPDATE listings SET value=? WHERE lot=?', (storage.dump(item), item['lot']))
+        if cached:
+            second = self.store(name='Mira 1/6 — В одежде + голое тело', variant='В одежде + голое тело',
+                                price=31900, source_photo_count=3, source_fingerprint=digest(text), height_cm=36.2)
+            feed_composition.stage(c, self.post, [self.b, second], [])
+            self.post = None
+
+    def check_dimension_recovery(self, cached, measurements='Масштаб: 36,2 см'):
+        self.dimension_post('Указан размер 36,2 см без уточнения оси.', cached=cached, measurements=measurements)
+        c = self.c
+        before = dict(c.execute('SELECT lot,value FROM listings'))
+        plan = self.plan()
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan['bound_heading'], self.a['lot'] if cached else None)
+        self.assertEqual(plan['extra'] is None, cached)
+        self.assertEqual(before, dict(c.execute('SELECT lot,value FROM listings')))
+        family = same_post_review.apply(c, self.manifest, URL, plan, observation=self.post)
+        for lot, raw in before.items():
+            self.assertEqual(c.execute('SELECT value FROM listings WHERE lot=?', (lot,)).fetchone()[0], raw)
+        self.assertEqual(c.execute('SELECT count(DISTINCT variant) FROM family_members WHERE family=?',
+                                   (family,)).fetchone()[0], 2)
+        self.assertEqual(len(list(same_post_quotes.current(c))), 1)
+
+    def test_observation_proves_the_unlabelled_dimension_without_editing_saved_height(self):
+        self.check_dimension_recovery(False)
+
+    def test_cached_report_proves_the_unlabelled_dimension_without_editing_saved_height(self):
+        self.check_dimension_recovery(True)
+
+    def test_scalar_size_and_matching_scale_prove_one_measurement(self):
+        self.check_dimension_recovery(True, 'Размер: 36,2 см\nМасштаб: 1:6')
+
+    def test_conflicting_post_dimensions_block_both_source_paths(self):
+        for measurements in ('Масштаб: 36,2 см\nРазмер: 45 см', 'Высота: 36,2 см\nМасштаб: 45 см',
+                             'Высота: 36,2 см\nРазмер: В/Ш/Г: 25 / 17 / 13',
+                             'Высота: 36,2 см\nТираж: 45см'):
+            for cached in (False, True):
+                with self.subTest(measurements=measurements, cached=cached):
+                    self.c.execute('SAVEPOINT dimensions')
+                    a, b, post = self.a, self.b, self.post
+                    try:
+                        self.dimension_post('Указан размер 36,2 см без уточнения оси.',
+                                            cached=cached, measurements=measurements)
+                        self.assertIsNone(self.plan())
+                        self.assertEqual(variant_prices.parse(POST.replace('Высота: 28 см', measurements)), {})
+                    finally:
+                        self.c.execute('ROLLBACK TO dimensions')
+                        self.c.execute('RELEASE dimensions')
+                        self.a, self.b, self.post = a, b, post
+
+    def test_old_report_without_verified_dimensions_cannot_prove_missing_height(self):
+        self.dimension_post('Указан размер 36,2 см без уточнения оси.', cached=True)
+        self.check_unverified_report()
+
+    def test_old_report_with_equal_heights_cannot_hide_conflicting_dimensions(self):
+        # The old parser used the first measurement and ignored the second.
+        with patch.object(variant_prices, 'dimensions', return_value={36.2}):
+            self.dimension_post('Высота 36,2 см.', cached=True, heading_height=36.2,
+                                measurements='Масштаб: 36,2 см\nРазмер: 45 см')
+        self.check_unverified_report()
+
+    def check_unverified_report(self):
+        self.assertIsNotNone(self.plan())
+        key = self.c.execute("SELECT key FROM metadata WHERE key GLOB 'feed-composition:*'").fetchone()[0]
+        report = storage.meta(self.c, key)
+        report.pop('verified_dimensions')
+        storage.remember(self.c, key, report)
+        self.assertIsNone(self.plan())
+        for marker in (False, None, 1):
+            with self.subTest(marker=marker):
+                storage.remember(self.c, key, dict(report, verified_dimensions=marker))
+                self.assertIsNone(self.plan())
+
+    def test_measurement_context_must_be_unambiguous_for_both_source_paths(self):
+        valid = 'Указан размер 36,2 см без уточнения оси.'
+        for cached in (False, True):
+            for ambiguous in ('Габариты упаковки. Размер: 36,2 см.', 'Не высота 36,2 см.',
+                              'Размер: 36,2 см. Речь о коробке.', 'Высота 36,2 см. Это не фигурка.',
+                              'Измерена подставка. Размер: 36,2 см.', 'Неверно указан размер 36,2 см.',
+                              'Примерный размер 36,2 см.', 'Размер: 36,2 см. Данные не подтверждены.'):
+                for legacy in (False, True):
+                    with self.subTest(cached=cached, text=ambiguous, legacy=legacy):
+                        self.c.execute('SAVEPOINT context')
+                        a, b, post = self.a, self.b, self.post
+                        try:
+                            self.dimension_post(ambiguous if legacy else valid, cached=cached,
+                                                named_evidence=None if legacy else ambiguous)
+                            self.assertIsNone(self.plan())
+                        finally:
+                            self.c.execute('ROLLBACK TO context')
+                            self.c.execute('RELEASE context')
+                            self.a, self.b, self.post = a, b, post
+
+    def test_missing_height_needs_one_unambiguous_matching_measurement(self):
+        self.dimension_post('Размер: 36.2 см.')
+        self.assertIsNotNone(self.plan())
+        for evidence in ('Высота 36,2 см.', 'Указан размер 36,2 см без уточнения оси.'):
+            self.c.execute('UPDATE listings SET value=? WHERE lot=?',
+                           (storage.dump(dict(self.a, evidence=evidence+' Другая комплектация — 31900 ₽.')),
+                            self.a['lot']))
+            self.assertIsNotNone(self.plan())
+        for evidence in ('', 'Размер: 36,1 см.', 'Размер: 36,2 мм.', 'Размер: 36,2 см или 28 см.',
+                         'Размер: 36,2 см. Ширина: 36,2 см.', 'Размер: 36,2 см по ширине.',
+                         'Размер: 36,2 см, глубина 20.', 'Размер: 36,2 см по оси X.',
+                         'Размер: 36,2 см × 10 см.', 'Размер: 36,2 см. Высота 37 см.',
+                         'Размер: 36,2 см. Размер: 36,2 см.', 'Размер: около 36,2 см.',
+                         'Размер: 36,2 см. Ось — X.', 'Размер: 36,2 см. Диаметр 20 мм.',
+                         'Размер: 36,2 см. Другая высота 40.', 'Размер: 36,2 см. Ш: 20.',
+                         'Ширина 36,2 см.', 'Размер 36,2 см. Доставка из Китая.',
+                         'Размер: 36,2 см. Полная стоимость 12345 ₽.'):
+            with self.subTest(evidence=evidence):
+                self.c.execute('UPDATE listings SET value=? WHERE lot=?',
+                               (storage.dump(dict(self.a, evidence=evidence+' Другая комплектация — 31900 ₽.')),
+                                self.a['lot']))
+                self.assertIsNone(self.plan())
+
+    def test_ambiguous_dimensions_in_tags_or_named_offer_block_recovery(self):
+        self.dimension_post('Указан размер 36,2 см без уточнения оси.')
+        for item, change in ((self.a, dict(tags=['Ширина: 36,2 см'])),
+                             (self.a, dict(tags=['Высота: 37 см'])),
+                             (self.a, dict(dimensions_cm=[36.2, 15, 10])),
+                             (self.b, dict(evidence='Ширина 36,2 см.')),
+                             (self.b, dict(evidence='Высота 35 см.')),
+                             (self.b, dict(tags=['Глубина 20 см']))):
+            with self.subTest(change=change):
+                self.c.execute('SAVEPOINT contradictory')
+                try:
+                    self.c.execute('UPDATE listings SET value=? WHERE lot=?',
+                                   (storage.dump(item | change), item['lot']))
+                    self.assertIsNone(self.plan())
+                finally:
+                    self.c.execute('ROLLBACK TO contradictory')
+                    self.c.execute('RELEASE contradictory')
+        self.assertIsNotNone(self.plan())
 
     def test_one_card_observed_two_prices_no_fake_vote_or_replay(self):
         c = self.c

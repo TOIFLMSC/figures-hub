@@ -95,7 +95,13 @@ pullDrafts();
 const pilotPage=typeof reviewPilot!=='undefined'&&reviewPilot;
 const pilotIds=typeof reviewPilotIds==='undefined' ? order : new Set(reviewPilotIds);
 const signedIds=new Set(familyService?.signed_ids || []);
-for(const card of cases)if(card.dataset.signedPilot==='true')signedIds.add(card.dataset.id);
+for(const card of cases) {
+    if(card.dataset.signedPilot==='true')signedIds.add(card.dataset.id);
+    if(signedIds.has(card.dataset.id) || card.dataset.nightlyControl==='true') {
+        protectSignedCard(card, card.dataset.nightlyControl==='true' ? [card.dataset.id] : []);
+        searchText.set(card,card.textContent.toLowerCase());
+    }
+}
 const liveControls=Boolean(familyService?.live_controls);
 const versionedQuestions=liveControls||(typeof reviewQuestionsEnabled!=='undefined'&&reviewQuestionsEnabled);
 let questionsLoaded = !versionedQuestions;
@@ -459,6 +465,9 @@ function updatePhotoAdvice(card, fresh) {
 function protectSignedCard(card, controls) {
     if (signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) {
         for (const hint of card.querySelectorAll('[data-package-hint]')) hint.remove();
+        for (const label of card.querySelectorAll('[data-package-label]')) {
+            label.replaceWith(document.createTextNode(label.dataset.packageLabel+' · Комплектация не указана'));
+        }
     }
     if (!signedIds.has(card.dataset.id) || controls.includes(card.dataset.id)) return;
     card.dataset.signedPilot='true';
@@ -486,6 +495,10 @@ async function refreshControls(){
     if(pilotPage&&!liveControls)incoming.cases=incoming.cases.filter(entry=>pilotIds.has(entry.id));
     if (!Array.isArray(incoming.controls)) throw new Error('Нет списка действующих контрольных карточек');
     const active=new Set(incoming.controls);
+    for(const id of active) {
+        const card=caseById(id);
+        if(card)protectSignedCard(card, incoming.controls);
+    }
     const manual=new Set(incoming.manual||[]);
     const retired=cases.filter(card=>(card.dataset.nightlyControl==='true'||card.dataset.manualReview==='true')
         && !card.dataset.signedPilot && !active.has(card.dataset.id) && !manual.has(card.dataset.id)

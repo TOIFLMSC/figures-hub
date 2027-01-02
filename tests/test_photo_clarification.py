@@ -532,6 +532,49 @@ class PhotoTests(TestCase):
                 self.assertEqual(before, photo_clarification.comparison_proof(spec, photos))
                 self.assertEqual(html.count('class="zoom"'), 1)
 
+    def test_shared_terms_show_verified_price_labels_only_for_the_missing_lot(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                spec, photos = self.package_comparison(reverse=reverse)
+                empty, named = (1, 0) if reverse else (0, 1)
+                item = photos['sides'][empty][0].item
+                other = photos['sides'][named][0].item
+                photos['price_labels'] = {item['lot']: 'С плащом', other['lot']: 'Ошибочный ярлык'}
+                html = queue.photo_card(spec, photos, 'fresh')['html']
+                letter = 'AB'[empty]
+                self.assertEqual(html.count(f'{letter} · 14 820 ₽ · С плащом (по цене в посте)'), 2)
+                self.assertNotIn('Комплектация не указана', html)
+                self.assertNotIn('Ошибочный ярлык', html)
+                self.assertNotIn('тоже «', html)
+                self.assertIn(f'В примечании {letter} сумма 19 500 ₽', html)
+                self.assertEqual(item['variant'], '')
+                self.assertEqual(html.count('data-package-label'), 2)
+                self.assertEqual(html.count('class="zoom"'), 1)
+                self.assertIn('value="uncertain"', html)
+                self.assertNotIn(' selected', html)
+
+    def test_price_label_is_escaped_and_excluded_from_signed_cards(self):
+        spec, photos = self.package_comparison()
+        lot = photos['sides'][0][0].lot
+        photos['price_labels'] = {lot: '<em>С плащом</em> & "значок"'}
+        spec['html'] = '<p class="shared-question">Проверить состав набора?</p>' + spec['html']
+        html = queue.photo_card(spec, photos, 'fresh')['html']
+        self.assertIn(queue.esc(photos['price_labels'][lot]), html)
+        self.assertNotIn('<em>', html)
+        self.assertIn('Проверить состав набора?', html)
+        for marker in (dict(signed_pilot=True), dict(nightly_control=True), dict(reason='Контрольная выборка.')):
+            html = queue.photo_card(dict(spec, **marker), photos, 'fresh')['html']
+            self.assertNotIn('по цене в посте', html)
+            self.assertNotIn('data-package-label', html)
+            self.assertIn('Проверить состав набора?', html)
+            self.assertIn('A · 14 820 ₽ · Комплектация не указана', html)
+            self.assertIn('B · 14 820 ₽ · С плащом', html)
+        photos['price_labels'] = {lot: ' ', 'unrelated': 'Чужая версия'}
+        html = queue.photo_card(spec, photos, 'fresh')['html']
+        self.assertNotIn('по цене в посте', html)
+        self.assertNotIn('Чужая версия', html)
+        self.assertIn('Комплектация не указана', html)
+
     def test_shared_terms_accept_a_localized_title_and_preserve_missing_fields(self):
         spec, photos = self.package_comparison(changes={
             0: dict(character='Лира / Lyra', franchise='Небо / Sky', price=14820.0),

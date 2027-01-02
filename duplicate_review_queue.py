@@ -423,10 +423,10 @@ def display_quotes(folder):
         return prices
 
 
-def card(item,offers,paths,letter,link='',key='',confirmed=None,*,separate_terms=False,comparison=''):
+def card(item,offers,paths,letter,link='',key='',confirmed=None,*,separate_terms=False,comparison_html=''):
     prices=[]
     for d in offers:
-        value=_comparison_price(d) if comparison else offer_price(d)
+        value=_comparison_price(d) if comparison_html else offer_price(d)
         bonus=preorder_bonus(d)
         gift=f' <span class="offer-bonus">Бонус за предзаказ — {esc(bonus)}</span>' if bonus else ''
         source=safe_link(d.get('url'))
@@ -444,8 +444,8 @@ def card(item,offers,paths,letter,link='',key='',confirmed=None,*,separate_terms
     source_links=list(dict.fromkeys(filter(None,[safe_link(d.get('url')) for d in offers])))
     links=([f'<a href="{esc(link)}" target="_blank" rel="noreferrer">Открыть в Figures Hub ↗</a>'] if link else [])
     links.extend(f'<a href="{esc(url)}" target="_blank" rel="noreferrer">Источник {i+1} · {esc(source_platform(url))} ↗</a>' for i,url in enumerate(source_links))
-    summary = f'<p><strong>{esc(comparison)}</strong></p>' if comparison else ''
-    if comparison:
+    summary = f'<p><strong>{comparison_html}</strong></p>' if comparison_html else ''
+    if comparison_html:
         variants = ''
     return (f'<article data-edition="{esc(key)}"><div class="card-letter">Карточка {esc(letter)}</div>{gallery(paths,confirmed)}'
             f'<h3>{esc(item.get("name"))}</h3>{summary}<p>{esc(item.get("maker"))} · {esc(item.get("character"))}</p>'
@@ -528,17 +528,26 @@ def _other_package(item):
 
 def _shared_terms(spec, photos):
     items = [side[0].item for side in photos['sides']]
+    blind = (spec.get('signed_pilot') or spec.get('nightly_control') or spec.get('reason') == 'Контрольная выборка.')
+    price_labels = {} if blind else photos.get('price_labels') or {}
     labels = [(d.get('variant') or '').strip() for d in items]
     prices = [_comparison_price(d) for d in items]
-    terms = [f'{letter} · {price} · {label or "Комплектация не указана"}'
-             for letter, price, label in zip('AB', prices, labels)]
-    rows = [f'<strong>{esc(term)}</strong>' for term in terms]
+    terms = []
+    for i, (letter, item, price) in enumerate(zip('AB', items, prices)):
+        derived = price_labels.get(item['lot'])
+        prefix = esc(f'{letter} · {price}')
+        if not labels[i] and price != 'Цена неизвестна' and isinstance(derived, str) and derived.strip():
+            labels[i] = derived.strip()
+            terms.append(f'<span data-package-label="{prefix}">{prefix} · {esc(labels[i])} (по цене в посте)</span>')
+        else:
+            terms.append(f'{prefix} · {esc(labels[i] or "Комплектация не указана")}')
+    rows = [f'<strong>{term}</strong>' for term in terms]
     prior = re.search(r'<p class="shared-question">(.*?)</p>', spec.get('html', ''), re.S)
     question = unescape(prior[1]) if prior else ''
     left, right = items
     if question:
         rows.append(f'<p class="shared-question">{esc(question)}</p>')
-    elif (photos['basis'] == 'Один пост. Сверьте состав и условия предложений.'
+    elif (not blind and photos['basis'] == 'Один пост. Сверьте состав и условия предложений.'
             and labels.count('') == 1 and prices[0] == prices[1] != 'Цена неизвестна'
             and im.same_character(left, right) and families.producer_identity(left)
             and families.producer_identity(left) == families.producer_identity(right)
@@ -550,7 +559,7 @@ def _shared_terms(spec, photos):
         question = f'В {"AB"[empty]} тоже «{labels[1-empty]}»? Обе записи по {prices[0]}.'
         rows.append(f'<p class="shared-question" data-package-hint>{esc(question)}</p>')
     for letter, item in zip('AB', items):
-        amount = _other_package(item)
+        amount = '' if blind else _other_package(item)
         if amount:
             rows.append(f'<span data-package-hint>В примечании {letter} сумма {amount} относится к другой комплектации.</span>')
     return terms, '<aside class="shared-source">' + ''.join(rows) + '</aside>'
@@ -561,9 +570,7 @@ def _photo_comparison(spec, photos):
     notes = []
     shared = photos.get('gallery')
     terms = []
-    if (shared and len(photos['sides']) == 2 and all(len(side) == 1 for side in photos['sides'])
-            and not (spec.get('signed_pilot') or spec.get('nightly_control')
-                     or spec.get('reason') == 'Контрольная выборка.')):
+    if shared and len(photos['sides']) == 2 and all(len(side) == 1 for side in photos['sides']):
         terms, note = _shared_terms(spec, photos)
         notes.append(note)
     for i, side in enumerate(photos['sides']):
@@ -588,7 +595,7 @@ def _photo_comparison(spec, photos):
             paths = {'media/' + name: 'Общая галерея публикации' for name in shared}
         item = side[0].item
         rendered = card(item, [a.item for a in side], list(paths), chr(65 + i), key=side[0].key,
-                        confirmed=paths, separate_terms=True, comparison=terms[i] if terms else '')
+                        confirmed=paths, separate_terms=True, comparison_html=terms[i] if terms else '')
         if terms and item.get('evidence'):
             details = (f'<details class="offer-details"><summary>Примечание {chr(65+i)}</summary>'
                        f'<div style="white-space: pre-wrap">{esc(item["evidence"])}</div></details>')

@@ -77,10 +77,14 @@ try:
         spec, photos = packages.package_comparison()
         comparison = queue.photo_card(spec, photos, 'shared')['html']
         assert 'тоже «' in comparison and 'В примечании A' in comparison
+        photos['price_labels'] = {photos['sides'][0][0].lot: 'С плащом'}
+        priced = queue.photo_card(spec, photos, 'priced')['html']
+        spec['html'] = '<p class="shared-question">Уточнить состав?</p>' + spec['html']
+        special = queue.photo_card(spec, photos, 'special')['html']
     finally:
         packages.doCleanups()
     print(json.dumps(dict(open=open_queue, held=held, ordinary=ordinary, plain=plain, plain_signed=plain_signed,
-                          comparison=comparison, choices=choices)))
+                          comparison=comparison, priced=priced, special=special, choices=choices)))
 finally:
     test.doCleanups()
 `;
@@ -332,7 +336,7 @@ async function checkSignedComparison(browser, report, queues) {
         if (route.request().method() === 'OPTIONS') return route.fulfill({headers});
         const json = url.pathname.endsWith('/state') ? {} : url.port === '8794' ? {cases:[]} :
             !revision ? queues.held : {...queues.ordinary, question_revisions:{AB:revision},
-                cases:[{id:'AB',html:queues.comparison}]};
+                cases:[{id:'AB',html:queues[revision]}]};
         return route.fulfill({headers,json});
     });
     try {
@@ -340,13 +344,54 @@ async function checkSignedComparison(browser, report, queues) {
         await page.waitForFunction(() => questionsLoaded && !queueRefreshing);
         const card = page.locator('.case[data-id=AB]');
         assert.equal(await card.count(), 0);
-        for (revision of ['shared','changed']) {
+        for (revision of ['comparison','priced','special']) {
             await page.evaluate('refreshQueue()');
             assert.equal(await card.getAttribute('data-signed-pilot'), 'true');
             assert.equal(await card.getAttribute('data-question-revision'), revision);
             assert.match(await card.textContent(), /С плащом/);
-            assert.doesNotMatch(await card.textContent(), /тоже «|В примечании A/);
+            assert.doesNotMatch(await card.textContent(), /тоже «|В примечании A|по цене в посте/);
+            assert.equal(await card.locator('[data-package-label]').count(), 0);
+            assert.match(await card.textContent(), /A · 14 820 ₽ · Комплектация не указана/);
+            if (revision==='special') assert.match(await card.textContent(), /Уточнить состав\?/);
         }
+    } finally {await page.close();}
+}
+
+async function checkPriceLabels(browser, report, queues) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    const headers = {'access-control-allow-origin':'*', 'access-control-allow-headers':'*'};
+    let revision = 'priced';
+    let control = false;
+    await page.route('http://**/*', route => {
+        const url = new URL(route.request().url());
+        if (route.request().method()==='OPTIONS') return route.fulfill({headers});
+        const json = url.pathname.endsWith('/state') ? {} : url.port === '8794' ? {cases:[]} :
+            {...queues.ordinary, controls:control ? ['AB'] : [], question_revisions:{AB:revision},
+                cases:control ? [] : [{id:'AB', html:queues[revision]}]};
+        return route.fulfill({headers,json});
+    });
+    try {
+        await page.goto(pathToFileURL(report).href+'?case=AB');
+        await page.waitForFunction(() => questionsLoaded && !queueRefreshing);
+        const card = page.locator('.case[data-id=AB]');
+        assert.equal(await card.locator('[data-package-label]').count(), 2);
+        assert.match(await card.textContent(), /A · 14 820 ₽ · С плащом \(по цене в посте\)/);
+        assert.doesNotMatch(await card.textContent(), /тоже «/);
+        revision = 'comparison';
+        await page.evaluate('refreshQueue()');
+        assert.doesNotMatch(await card.textContent(), /по цене в посте/);
+        assert.match(await card.textContent(), /тоже «/);
+        revision = 'special';
+        await page.evaluate('refreshQueue()');
+        assert.equal(await card.locator('[data-package-label]').count(), 2);
+        control = true;
+        await page.evaluate('refreshQueue()');
+        assert.equal(await card.locator('[data-package-label]').count(), 0);
+        assert.doesNotMatch(await card.textContent(), /по цене в посте|В примечании A/);
+        assert.match(await card.textContent(), /Уточнить состав\?/);
+        assert.match(await card.textContent(), /A · 14 820 ₽ · Комплектация не указана/);
+        assert.match(await card.textContent(), /B · 14 820 ₽ · С плащом/);
     } finally {await page.close();}
 }
 
@@ -498,6 +543,7 @@ async function check(browser, report, queues) {
             ['-B', '-c', fixture, report], {encoding:'utf8'}));
         await checkTarget(browser, report, queues, 'live');
         await checkSignedComparison(browser, path.join(folder, 'signed.html'), queues);
+        await checkPriceLabels(browser, report, queues);
         await checkChoice(browser, path.join(folder, 'choice.html'), queues);
         await check(browser, report, queues);
         await checkRecovery(browser, path.join(folder, 'pilot.html'), queues, false);

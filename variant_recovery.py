@@ -48,6 +48,7 @@ def _source(c, url, items, fingerprint, observation):
         if (not latest or not _observed_album(r.get('photo_ids'), items)
                 or r.get('source_fingerprint') != fingerprint or r.get('source') != source
                 or r.get('complete') is not True or r.get('verified_variants') is not True
+                or r.get('verified_dimensions') is not True
                 or r.get('last_attempt') or r.get('unresolved_revision') or r.get('products')
                 or r.get('mixed_reason') or r.get('separate_products') is not False
                 or feed_composition.has_category_restriction(r)):
@@ -79,6 +80,30 @@ def _source(c, url, items, fingerprint, observation):
         return report['variant_prices'], latest, None
 
 
+_SIZE = re.compile(r'(?:указан размер|размер|высота)\s*[:—–-]?\s*(\d+(?:[.,]\d+)?)\s*см'
+                   r'(?:\s+без уточнения оси)?\.?', re.I)
+_DELIVERY = re.compile(r'доставка из (?:китая|тайваня)(?: оплачивается отдельно)?[.!]?', re.I)
+
+
+def _same_size(heading, named, evidence):
+    """Compare the one stated dimension only after the original has verified the named lot."""
+    height = named.get('height_cm')
+    if not height or any(d.get('dimensions_cm') or d.get('tags') for d in (heading, named)):
+        return False
+    # A matching substring in a negation or a description of packaging is not a measurement.
+    # Strip the punctuation left by removing the separately verified alternative price.
+    bare = evidence.strip().removesuffix('.').strip()
+    match = _SIZE.fullmatch(bare)
+    if not match or float(match[1].replace(',', '.')) != height:
+        return False
+    context = (named.get('evidence') or '').strip()
+    if context and not _DELIVERY.fullmatch(context):
+        match = _SIZE.fullmatch(context)
+        if not match or float(match[1].replace(',', '.')) != height:
+            return False
+    return True
+
+
 def _legacy_terms(c, heading, named, table):
     # Only the explicitly marked alternative price is independent of this quote.
     other = [amount for amount in table.values() if amount != named['price']]
@@ -91,7 +116,11 @@ def _legacy_terms(c, heading, named, table):
     if (heading.get('model_family') or heading.get('photo_scope') or
             same_post_options.possible(' '.join([evidence, *heading.get('tags', [])]))):
         return False
-    return identity._terms(c, [dict(heading, evidence=evidence), named])
+    # This comparison must never fill the historical listing or its saved quote.
+    comparable = dict(heading, evidence=evidence)
+    if heading.get('height_cm') is None and _same_size(heading, named, evidence):
+        comparable['height_cm'] = named['height_cm']
+    return identity._terms(c, [comparable, named])
 
 
 def _recover(c, text, named, table):

@@ -16,6 +16,7 @@ import nightly_review as nightly
 import nsfw_shadow
 import photo_clarification
 import related_review
+import review_prices
 import storage
 from domain import dispatch_origin, preorder_bonus
 
@@ -353,6 +354,11 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
             index.photos[cid] = photos
             question['step'] = photos['step']
             evidence = [evidence, photos['proof'], photos['step'], photos['basis']]
+            if allow_suggestions and photos.get('gallery'):
+                labels = review_prices.labels(c, photos['sides'])
+                if labels:
+                    photos['price_labels'] = labels
+                    evidence.append(labels)
         if (photo_case is None and rid is None and allow_suggestions
                 and (not photos or photos['step'] == 'comparison')):
             proposal = choice_offers.candidate(c, question['keys'], separations=separations)
