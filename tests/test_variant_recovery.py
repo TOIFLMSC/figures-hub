@@ -64,12 +64,13 @@ class PriceLine(TestCase):
         self.assertIsNotNone(plan)
         return same_post_review.apply(self.c, self.manifest, URL, plan, observation=self.post)
 
-    def dimension_post(self, evidence, *, cached=False, named_evidence=None, measurements='Масштаб: 36,2 см'):
+    def dimension_post(self, evidence, *, cached=False, named_evidence=None, measurements='Масштаб: 36,2 см',
+                       heading_height=None):
         c = self.c
         text = POST.replace('Высота: 28 см', measurements)
         self.post = dict(self.post, text=text)
         storage.remember(c, feed_queue.latest_key(self.post), discovery.fingerprint(self.post))
-        self.a = dict(self.a, height_cm=None, evidence=evidence+' Другая комплектация — 31900 ₽.')
+        self.a = dict(self.a, height_cm=heading_height, evidence=evidence+' Другая комплектация — 31900 ₽.')
         self.b = dict(self.b, height_cm=36.2, source_fingerprint=digest(text))
         if named_evidence is not None:
             self.b['evidence'] = named_evidence
@@ -126,6 +127,16 @@ class PriceLine(TestCase):
 
     def test_old_report_without_verified_dimensions_cannot_prove_missing_height(self):
         self.dimension_post('Указан размер 36,2 см без уточнения оси.', cached=True)
+        self.check_unverified_report()
+
+    def test_old_report_with_equal_heights_cannot_hide_conflicting_dimensions(self):
+        # The old parser used the first measurement and ignored the second.
+        with patch.object(variant_prices, 'dimensions', return_value={36.2}):
+            self.dimension_post('Высота 36,2 см.', cached=True, heading_height=36.2,
+                                measurements='Масштаб: 36,2 см\nРазмер: 45 см')
+        self.check_unverified_report()
+
+    def check_unverified_report(self):
         self.assertIsNotNone(self.plan())
         key = self.c.execute("SELECT key FROM metadata WHERE key GLOB 'feed-composition:*'").fetchone()[0]
         report = storage.meta(self.c, key)

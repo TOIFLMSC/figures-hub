@@ -48,6 +48,7 @@ def _source(c, url, items, fingerprint, observation):
         if (not latest or not _observed_album(r.get('photo_ids'), items)
                 or r.get('source_fingerprint') != fingerprint or r.get('source') != source
                 or r.get('complete') is not True or r.get('verified_variants') is not True
+                or r.get('verified_dimensions') is not True
                 or r.get('last_attempt') or r.get('unresolved_revision') or r.get('products')
                 or r.get('mixed_reason') or r.get('separate_products') is not False
                 or feed_composition.has_category_restriction(r)):
@@ -56,9 +57,6 @@ def _source(c, url, items, fingerprint, observation):
         if not table or len(r['offers']) != len(table):
             return None
         if not feed_composition.same_staged_offers(r['offers'], items):
-            return None
-        if r.get('verified_dimensions') is not True and any(
-                d.get('height_cm') is None for d in items if not d.get('variant')):
             return None
         if any(digest(storage.dump(d)) not in r.get('variant_headings', [])
                for d in items if not d.get('variant')):
