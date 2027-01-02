@@ -66,7 +66,11 @@ def _quotes(text):
     scales = {canonical_scale(v) for v in prices._SCALE.findall(header+' '+fields.get('масштаб',''))}
     if not result or len(scales) != 1:
         return None
-    return result, norm(maker), {norm(n) for n in names}, scales.pop(), fields.get('источник')
+    heights = {float(m[1].replace(',', '.')) for k in ('высота', 'масштаб')
+               if (m := prices._SIZE.fullmatch(fields.get(k, '')))}
+    if len(heights) > 1 or fields.get('высота') and not prices._SIZE.fullmatch(fields['высота']):
+        return None
+    return result, norm(maker), {norm(n) for n in names}, scales.pop(), fields.get('источник'), heights
 
 
 def _rows(c, url):
@@ -74,11 +78,46 @@ def _rows(c, url):
         "SELECT value FROM listings WHERE json_extract(value,'$.url')=? ORDER BY lot", (url,))]
 
 
+def _same_label(label, saved):
+    if prices.equivalent(label, saved) or prices.equivalent(re.sub(r'[()]', '', label), saved):
+        return True
+    # Explicit alternate spellings used by the older offer extractor.
+    aliases = {
+        'эксклюзивная версия (+ сменное тело без одежды)': 'эксклюзивная версия со сменным телом',
+        '+ тело 18+': 'комплект с дополнительным телом 18+',
+        'версия с dlc 18+ (сменное тело)': 'версия с dlc 18+',
+    }
+    return aliases.get(label.casefold()) == saved.casefold()
+
+
+_ALTERNATIVE = re.compile(r'\bдругая комплектация\s*[—:-]\s*([1-9]\d{0,9}|[1-9]\d{0,2}(?: \d{3}){1,3})\s*₽(?=\.|$)', re.I)
+
+
+def _legacy_matches(old, quotes, heights):
+    note = old.get('evidence') or ''
+    amounts = [int(n.replace(' ', '')) for n in _ALTERNATIVE.findall(note)]
+    if not old.get('source_fingerprint') or amounts:
+        if sorted(amounts) != sorted(quotes.keys() - {old['price']}):
+            return False
+    rest = ' '.join([_ALTERNATIVE.sub(' ', note), *(old.get('tags') or [])])
+    # Only the explicitly separated alternative price is harmless. A deposit,
+    # extra price, different size or option in the saved facts is a veto.
+    if prices._OTHER_CLOTHING.search(rest) or re.search(
+            r'[₽$€]|\b(?:руб\w*|RUB|CNY|USD|JPY|EUR|комплектаци\w*|без|не|только|делюкс|'
+            r'эксклюзивн\w*|обычн\w*|DX|EX|депозит\w*|аванс\w*|стоимость\w*)\b',
+            rest.replace('без уточнения оси', '').replace('Депозит входит в цену.', ''), re.I):
+        return False
+    for n in re.findall(r'(\d+(?:[.,]\d+)?)\s*(?:см|cm)\b', rest, re.I):
+        if float(n.replace(',', '.')) not in heights:
+            return False
+    return not re.search(r'\d\s*(?:м|мм|mm|m)\b', rest, re.I)
+
+
 def _match(post, items):
     parsed = _quotes(post['text'])
     if not parsed:
         return None
-    quotes, maker, names, scale, franchise = parsed
+    quotes, maker, names, scale, franchise, heights = parsed
     empty = [d for d in items if not d.get('variant')]
     named = [d for d in items if d.get('variant')]
     if (len(empty) != 1 or len(named) != len(quotes)
@@ -110,14 +149,14 @@ def _match(post, items):
                 or any(d.get(k) for k in ('source_disabled','source_superseded','source_replaced',
                                           'identity_ambiguous','identity_issue','sku','jan','defects'))):
             return None
+    if not all(_same_label(quotes[d['price']][0], d['variant']) for d in named):
+        return None
     target = next(d for d in named if d['price'] == old['price'])
     label = quotes[old['price']][0]
-    if not prices.equivalent(label, target['variant']) and not prices.equivalent(
-            re.sub(r'[()]', '', label), target['variant']):
-        return None
     if prices.parse(post['text']) and not all(prices.matches(post['text'], d) for d in items):
         return None
-    if len({d['height_cm'] for d in items if d.get('height_cm')}) > 1:
+    heights.update(d['height_cm'] for d in items if d.get('height_cm'))
+    if len(heights) > 1 or not _legacy_matches(old, quotes, heights):
         return None
     # A copy without a revision must still name this model. Do not infer
     # anything from the mere presence of a matching number in a note.
@@ -125,16 +164,7 @@ def _match(post, items):
     if label == 'Комплект фигурки и Art Frame':
         title = re.sub(r'\bfigure\s+(?:and|&)\s+art frame$', '', title, flags=re.I)
     if norm(title) not in names and not (norm(title) == norm(old['character'].split(' / ')[0])
-                                        and any(_contains(title,n) for n in names)):
-        return None
-    evidence = ' '.join([old.get('evidence') or '', *(old.get('tags') or [])])
-    alternatives = re.findall(r'другая комплектация\s*[—:-]\s*([\d ]+)\s*₽', evidence, re.I)
-    if not old.get('source_fingerprint') and len(quotes) > 1:
-        if {int(v.replace(' ', '')) for v in alternatives if v.strip()} != quotes.keys() - {old['price']}:
-            return None
-    if (prices._OTHER_CLOTHING.search(evidence) or re.search(
-            r'\b(?:без|не|только|другая версия|делюкс|эксклюзивн\w*|обычн\w*|DX|EX)\b',
-            evidence.replace('без уточнения оси', ''), re.I)):
+                                        and any(_contains(title, n) for n in names)):
         return None
     return old, target['variant']
 

@@ -84,6 +84,24 @@ class SellerLabels(TestCase):
             if d['price'] == 24500:
                 d['deposit'] = 8000
         self.assertEqual(prices._match(dict(self.t.post,text=text),rows)[1],'В одежде')
+        for d in rows:
+            if d.get('variant'):
+                d['source_fingerprint'] = digest(text.replace('28 см','45 см'))
+        self.assertIsNone(prices._match(dict(self.t.post,text=text.replace('28 см','45 см')),rows))
+
+    def test_legacy_note_cannot_override_seller_or_other_named_line(self):
+        for conflict in ('Депозит 24500 ₽. Полная стоимость 31900 ₽.', 'Полная стоимость 15000 ₽.',
+                         'Высота: 45 см.', 'Комплектация B.', 'Стоимость 50000 RUB.'):
+            for field in ('tags','evidence'):
+                with self.subTest(conflict=conflict,field=field):
+                    rows = prices._rows(self.c, URL)
+                    old = next(d for d in rows if not d.get('variant'))
+                    old['height_cm'] = None
+                    old[field] = [conflict] if field == 'tags' else conflict+' '+old[field]
+                    self.assertIsNone(prices._match(self.t.post,rows))
+        rows = prices._rows(self.c,URL)
+        next(d for d in rows if d['price']==31900)['variant'] = 'Без одежды'
+        self.assertIsNone(prices._match(self.t.post,rows))
 
     def test_single_bundle_heading(self):
         text = POST.replace('Mira\n','Mira Figure and Art Frame\n',1).replace(

@@ -79,28 +79,26 @@ def _source(c, url, items, fingerprint, observation):
         return report['variant_prices'], latest, None
 
 
-_SIZE = re.compile(r'\b(?:размер|высота)\s*[:—–-]?\s*(\d+(?:[.,]\d+)?)\s*см'
-                   r'(?:\s+без уточнения оси)?(?=\s*(?:[.;!]|$))', re.I)
-_OTHER_SIZE = re.compile(
-    r'\b(?:размер\w*|высот\w*|ширин\w*|глубин\w*|длин[аыуе]|диаметр\w*|толщин\w*|'
-    r'ось|оси|широк\w*|width|depth|length|diameter|height|size)\b|'
-    r'\b[вшгд]\s*:\s*\d|\d\s*(?:см|мм|м|cm|mm|m)\b', re.I)
+_SIZE = re.compile(r'(?:указан размер|размер|высота)\s*[:—–-]?\s*(\d+(?:[.,]\d+)?)\s*см'
+                   r'(?:\s+без уточнения оси)?\.?', re.I)
+_DELIVERY = re.compile(r'доставка из (?:китая|тайваня)(?: оплачивается отдельно)?[.!]?', re.I)
 
 
 def _same_size(heading, named, evidence):
     """Compare the one stated dimension only after the original has verified the named lot."""
     height = named.get('height_cm')
-    if not height or heading.get('dimensions_cm') or named.get('dimensions_cm'):
+    if not height or any(d.get('dimensions_cm') or d.get('tags') for d in (heading, named)):
         return False
-    for item, text in ((heading, evidence), (named, named.get('evidence') or '')):
-        match = _SIZE.search(text)
-        if match:
-            if float(match[1].replace(',', '.')) != height:
-                return False
-            text = text[:match.start()] + text[match.end():]
-        elif item is heading:
-            return False
-        if _OTHER_SIZE.search(' '.join([text, *(item.get('tags') or ())])):
+    # A matching substring in a negation or a description of packaging is not a measurement.
+    # Strip the punctuation left by removing the separately verified alternative price.
+    bare = evidence.strip().removesuffix('.').strip()
+    match = _SIZE.fullmatch(bare)
+    if not match or float(match[1].replace(',', '.')) != height:
+        return False
+    context = (named.get('evidence') or '').strip()
+    if context and not _DELIVERY.fullmatch(context):
+        match = _SIZE.fullmatch(context)
+        if not match or float(match[1].replace(',', '.')) != height:
             return False
     return True
 

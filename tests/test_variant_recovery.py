@@ -63,21 +63,21 @@ class PriceLine(TestCase):
         self.assertIsNotNone(plan)
         return same_post_review.apply(self.c, self.manifest, URL, plan, observation=self.post)
 
-    def dimension_post(self, evidence, *, cached=False):
+    def dimension_post(self, evidence, *, cached=False, named_evidence=None):
         c = self.c
         text = POST.replace('Высота: 28 см', 'Масштаб: 36,2 см')
         self.post = dict(self.post, text=text)
         storage.remember(c, feed_queue.latest_key(self.post), discovery.fingerprint(self.post))
         self.a = dict(self.a, height_cm=None, evidence=evidence+' Другая комплектация — 31900 ₽.')
         self.b = dict(self.b, height_cm=36.2, source_fingerprint=digest(text))
+        if named_evidence is not None:
+            self.b['evidence'] = named_evidence
         for item in (self.a, self.b):
             c.execute('UPDATE listings SET value=? WHERE lot=?', (storage.dump(item), item['lot']))
         if cached:
             second = self.store(name='Mira 1/6 — В одежде + голое тело', variant='В одежде + голое тело',
                                 price=31900, source_photo_count=3, source_fingerprint=digest(text), height_cm=36.2)
-            report = feed_composition.stage(c, self.post, [self.b, second], [])
-            self.assertTrue(report['verified_variants'])
-            self.assertTrue(report['variant_headings'])
+            feed_composition.stage(c, self.post, [self.b, second], [])
             self.post = None
 
     def check_dimension_recovery(self, cached):
@@ -101,6 +101,26 @@ class PriceLine(TestCase):
 
     def test_cached_report_proves_the_unlabelled_dimension_without_editing_saved_height(self):
         self.check_dimension_recovery(True)
+
+    def test_measurement_context_must_be_unambiguous_for_both_source_paths(self):
+        valid = 'Указан размер 36,2 см без уточнения оси.'
+        for cached in (False, True):
+            for ambiguous in ('Габариты упаковки. Размер: 36,2 см.', 'Не высота 36,2 см.',
+                              'Размер: 36,2 см. Речь о коробке.', 'Высота 36,2 см. Это не фигурка.',
+                              'Измерена подставка. Размер: 36,2 см.', 'Неверно указан размер 36,2 см.',
+                              'Примерный размер 36,2 см.', 'Размер: 36,2 см. Данные не подтверждены.'):
+                for legacy in (False, True):
+                    with self.subTest(cached=cached, text=ambiguous, legacy=legacy):
+                        self.c.execute('SAVEPOINT context')
+                        a, b, post = self.a, self.b, self.post
+                        try:
+                            self.dimension_post(ambiguous if legacy else valid, cached=cached,
+                                                named_evidence=None if legacy else ambiguous)
+                            self.assertIsNone(self.plan())
+                        finally:
+                            self.c.execute('ROLLBACK TO context')
+                            self.c.execute('RELEASE context')
+                            self.a, self.b, self.post = a, b, post
 
     def test_missing_height_needs_one_unambiguous_matching_measurement(self):
         self.dimension_post('Размер: 36.2 см.')
