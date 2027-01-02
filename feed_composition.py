@@ -418,6 +418,9 @@ def finish(c, post, report):
         return None
     result = _stored(c, report)
     _remember_report(c, post, result)
+    if result.get('complete') and any(d.get('variant') for d in result.get('offers', ())):
+        import review_prices
+        review_prices.capture(c, post)
     return _with_related(c, post, result)
 
 

@@ -83,6 +83,7 @@ reposts.py
 requirements.txt
 review_cache.py
 review_media.py
+review_prices.py
 review_priority.py
 sale_policy.py
 same_post_options.py

@@ -63,6 +63,87 @@ class PriceLine(TestCase):
         self.assertIsNotNone(plan)
         return same_post_review.apply(self.c, self.manifest, URL, plan, observation=self.post)
 
+    def dimension_post(self, evidence, *, cached=False):
+        c = self.c
+        text = POST.replace('Высота: 28 см', 'Масштаб: 36,2 см')
+        self.post = dict(self.post, text=text)
+        storage.remember(c, feed_queue.latest_key(self.post), discovery.fingerprint(self.post))
+        self.a = dict(self.a, height_cm=None, evidence=evidence+' Другая комплектация — 31900 ₽.')
+        self.b = dict(self.b, height_cm=36.2, source_fingerprint=digest(text))
+        for item in (self.a, self.b):
+            c.execute('UPDATE listings SET value=? WHERE lot=?', (storage.dump(item), item['lot']))
+        if cached:
+            second = self.store(name='Mira 1/6 — В одежде + голое тело', variant='В одежде + голое тело',
+                                price=31900, source_photo_count=3, source_fingerprint=digest(text), height_cm=36.2)
+            report = feed_composition.stage(c, self.post, [self.b, second], [])
+            self.assertTrue(report['verified_variants'])
+            self.assertTrue(report['variant_headings'])
+            self.post = None
+
+    def check_dimension_recovery(self, cached):
+        self.dimension_post('Указан размер 36,2 см без уточнения оси.', cached=cached)
+        c = self.c
+        before = dict(c.execute('SELECT lot,value FROM listings'))
+        plan = self.plan()
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan['bound_heading'], self.a['lot'] if cached else None)
+        self.assertEqual(plan['extra'] is None, cached)
+        self.assertEqual(before, dict(c.execute('SELECT lot,value FROM listings')))
+        family = same_post_review.apply(c, self.manifest, URL, plan, observation=self.post)
+        for lot, raw in before.items():
+            self.assertEqual(c.execute('SELECT value FROM listings WHERE lot=?', (lot,)).fetchone()[0], raw)
+        self.assertEqual(c.execute('SELECT count(DISTINCT variant) FROM family_members WHERE family=?',
+                                   (family,)).fetchone()[0], 2)
+        self.assertEqual(len(list(same_post_quotes.current(c))), 1)
+
+    def test_observation_proves_the_unlabelled_dimension_without_editing_saved_height(self):
+        self.check_dimension_recovery(False)
+
+    def test_cached_report_proves_the_unlabelled_dimension_without_editing_saved_height(self):
+        self.check_dimension_recovery(True)
+
+    def test_missing_height_needs_one_unambiguous_matching_measurement(self):
+        self.dimension_post('Размер: 36.2 см.')
+        self.assertIsNotNone(self.plan())
+        for evidence in ('Высота 36,2 см.', 'Указан размер 36,2 см без уточнения оси.'):
+            self.c.execute('UPDATE listings SET value=? WHERE lot=?',
+                           (storage.dump(dict(self.a, evidence=evidence+' Другая комплектация — 31900 ₽.')),
+                            self.a['lot']))
+            self.assertIsNotNone(self.plan())
+        for evidence in ('', 'Размер: 36,1 см.', 'Размер: 36,2 мм.', 'Размер: 36,2 см или 28 см.',
+                         'Размер: 36,2 см. Ширина: 36,2 см.', 'Размер: 36,2 см по ширине.',
+                         'Размер: 36,2 см, глубина 20.', 'Размер: 36,2 см по оси X.',
+                         'Размер: 36,2 см × 10 см.', 'Размер: 36,2 см. Высота 37 см.',
+                         'Размер: 36,2 см. Размер: 36,2 см.', 'Размер: около 36,2 см.',
+                         'Размер: 36,2 см. Ось — X.', 'Размер: 36,2 см. Диаметр 20 мм.',
+                         'Размер: 36,2 см. Другая высота 40.', 'Размер: 36,2 см. Ш: 20.',
+                         'Ширина 36,2 см.', 'Размер 36,2 см. Доставка из Китая.',
+                         'Размер: 36,2 см. Полная стоимость 12345 ₽.'):
+            with self.subTest(evidence=evidence):
+                self.c.execute('UPDATE listings SET value=? WHERE lot=?',
+                               (storage.dump(dict(self.a, evidence=evidence+' Другая комплектация — 31900 ₽.')),
+                                self.a['lot']))
+                self.assertIsNone(self.plan())
+
+    def test_ambiguous_dimensions_in_tags_or_named_offer_block_recovery(self):
+        self.dimension_post('Указан размер 36,2 см без уточнения оси.')
+        for item, change in ((self.a, dict(tags=['Ширина: 36,2 см'])),
+                             (self.a, dict(tags=['Высота: 37 см'])),
+                             (self.a, dict(dimensions_cm=[36.2, 15, 10])),
+                             (self.b, dict(evidence='Ширина 36,2 см.')),
+                             (self.b, dict(evidence='Высота 35 см.')),
+                             (self.b, dict(tags=['Глубина 20 см']))):
+            with self.subTest(change=change):
+                self.c.execute('SAVEPOINT contradictory')
+                try:
+                    self.c.execute('UPDATE listings SET value=? WHERE lot=?',
+                                   (storage.dump(item | change), item['lot']))
+                    self.assertIsNone(self.plan())
+                finally:
+                    self.c.execute('ROLLBACK TO contradictory')
+                    self.c.execute('RELEASE contradictory')
+        self.assertIsNotNone(self.plan())
+
     def test_one_card_observed_two_prices_no_fake_vote_or_replay(self):
         c = self.c
         a = photos.Projection(c,self.keys).by_lot[self.b['lot']]

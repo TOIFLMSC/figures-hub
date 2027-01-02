@@ -79,6 +79,32 @@ def _source(c, url, items, fingerprint, observation):
         return report['variant_prices'], latest, None
 
 
+_SIZE = re.compile(r'\b(?:размер|высота)\s*[:—–-]?\s*(\d+(?:[.,]\d+)?)\s*см'
+                   r'(?:\s+без уточнения оси)?(?=\s*(?:[.;!]|$))', re.I)
+_OTHER_SIZE = re.compile(
+    r'\b(?:размер\w*|высот\w*|ширин\w*|глубин\w*|длин[аыуе]|диаметр\w*|толщин\w*|'
+    r'ось|оси|широк\w*|width|depth|length|diameter|height|size)\b|'
+    r'\b[вшгд]\s*:\s*\d|\d\s*(?:см|мм|м|cm|mm|m)\b', re.I)
+
+
+def _same_size(heading, named, evidence):
+    """Compare the one stated dimension only after the original has verified the named lot."""
+    height = named.get('height_cm')
+    if not height or heading.get('dimensions_cm') or named.get('dimensions_cm'):
+        return False
+    for item, text in ((heading, evidence), (named, named.get('evidence') or '')):
+        match = _SIZE.search(text)
+        if match:
+            if float(match[1].replace(',', '.')) != height:
+                return False
+            text = text[:match.start()] + text[match.end():]
+        elif item is heading:
+            return False
+        if _OTHER_SIZE.search(' '.join([text, *(item.get('tags') or ())])):
+            return False
+    return True
+
+
 def _legacy_terms(c, heading, named, table):
     # Only the explicitly marked alternative price is independent of this quote.
     other = [amount for amount in table.values() if amount != named['price']]
@@ -91,7 +117,11 @@ def _legacy_terms(c, heading, named, table):
     if (heading.get('model_family') or heading.get('photo_scope') or
             same_post_options.possible(' '.join([evidence, *heading.get('tags', [])]))):
         return False
-    return identity._terms(c, [dict(heading, evidence=evidence), named])
+    # This comparison must never fill the historical listing or its saved quote.
+    comparable = dict(heading, evidence=evidence)
+    if heading.get('height_cm') is None and _same_size(heading, named, evidence):
+        comparable['height_cm'] = named['height_cm']
+    return identity._terms(c, [comparable, named])
 
 
 def _recover(c, text, named, table):
