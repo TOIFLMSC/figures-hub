@@ -20,6 +20,7 @@ import review_media
 import same_post_quotes
 import same_post_review
 import storage
+import variant_prices
 import variant_recovery
 from tests.test_variant_prices import POST, SOURCE, URL, anchor
 
@@ -63,9 +64,9 @@ class PriceLine(TestCase):
         self.assertIsNotNone(plan)
         return same_post_review.apply(self.c, self.manifest, URL, plan, observation=self.post)
 
-    def dimension_post(self, evidence, *, cached=False, named_evidence=None):
+    def dimension_post(self, evidence, *, cached=False, named_evidence=None, measurements='Масштаб: 36,2 см'):
         c = self.c
-        text = POST.replace('Высота: 28 см', 'Масштаб: 36,2 см')
+        text = POST.replace('Высота: 28 см', measurements)
         self.post = dict(self.post, text=text)
         storage.remember(c, feed_queue.latest_key(self.post), discovery.fingerprint(self.post))
         self.a = dict(self.a, height_cm=None, evidence=evidence+' Другая комплектация — 31900 ₽.')
@@ -80,8 +81,8 @@ class PriceLine(TestCase):
             feed_composition.stage(c, self.post, [self.b, second], [])
             self.post = None
 
-    def check_dimension_recovery(self, cached):
-        self.dimension_post('Указан размер 36,2 см без уточнения оси.', cached=cached)
+    def check_dimension_recovery(self, cached, measurements='Масштаб: 36,2 см'):
+        self.dimension_post('Указан размер 36,2 см без уточнения оси.', cached=cached, measurements=measurements)
         c = self.c
         before = dict(c.execute('SELECT lot,value FROM listings'))
         plan = self.plan()
@@ -101,6 +102,40 @@ class PriceLine(TestCase):
 
     def test_cached_report_proves_the_unlabelled_dimension_without_editing_saved_height(self):
         self.check_dimension_recovery(True)
+
+    def test_scalar_size_and_matching_scale_prove_one_measurement(self):
+        self.check_dimension_recovery(True, 'Размер: 36,2 см\nМасштаб: 1:6')
+
+    def test_conflicting_post_dimensions_block_both_source_paths(self):
+        for measurements in ('Масштаб: 36,2 см\nРазмер: 45 см', 'Высота: 36,2 см\nМасштаб: 45 см',
+                             'Высота: 36,2 см\nРазмер: В/Ш/Г: 25 / 17 / 13',
+                             'Высота: 36,2 см\nТираж: 45см'):
+            for cached in (False, True):
+                with self.subTest(measurements=measurements, cached=cached):
+                    self.c.execute('SAVEPOINT dimensions')
+                    a, b, post = self.a, self.b, self.post
+                    try:
+                        self.dimension_post('Указан размер 36,2 см без уточнения оси.',
+                                            cached=cached, measurements=measurements)
+                        self.assertIsNone(self.plan())
+                        self.assertEqual(variant_prices.parse(POST.replace('Высота: 28 см', measurements)), {})
+                    finally:
+                        self.c.execute('ROLLBACK TO dimensions')
+                        self.c.execute('RELEASE dimensions')
+                        self.a, self.b, self.post = a, b, post
+
+    def test_old_report_without_verified_dimensions_cannot_prove_missing_height(self):
+        self.dimension_post('Указан размер 36,2 см без уточнения оси.', cached=True)
+        self.assertIsNotNone(self.plan())
+        key = self.c.execute("SELECT key FROM metadata WHERE key GLOB 'feed-composition:*'").fetchone()[0]
+        report = storage.meta(self.c, key)
+        report.pop('verified_dimensions')
+        storage.remember(self.c, key, report)
+        self.assertIsNone(self.plan())
+        for marker in (False, None, 1):
+            with self.subTest(marker=marker):
+                storage.remember(self.c, key, dict(report, verified_dimensions=marker))
+                self.assertIsNone(self.plan())
 
     def test_measurement_context_must_be_unambiguous_for_both_source_paths(self):
         valid = 'Указан размер 36,2 см без уточнения оси.'

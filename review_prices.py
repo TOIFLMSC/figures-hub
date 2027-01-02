@@ -2,6 +2,7 @@
 import json
 import re
 
+import collection_sources
 import discovery
 from domain import canonical_scale, compatible_title, digest, norm
 import feed_queue
@@ -66,9 +67,8 @@ def _quotes(text):
     scales = {canonical_scale(v) for v in prices._SCALE.findall(header+' '+fields.get('масштаб',''))}
     if not result or len(scales) != 1:
         return None
-    heights = {float(m[1].replace(',', '.')) for k in ('высота', 'масштаб')
-               if (m := prices._SIZE.fullmatch(fields.get(k, '')))}
-    if len(heights) > 1 or fields.get('высота') and not prices._SIZE.fullmatch(fields['высота']):
+    heights = prices.dimensions(fields)
+    if heights is None:
         return None
     return result, norm(maker), {norm(n) for n in names}, scales.pop(), fields.get('источник'), heights
 
@@ -173,6 +173,12 @@ def _stamp(items):
     return digest(json.dumps(items, ensure_ascii=False, sort_keys=True))
 
 
+def _owner(c, source, shop):
+    return [s['id'] for s in collection_sources.shops(c)
+            if any(entry['url'] == source and entry['role'] not in ('Правила', 'Отзывы')
+                   for entry in s['sources'])] == [shop]
+
+
 def _report(c, url, latest):
     import feed_composition as feed
     if storage.meta(c, feed._context_key(url)):
@@ -210,9 +216,9 @@ def capture(c, post):
         return False
     old, label = match
     report = _report(c, url, latest)
-    if report is False:
+    if report is False or not _owner(c, post['source'], old['shop_id']):
         return False
-    proof = dict(url=url, source=post['source'], latest=latest, stamp=_stamp(items),
+    proof = dict(url=url, source=post['source'], shop=old['shop_id'], latest=latest, stamp=_stamp(items),
                  report=report, lot=old['lot'], label=label)
     if storage.meta(c, _key(url)) != proof:
         storage.remember(c, _key(url), proof)
@@ -232,6 +238,7 @@ def labels(c, sides):
             or proof['latest'] != storage.meta(c, feed_queue.latest_key(proof))
             or proof['stamp'] != _stamp(_rows(c, url))
             or proof['report'] != _report(c, url, proof['latest'])
+            or not _owner(c, proof['source'], proof.get('shop'))
             or not feed._source_enabled(c, dict(url=url, source=proof['source'], text=''))
             or any(storage.meta(c, 'owner-variant-label:'+d['key']) for d in pair)):
         return {}

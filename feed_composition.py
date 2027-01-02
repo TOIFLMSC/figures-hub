@@ -400,6 +400,7 @@ def stage(c, post, offers, targets):
     report['possible_options'] = same_post_options.possible(post['text'])
     if report.get('variant_prices') and not report.get('last_attempt'):
         import variant_prices
+        report['verified_dimensions'] = bool(variant_prices.parse(post['text']))
         # The full caption is available here only. Bind eligible legacy
         # headings to their exact existing bytes, never to a URL alone.
         report['variant_headings'] = sorted(digest(s.dump(d)) for d in (

@@ -1,4 +1,3 @@
-import json
 from types import SimpleNamespace
 from unittest import TestCase
 
@@ -55,6 +54,13 @@ class SellerLabels(TestCase):
         self.assertEqual(self.labels(), {})
         self.assertFalse(prices.capture(c,t.post))
 
+    def test_channel_reassigned_to_another_shop(self):
+        self.assertTrue(prices.capture(self.c,self.t.post))
+        storage.save(self.c,'shops',dict(self.t.shop,id=1,sources=[]))
+        storage.save(self.c,'shops',dict(self.t.shop,name='Other'))
+        self.assertEqual(self.labels(), {})
+        self.assertFalse(prices.capture(self.c,self.t.post))
+
     def test_ambiguous_price_and_contradictions(self):
         for text in (POST.replace('31900','24500'),POST.replace('В одежде\n','Без одежды\n'),
                      POST.replace('Полная стоимость: 24500','Депозит: 24500'),
@@ -88,6 +94,10 @@ class SellerLabels(TestCase):
             if d.get('variant'):
                 d['source_fingerprint'] = digest(text.replace('28 см','45 см'))
         self.assertIsNone(prices._match(dict(self.t.post,text=text.replace('28 см','45 см')),rows))
+
+    def test_conflicting_source_sizes_invalidate_price_table(self):
+        for line in ('Размер: 45 см', 'Масштаб: 45 см'):
+            self.assertIsNone(prices._quotes(POST.replace('Высота: 28 см','Высота: 28 см\n'+line)))
 
     def test_legacy_note_cannot_override_seller_or_other_named_line(self):
         for conflict in ('Депозит 24500 ₽. Полная стоимость 31900 ₽.', 'Полная стоимость 15000 ₽.',

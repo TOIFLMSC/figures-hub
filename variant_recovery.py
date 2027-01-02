@@ -57,6 +57,9 @@ def _source(c, url, items, fingerprint, observation):
             return None
         if not feed_composition.same_staged_offers(r['offers'], items):
             return None
+        if r.get('verified_dimensions') is not True and any(
+                d.get('height_cm') is None for d in items if not d.get('variant')):
+            return None
         if any(digest(storage.dump(d)) not in r.get('variant_headings', [])
                for d in items if not d.get('variant')):
             return None

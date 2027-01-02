@@ -1,5 +1,6 @@
 """Read explicit ruble prices for variants in one seller publication."""
 from dataclasses import dataclass
+from math import isfinite
 import re
 
 from domain import canonical_scale, norm
@@ -12,6 +13,8 @@ _MONEY = re.compile(
 _HEADER = re.compile(r'(?:предзаказ открыт|открыт предзаказ|в наличии|под заказ)\s+(.+)', re.I)
 _SCALE = re.compile(r'(?<!\d)1\s*[/：:]\s*[1-9]\d*(?![\d.])')
 _SIZE = re.compile(r'(\d+(?:[.,]\d+)?)\s*см', re.I)
+_CM = re.compile(r'(?<![а-яёa-z])(?:см|cm)\b', re.I)
+_DIMENSION_FIELDS = {'высота', 'размер', 'масштаб'}
 _META = re.compile(r'(персонаж|производитель|студия|источник|тайтл|масштаб|высота|размер|'
                    r'тираж|артикул|релиз|примерная дата релиза)\s*:\s*(.+)', re.I)
 _NOTE = re.compile(
@@ -55,6 +58,7 @@ class _Post:
     names: list[str]
     scale: str
     fields: dict[str, str]
+    dimensions: set[float]
     body: list[str]
     route: str
 
@@ -103,11 +107,31 @@ def _heading(line, fields):
     return _SCALE.sub('', title).strip(), canonical_scale(scales[0])
 
 
+def dimensions(fields: dict[str, str]) -> set[float] | None:
+    """Read one scalar measurement in cm. A scale ratio is checked separately against the title."""
+    values = set()
+    for name, value in fields.items():
+        name = name.casefold()
+        value = value.strip()
+        if name not in _DIMENSION_FIELDS:
+            if _CM.search(value):
+                return None
+            continue
+        if name == 'масштаб' and _SCALE.fullmatch(value):
+            continue
+        match = _SIZE.fullmatch(value)
+        if not match:
+            return None
+        size = float(match[1].replace(',', '.'))
+        if not isfinite(size) or size <= 0:
+            return None
+        values.add(size)
+    return values if len(values) <= 1 else None
+
+
 def _field_value(name, value):
-    if name == 'высота':
-        return bool(_SIZE.fullmatch(value))
-    if name == 'масштаб':
-        return bool(_SIZE.fullmatch(value) or _SCALE.fullmatch(value))
+    if name in _DIMENSION_FIELDS:
+        return bool(value)
     if not value or _CONFLICT.search(value) or re.search(r'₽|(?:\d\s*(?:руб|RUB|CNY|JPY|USD))', value, re.I):
         return False
     if name == 'артикул':
@@ -141,6 +165,9 @@ def _rows(text):
             if closed:
                 return None
             body.append(line)
+    sizes = dimensions(fields)
+    if sizes is None:
+        return None
     names = _character_names(fields.get('персонаж', ''))
     heading = _heading(lines[0], fields)
     if not heading:
@@ -150,7 +177,7 @@ def _rows(text):
         return None
     if not any(re.search(r'(?<!\w)'+re.escape(name)+r'(?!\w)', title, re.I) for name in names):
         return None
-    return _Post(title, names, scale, fields, body, route)
+    return _Post(title, names, scale, fields, sizes, body, route)
 
 
 def _quote(body, index):
@@ -280,8 +307,7 @@ def matches(text: str, item: dict) -> bool:
     # Only confirmed labels may consume a plus sign or a body mention.
     if _OTHER_CLOTHING.search(_CLOTHING_LABEL.sub(' ', evidence)):
         return False
-    dimension = _SIZE.fullmatch(fields.get('высота') or fields.get('масштаб') or '')
-    if item.get('height_cm') and (not dimension or float(dimension[1].replace(',', '.')) != item['height_cm']):
+    if item.get('height_cm') and item['height_cm'] not in parsed.dimensions:
         return False
     return True
 
