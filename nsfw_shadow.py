@@ -2,6 +2,7 @@
 from argparse import ArgumentParser
 from collections import defaultdict
 from contextlib import closing
+from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -32,9 +33,10 @@ def exists(c):
     return bool(c.execute('SELECT 1 FROM sqlite_master WHERE name=? AND type=\'table\'',(TABLE,)).fetchone())
 
 
-def source_identities(c,include_non_sale=False):
+def source_identities(c,include_non_sale=False,*,reviews=None):
     identities=defaultdict(set)
-    for row in storage.rows(c,'nsfw_reviews'):
+    if reviews is None:reviews=storage.rows(c,'nsfw_reviews')
+    for row in reviews:
         for item in row.get('items',[row['item']]):
             if not item.get('source_disabled'):identities[item['url']].add(row['key'])
         if include_non_sale:
@@ -49,6 +51,42 @@ def source_items(c,*,reviews=None):
         for item in [*row.get('items',[row['item']]),*row.get('non_sale_items',[])]:
             if not item.get('source_disabled'):items[item['url']].append(item)
     return items
+
+
+class CategorySources:
+    """One set of category records for a single review build, including hidden siblings."""
+    def __init__(self, c):
+        self.connection = c
+
+    @cached_property
+    def records(self):
+        return [(raw, dict(json.loads(raw), id=number)) for number, raw in self.connection.execute(
+            "SELECT id,value FROM records WHERE kind='nsfw_reviews' ORDER BY id DESC")]
+
+    @cached_property
+    def by_id(self):
+        return {row['id']: row for _, row in self.records}
+
+    @cached_property
+    def media_identities(self):
+        # Display checks include disabled items. Model inputs have a different scope.
+        return media_identities(self.by_id.values())
+
+    @cached_property
+    def input_identities(self):
+        return source_identities(self.connection, include_non_sale=True, reviews=self.by_id.values())
+
+    @cached_property
+    def items_by_source(self):
+        return source_items(self.connection, reviews=self.by_id.values())
+
+
+def media_identities(reviews):
+    identities = defaultdict(set)
+    for row in reviews:
+        for item in row.get('items', [row['item']]):
+            identities[item['url']].add(row['key'])
+    return identities
 
 
 def classifier_text(items):
@@ -155,8 +193,12 @@ def model_input_revision(c,row,identities=None,items_by_source=None):
     return sha256(json.dumps(sources,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()
 
 
-def current_revision(c,row,folder,identities=None,input_identities=None,items_by_source=None):
+def current_revision(c,row,folder,identities=None,input_identities=None,items_by_source=None,*,categories=None):
     import duplicate_review_queue as queue
+    if categories is not None:
+        identities = categories.media_identities
+        input_identities = categories.input_identities
+        items_by_source = categories.items_by_source
     return (queue.nsfw_revision(c,row),queue.nsfw_evidence(row),queue.category_media(c,row,folder,identities)[2],model_input_revision(c,row,input_identities,items_by_source))
 
 

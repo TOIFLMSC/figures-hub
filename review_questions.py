@@ -13,6 +13,7 @@ import families
 import historical_photos
 import manual_review
 import nightly_review as nightly
+import nsfw_shadow
 import photo_clarification
 import related_review
 import storage
@@ -200,7 +201,8 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
                   and (photo_case is None or saved.get(cid, {}).get('status') != 'applied')
                   for k in spec.get('keys', ())}
     priorities = queue.ReviewPriorities(c, scope_keys=scope_keys)
-    index.archived = queue.archived_cases(c, specs.values(), priorities, warnings=warnings)
+    categories = nsfw_shadow.CategorySources(c)
+    index.archived = queue.archived_cases(c, specs.values(), priorities, warnings=warnings, categories=categories)
     for cid, spec in specs.items():
         category = spec.get('kind') == 'nsfw'
         question = index.questions[cid] = dict(id=cid, kind='nsfw' if category else 'identity',
@@ -224,7 +226,7 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
     manual = {}
     if photo_case is None or photo_case in records:
         manual = manual_review.current(c, specs, held, reviews, answered=saved, priorities=priorities,
-                                       only=photo_case, archived=index.archived)
+                                       only=photo_case, archived=index.archived, categories=categories)
     selected = specs if photo_case is None else {cid: s for cid, s in specs.items() if cid == photo_case}
     ordinary = manual_review.ordinary(c, selected, held | saved.keys() | records.keys(), reviews, priorities,
                                       archived=index.archived)
@@ -233,7 +235,8 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
     if photo_case is not None:
         needed = needed.intersection({photo_case, *controls})
     projection = photo_clarification.Projection(c, {key for cid in needed
-                                                     for key in specs[cid]['keys']}, warnings=warnings)
+                                                     for key in specs[cid]['keys']}, warnings=warnings,
+                                               categories=categories)
     if photo_case is not None:
         # Projection includes *all* siblings in each source post, even editions
         # with a different key, family or character than the selected one.
@@ -342,7 +345,7 @@ def build(c, manifest, *, family_reserved=(), family_rows=(), family_answers=(),
         if (rid is not None and spec.get('media_revision') and clarified
                 and _uses_source(row, clarified)):
             folder = Path(c.execute('PRAGMA database_list').fetchone()[2]).parent
-            if queue.category_media(c, row, folder, warnings=warnings)[2] != spec['media_revision']:
+            if queue.category_media(c, row, folder, categories.media_identities, warnings=warnings)[2] != spec['media_revision']:
                 _status(question, 'recovery', 'worker', 'Изменилась привязка фотографий.',
                         'Обработчик', 'Обновить фотографии перед сверкой категории.')
                 continue

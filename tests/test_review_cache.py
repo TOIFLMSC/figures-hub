@@ -23,6 +23,7 @@ class CachedControls(TestCase):
         self.addCleanup(self.cache.close)
         self.specs = {}
         self.enterContext(patch('nightly_family_forecasts.reserved_family_rows',return_value=(set(),set())))
+        self.snapshot = unified_review.snapshot
         self.build = self.enterContext(patch('unified_review.snapshot',wraps=unified_review.snapshot))
 
     def test_file_database_and_manifest_revisions(self):
@@ -49,6 +50,46 @@ class CachedControls(TestCase):
         (media/'.promotional').mkdir(exist_ok=True)
         (media/'.promotional'/frame.name).touch()
         check(7)
+
+    def test_poll_timers_are_not_user_answers(self):
+        with storage.db(self.path) as c:
+            storage.remember(c,'forum:callback-next',1)
+            storage.remember(c,'review-test','alpha')
+        self.cache.select(self.specs,set())
+        for key in ('forum:callback-next','forum:inbox-next','forum:buttons-error','forum:inbox-error','vk:browser-monitor'):
+            with storage.db(self.path) as c:
+                storage.remember(c,key,123)
+            self.cache.select(self.specs,set())
+            self.assertEqual(self.build.call_count,1)
+        for n, sql in enumerate([
+                "UPDATE metadata SET value='1' WHERE key='review-test'",
+                "UPDATE metadata SET value='2' WHERE key='review-test'",
+                "DELETE FROM metadata WHERE key='review-test'",
+                "INSERT INTO duplicate_review_answers VALUES('id','[]','same','','applied','','now')",
+                "UPDATE duplicate_review_answers SET status='waiting'",
+                "ALTER TABLE metadata ADD COLUMN extra TEXT"],2):
+            with storage.db(self.path) as c:
+                c.execute(sql)
+            self.cache.select(self.specs,set())
+            self.assertEqual(self.build.call_count,n,sql)
+            self.assertFalse(any(db.in_transaction for db in self.cache.connections))
+
+    def test_timer_write_cannot_mask_a_background_change(self):
+        with storage.db(self.path) as c:
+            c.execute('CREATE TABLE extra_inputs (note TEXT COLLATE NOCASE)')
+            c.execute("INSERT INTO extra_inputs VALUES ('Test')")
+        def snapshot(c,*args):
+            c.execute('SELECT note FROM extra_inputs').fetchall()
+            return self.snapshot(c,*args)
+        self.build.side_effect = snapshot
+        self.cache.select(self.specs,set())
+        for key, text in (('forum:buttons-error','test'),('vk:browser-monitor','Other')):
+            with storage.db(self.path) as c:
+                storage.remember(c,key,1)
+                c.execute('UPDATE extra_inputs SET note=?',(text,))
+            self.cache.select(self.specs,set())
+        self.assertEqual(self.build.call_count,3)
+        self.assertFalse(any(db.in_transaction for db in self.cache.connections))
 
     def test_concurrent_readers_share_one_build_only(self):
         with ThreadPoolExecutor(max_workers=4) as pool:

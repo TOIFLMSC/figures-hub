@@ -190,7 +190,8 @@ def identity_candidate(c,folder,spec,row,groups,*,sources=None):
         return dict(entry,shared=True,card=pilot.pilot_signature(spec['html']),**common)
 
 
-def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=None,only=None,archived=None):
+def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=None,only=None,archived=None,
+            categories=None):
     """Keep evidence frozen, with the current favorite tier ahead of the original order."""
     records=storage.meta(c,'night-review:registry',{}).get('manual_queue',{})
     if not records:return {}
@@ -220,7 +221,7 @@ def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=N
             if not row or row['state']!='pending' or not queue.matches_category(c,row,spec):continue
             if _protected_source(c,row):continue
             if any(storage.meta(c,prefix+entry['key']) for prefix in ('nsfw:feedback:','nsfw:veto:','nsfw:conflict:')):continue
-            if entry.get('frame_review') and recheck(c,folder,spec,entry):
+            if entry.get('frame_review') and recheck(c,folder,spec,entry,categories=categories):
                 frames=entry['frame_review']
                 name=frames['signals'][0]
                 if albums.FILE.fullmatch(name) and 'media/'+name in spec['html']:
@@ -241,14 +242,14 @@ def current(c,specs,reserved_cases,reserved_reviews,*,answered=None,priorities=N
     return dict(sorted(pending.items(),key=lambda pair:priorities.case(pair[1])))
 
 
-def recheck(c,folder,spec,entry):
+def recheck(c,folder,spec,entry,*,categories=None):
     """Recheck the evidence inside the write transaction, before any owner label."""
     if entry['kind']=='nsfw':
         row=storage.get(c,policy.REVIEW_KIND,entry['review_id'])
         return bool(row and policy.model_review_eligible(c,row) and queue.matches_category(c,row,spec)
                     and not _protected_source(c,row)
                     and _category_proof(c,row)==entry['signatures']
-                    and shadow.current_revision(c,row,Path(folder))[2:]==(entry['media'],entry['input']))
+                    and shadow.current_revision(c,row,Path(folder),categories=categories)[2:]==(entry['media'],entry['input']))
     if entry.get('shared'):
         current=shared_pair(c,folder,entry['keys'])
         if not current or any(entry.get(key)!=current[key] for key in ('url','files')):return False

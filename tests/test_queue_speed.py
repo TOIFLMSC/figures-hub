@@ -7,6 +7,9 @@ from unittest.mock import patch
 import duplicate_review_queue as queue
 import families
 import historical_photos
+import manual_review
+import nsfw_policy
+import nsfw_shadow
 import publication_gallery
 import review_questions
 import same_post_quotes
@@ -107,3 +110,35 @@ class QueueSpeed(TestCase):
                              queue.archived_cases(c, self.manifest['cases']))
             c.execute("UPDATE editions SET favorite=0 WHERE key IN ('1A','1B')")
             self.assertIn('1', review_questions.build(c, self.manifest).archived)
+
+    def test_manual_frame_checks_share_category_evidence_and_see_later_changes(self):
+        with storage.db(self.path) as c:
+            storage.save(c, 'interests', dict(kind='NSFW', query='NSFW', paused=False))
+            records = storage.meta(c, 'night-review:registry')
+            for i in range(2):
+                item = dict(name=f'Example {i}', maker='Studio', character='Hero', franchise='Sky',
+                            price=800, currency='RUB', status='preorder', vendor='Shop',
+                            url=f'https://seller.example/{i}', source_fingerprint=f'revision-{i}')
+                rid = storage.save(c, 'nsfw_reviews', dict(item=item, items=[item], state='pending',
+                                                           key=nsfw_policy.identity(item)))
+                row = storage.get(c, 'nsfw_reviews', rid)
+                cycle, evidence, media, revision = nsfw_shadow.current_revision(c, row, self.path.parent)
+                cid = f'category{i}'
+                name = f'{i:064x}.jpg'
+                self.manifest['cases'].append(dict(id=cid, kind='nsfw', review_id=rid, review_key=row['key'],
+                    media_ready=True, cycle=cycle, evidence_revision=evidence, media_revision=media,
+                    html=f'<div class="cards">media/{name}</div>'))
+                records['manual_queue'][cid] = dict(kind='nsfw', review_id=rid, key=row['key'], media=media,
+                    input=revision, signatures=manual_review._category_proof(c, row),
+                    frame_review=dict(views=3, signals=[name]))
+            storage.remember(c, 'night-review:registry', records)
+            with patch.object(storage, 'rows', wraps=storage.rows) as rows:
+                before = review_questions.build(c, self.manifest)
+                self.assertIn('Сигнал модели', before.cards['category0']['html'])
+                self.assertIn('Сигнал модели', before.cards['category1']['html'])
+                self.assertLessEqual(sum(call.args[1] == 'nsfw_reviews' for call in rows.call_args_list), 1)
+            other = dict(item, name='Second product')
+            storage.save(c, 'nsfw_reviews', dict(item=other, state='pending', key=nsfw_policy.identity(other)))
+            after = review_questions.build(c, self.manifest)
+            self.assertNotIn('Сигнал модели', after.cards['category1']['html'])
+            self.assertEqual(before.cards['category0'], after.cards['category0'])
